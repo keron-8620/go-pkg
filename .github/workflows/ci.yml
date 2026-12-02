@@ -1,0 +1,215 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "archive/**"
+      - "cryptoutil/**"
+      - "fileutils/**"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "archive/**"
+      - "cryptoutil/**"
+      - "fileutils/**"
+      - ".github/workflows/ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (race, linux/amd64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cryptoutil
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cryptoutil/go.mod
+          cache-dependency-path: cryptoutil/go.sum
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed for:"; echo "$unformatted"; exit 1
+          fi
+      - name: go vet
+        run: GOWORK=off go vet ./...
+      - name: go test -race
+        run: GOWORK=off go test -race -count=1 ./...
+
+  cross-build:
+    name: build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cryptoutil
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux/amd64, goos: linux, goarch: amd64 }
+          - { target: linux/386, goos: linux, goarch: "386" }
+          - { target: linux/arm/v7, goos: linux, goarch: arm, goarm: "7" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cryptoutil/go.mod
+          cache-dependency-path: cryptoutil/go.sum
+      - name: go build
+        run: GOWORK=off GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm || '7' }} go build ./...
+
+  fileutils-test:
+    name: fileutils test (race, linux/amd64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: fileutils
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: fileutils/go.mod
+          cache-dependency-path: fileutils/go.sum
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed for:"; echo "$unformatted"; exit 1
+          fi
+      - name: go vet
+        run: GOWORK=off go vet ./...
+      - name: go test -race
+        run: GOWORK=off go test -race -count=1 ./...
+
+  fileutils-macos-test:
+    name: fileutils test (race, macos/arm64)
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: fileutils
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: fileutils/go.mod
+          cache-dependency-path: fileutils/go.sum
+      - name: go test -race
+        run: GOWORK=off go test -race -count=1 ./...
+
+  fileutils-cross-build:
+    name: fileutils build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: fileutils
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux/amd64, goos: linux, goarch: amd64 }
+          - { target: windows/amd64, goos: windows, goarch: amd64 }
+          - { target: darwin/arm64, goos: darwin, goarch: arm64 }
+          - { target: plan9/amd64, goos: plan9, goarch: amd64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: fileutils/go.mod
+          cache-dependency-path: fileutils/go.sum
+      - name: go build
+        run: GOWORK=off GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build ./...
+
+  archive-test:
+    name: archive test (race, linux/amd64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: archive
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: archive/go.mod
+          cache: false
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed for:"; echo "$unformatted"; exit 1
+          fi
+      - name: go vet
+        run: GOWORK=off go vet ./...
+      - name: go test -race
+        run: GOWORK=off go test -race -count=1 ./...
+
+  archive-cross-build:
+    name: archive build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: archive
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux/386, goos: linux, goarch: "386" }
+          - { target: windows/amd64, goos: windows, goarch: amd64 }
+          - { target: darwin/arm64, goos: darwin, goarch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: archive/go.mod
+          cache: false
+      - name: go build
+        run: GOWORK=off GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build ./...
+
+  archive-fuzz-smoke:
+    name: archive fuzz smoke (5s)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: archive
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: archive/go.mod
+          cache: false
+      - name: fuzz smoke
+        run: GOWORK=off go test -run '^$' -fuzz '^FuzzNormalizeEntryName$' -fuzztime 5s .
+
+  fuzz-smoke:
+    name: fuzz smoke (5s per target)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cryptoutil
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cryptoutil/go.mod
+          cache-dependency-path: cryptoutil/go.sum
+      - name: fuzz smoke
+        run: |
+          set -euo pipefail
+          for target in \
+            FuzzArgon2idPHCVerify \
+            FuzzScryptPHCVerify \
+            FuzzDecryptStream \
+            FuzzParsePrivateKeyPEM \
+            FuzzVerifyStringAmbiguous; do
+            echo "== ${target}"
+            GOWORK=off go test -run '^$' -fuzz "^${target}$" -fuzztime 5s .
+          done

@@ -13,3 +13,7 @@
 
 # Dependency directories (remove the comment below to include it)
 # vendor/
+
+# Local toolchain and Go caches (installed by `make tools`)
+.tools/
+.cache/
