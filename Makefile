@@ -1,0 +1,36 @@
+GO ?= go
+TOOLS_DIR ?= $(CURDIR)/.tools/bin
+GOLANGCI_LINT_CACHE ?= $(CURDIR)/.cache/golangci-lint
+
+# 每个含 go.mod 的子目录都是一个独立模块；db 模块缺失时自动跳过。
+MODULE_DIRS := $(patsubst %/go.mod,%,$(wildcard */go.mod))
+
+.PHONY: tools lint vuln test check
+
+# 用当前 Go 工具链重建静态检查/漏洞扫描二进制（必须使用与本仓库 Go 版本匹配的 Go 构建）。
+tools:
+	@mkdir -p $(TOOLS_DIR)
+	GOBIN=$(TOOLS_DIR) $(GO) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+	GOBIN=$(TOOLS_DIR) $(GO) install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+	@echo "tools installed in $(TOOLS_DIR)"
+
+# go.work 引用的模块缺失时 GOWORK=off 让每个模块独立解析依赖。
+lint:
+	@set -e; for m in $(MODULE_DIRS); do \
+		echo "== golangci-lint $$m"; \
+		( cd $$m && GOWORK=off GOLANGCI_LINT_CACHE=$(GOLANGCI_LINT_CACHE) $(TOOLS_DIR)/golangci-lint run ./... ); \
+	done
+
+vuln:
+	@set -e; for m in $(MODULE_DIRS); do \
+		echo "== govulncheck $$m"; \
+		( cd $$m && GOWORK=off $(TOOLS_DIR)/govulncheck ./... ); \
+	done
+
+test:
+	@set -e; for m in $(MODULE_DIRS); do \
+		echo "== go test $$m"; \
+		( cd $$m && GOWORK=off $(GO) test -race -count=1 ./... ); \
+	done
+
+check: lint vuln test

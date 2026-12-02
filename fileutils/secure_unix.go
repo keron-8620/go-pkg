@@ -1,0 +1,51 @@
+//go:build unix
+
+package fileutils
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"syscall"
+)
+
+func openPrivateKey(path string) (*os.File, error) {
+	// #nosec G304 -- caller-validated private key path; O_NOFOLLOW closes the
+	// final-component symlink race.
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+}
+
+func checkPrivateKeyOwner(info os.FileInfo) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	// #nosec G115 -- Linux uid_t is uint32 and Geteuid never exceeds it.
+	if stat.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("私钥文件属主不正确（uid=%d，期望 %d）", stat.Uid, os.Geteuid())
+	}
+	return nil
+}
+
+func checkPrivateKeyPermissions(info os.FileInfo) error {
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("私钥文件权限过宽（%04o），要求 0600 或更严格: %s", perm, info.Name())
+	}
+	return nil
+}
+
+func tightenPrivateKeyDir(dir string) error {
+	return os.Chmod(dir, 0o700)
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
+		return err
+	}
+	return nil
+}
