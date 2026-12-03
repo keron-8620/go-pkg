@@ -14,13 +14,13 @@ import (
 
 func TestError_NewAndErrorf(t *testing.T) {
 	err1 := New(CodeInvalidParam, "")
-	assert.Equal(t, CodeInvalidParam, err1.Code)
-	assert.Equal(t, "参数校验失败", err1.Msg)
+	assert.Equal(t, CodeInvalidParam, err1.Code())
+	assert.Equal(t, "参数校验失败", err1.Msg())
 	assert.Equal(t, "error: code = 10001 msg = 参数校验失败", err1.Error())
 
 	err2 := Errorf(CodeResourceNotFound, "用户 %d 未找到", 1001)
-	assert.Equal(t, CodeResourceNotFound, err2.Code)
-	assert.Equal(t, "用户 1001 未找到", err2.Msg)
+	assert.Equal(t, CodeResourceNotFound, err2.Code())
+	assert.Equal(t, "用户 1001 未找到", err2.Msg())
 	assert.Nil(t, err2.Unwrap())
 }
 
@@ -31,14 +31,14 @@ func TestError_WrapAndUnwrap(t *testing.T) {
 	baseErr := errors.New("connection reset by peer")
 	wrapped := Wrap(baseErr, CodeDBError, "查询数据库失败")
 	assert.NotNil(t, wrapped)
-	assert.Equal(t, CodeDBError, wrapped.Code)
-	assert.Equal(t, "查询数据库失败", wrapped.Msg)
+	assert.Equal(t, CodeDBError, wrapped.Code())
+	assert.Equal(t, "查询数据库失败", wrapped.Msg())
 	assert.NotNil(t, wrapped.Unwrap())
 	assert.True(t, errors.Is(wrapped, baseErr))
 
 	wrappedf := Wrapf(baseErr, CodeTimeout, "请求 %s 超时", "redis")
-	assert.Equal(t, CodeTimeout, wrappedf.Code)
-	assert.Equal(t, "请求 redis 超时", wrappedf.Msg)
+	assert.Equal(t, CodeTimeout, wrappedf.Code())
+	assert.Equal(t, "请求 redis 超时", wrappedf.Msg())
 }
 
 func TestError_CloneAndImmutability(t *testing.T) {
@@ -55,8 +55,8 @@ func TestError_CloneAndImmutability(t *testing.T) {
 
 	withDetails := original.WithDetails("detail1", 2)
 	assert.NotSame(t, original, withDetails)
-	assert.Empty(t, original.Details)
-	assert.Len(t, withDetails.Details, 2)
+	assert.Empty(t, original.Details())
+	assert.Len(t, withDetails.Details(), 2)
 
 	causeErr := errors.New("underlying")
 	withCause := original.WithCause(causeErr)
@@ -92,21 +92,21 @@ func TestError_Concurrency(t *testing.T) {
 				t.Errorf("metadata index = %v, want %d", got, idx)
 			}
 			found := false
-			for _, d := range e.Details {
+			for _, d := range e.Details() {
 				if d == fmt.Sprintf("detail-%d", idx) {
 					found = true
 					break
 				}
 			}
 			if !found {
-				t.Errorf("details = %v, want to contain detail-%d", e.Details, idx)
+				t.Errorf("details = %v, want to contain detail-%d", e.Details(), idx)
 			}
 		}(i)
 	}
 
 	wg.Wait()
 	assert.Empty(t, sentinel.Metadata())
-	assert.Empty(t, sentinel.Details)
+	assert.Empty(t, sentinel.Details())
 }
 
 func TestError_Format(t *testing.T) {
@@ -122,9 +122,17 @@ func TestError_Format(t *testing.T) {
 	assert.Contains(t, verbose, "details: [field 'age' invalid]")
 	assert.Contains(t, verbose, "metadata: map[req_id:req-1]")
 
-	// default verb 测试
-	unsupportedVerb := fmt.Sprintf("%d", err)
-	assert.Contains(t, unsupportedVerb, "%!d(errorx.Error=")
+	// 整数动词输出业务错误码
+	assert.Equal(t, "10001", fmt.Sprintf("%d", err))
+	assert.Equal(t, "2711", fmt.Sprintf("%x", err))
+	assert.Equal(t, "2711", fmt.Sprintf("%X", err))
+	assert.Equal(t, "23421", fmt.Sprintf("%o", err))
+	assert.Equal(t, "10011100010001", fmt.Sprintf("%b", err))
+	assert.Equal(t, "0o23421", fmt.Sprintf("%O", err))
+
+	// 未知动词保持稳定的 fmt 错误标记
+	unsupportedVerb := fmt.Sprintf("%t", err)
+	assert.Contains(t, unsupportedVerb, "%!t(errorx.Error=")
 }
 
 func TestError_LogValue(t *testing.T) {
@@ -165,7 +173,7 @@ func TestError_FromErrorAndIsCode(t *testing.T) {
 
 	from, ok := FromError(e)
 	assert.True(t, ok)
-	assert.Equal(t, CodeResourceNotFound, from.Code)
+	assert.Equal(t, CodeResourceNotFound, from.Code())
 
 	assert.True(t, IsCode(e, CodeResourceNotFound))
 	assert.False(t, IsCode(e, CodeInvalidParam))
@@ -174,7 +182,7 @@ func TestError_FromErrorAndIsCode(t *testing.T) {
 	wrapped := fmt.Errorf("wrapped: %w", e)
 	fromWrapped, ok := FromError(wrapped)
 	assert.True(t, ok)
-	assert.Equal(t, CodeResourceNotFound, fromWrapped.Code)
+	assert.Equal(t, CodeResourceNotFound, fromWrapped.Code())
 	assert.True(t, IsCode(wrapped, CodeResourceNotFound))
 
 	// 普通 error
@@ -246,7 +254,7 @@ func TestError_StackTracing(t *testing.T) {
 
 	explicitFormatStackErr := ErrorfWithStack(CodeForbidden, "无权访问 %s", "/admin")
 	assert.NotEmpty(t, explicitFormatStackErr.Stack())
-	assert.Equal(t, "无权访问 /admin", explicitFormatStackErr.Msg)
+	assert.Equal(t, "无权访问 /admin", explicitFormatStackErr.Msg())
 
 	// 5. BizCode 扩展方法构建
 	bizServerErr := CodeSystemError.Error("系统服务异常")
@@ -260,7 +268,7 @@ func TestError_StackTracing(t *testing.T) {
 
 	bizFormatStackErr := CodeInvalidParam.ErrorfWithStack("字段 %s 无效", "age")
 	assert.NotEmpty(t, bizFormatStackErr.Stack())
-	assert.Equal(t, "字段 age 无效", bizFormatStackErr.Msg)
+	assert.Equal(t, "字段 age 无效", bizFormatStackErr.Msg())
 }
 
 func TestError_StackTopFrameIsCaller(t *testing.T) {

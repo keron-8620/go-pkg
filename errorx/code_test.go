@@ -46,18 +46,18 @@ func TestBizCode_Basics(t *testing.T) {
 func TestBizCode_ErrorConstructors(t *testing.T) {
 	err1 := CodeInvalidParam.Error()
 	assert.NotNil(t, err1)
-	assert.Equal(t, CodeInvalidParam, err1.Code)
-	assert.Equal(t, "参数校验失败", err1.Msg)
+	assert.Equal(t, CodeInvalidParam, err1.Code())
+	assert.Equal(t, "参数校验失败", err1.Msg())
 
 	err2 := CodeResourceNotFound.Error("指定订单不存在")
 	assert.NotNil(t, err2)
-	assert.Equal(t, CodeResourceNotFound, err2.Code)
-	assert.Equal(t, "指定订单不存在", err2.Msg)
+	assert.Equal(t, CodeResourceNotFound, err2.Code())
+	assert.Equal(t, "指定订单不存在", err2.Msg())
 
 	err3 := CodeInvalidFormat.Errorf("字段 %s 格式错误", "email")
 	assert.NotNil(t, err3)
-	assert.Equal(t, CodeInvalidFormat, err3.Code)
-	assert.Equal(t, "字段 email 格式错误", err3.Msg)
+	assert.Equal(t, CodeInvalidFormat, err3.Code())
+	assert.Equal(t, "字段 email 格式错误", err3.Msg())
 }
 
 func TestBizCode_HTTPStatusMapping(t *testing.T) {

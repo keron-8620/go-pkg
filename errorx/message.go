@@ -1,7 +1,6 @@
 package errorx
 
 import (
-	"maps"
 	"sync"
 )
 
@@ -12,6 +11,7 @@ var (
 	// builtinErrorMessages 保存错误码内置的默认文案。
 	// 注意：错误码别名（如 CodeRecordNotFound、CodeRateLimitExceeded）不能在此重复登记，
 	// 否则会因 map key 重复而编译失败；别名会直接复用规范错误码的文案。
+	// #nosec G101 -- these are human-readable error messages, not credentials.
 	builtinErrorMessages = map[BizCode]string{
 		CodeOK: "ok",
 
@@ -62,6 +62,18 @@ var (
 		CodeDryRunModeUnsupported:         "不支持干运行模式",
 		CodeInvalidDB:                     "无效的数据库连接",
 
+		// 数据库/ORM 使用方式错误（服务端编程错误）
+		CodeMissingWhereClause:   "缺少where条件",
+		CodePrimaryKeyRequired:   "主键未设置",
+		CodeModelValueRequired:   "模型值未设置",
+		CodeSubQueryRequired:     "子查询未设置",
+		CodeInvalidData:          "无效的数据",
+		CodeInvalidField:         "无效的字段",
+		CodeEmptySlice:           "数组不能为空",
+		CodeInvalidValue:         "无效的数据类型",
+		CodeInvalidValueOfLength: "关联值无效, 长度不匹配",
+		CodePreloadNotAllowed:    "使用计数时不允许预加载",
+
 		// 3xxxx 外部依赖 / 下游基础设施 / 远程连接
 		CodeExternalError:         "依赖服务异常，请稍后重试",
 		CodeThirdPartyError:       "第三方服务调用失败",
@@ -83,31 +95,33 @@ var (
 		CodeDuplicatedKey:           "唯一性约束冲突",
 		CodeForeignKeyViolated:      "外键约束冲突",
 		CodeCheckConstraintViolated: "检查约束冲突",
-		CodeMissingWhereClause:      "缺少where条件",
-		CodePrimaryKeyRequired:      "主键未设置",
-		CodeModelValueRequired:      "模型值未设置",
-		CodeSubQueryRequired:        "子查询未设置",
-		CodeInvalidData:             "无效的数据",
-		CodeInvalidField:            "无效的字段",
-		CodeEmptySlice:              "数组不能为空",
-		CodeInvalidValue:            "无效的数据类型",
-		CodeInvalidValueOfLength:    "关联值无效, 长度不匹配",
-		CodePreloadNotAllowed:       "使用计数时不允许预加载",
 	}
 )
 
 // RegisterErrorMessage 注册或覆盖单个错误码的默认提示信息（并发安全）。
+// 传入空字符串表示注销该错误码的自定义文案，恢复内置默认文案。
 func RegisterErrorMessage(code BizCode, msg string) {
 	msgMu.Lock()
 	defer msgMu.Unlock()
+	if msg == "" {
+		delete(customErrorMessages, code)
+		return
+	}
 	customErrorMessages[code] = msg
 }
 
 // RegisterErrorMessages 批量注册或覆盖错误码的默认提示信息（并发安全）。
+// map 中值为空字符串的条目等同于注销该错误码的自定义文案。
 func RegisterErrorMessages(msgs map[BizCode]string) {
 	msgMu.Lock()
 	defer msgMu.Unlock()
-	maps.Copy(customErrorMessages, msgs)
+	for code, msg := range msgs {
+		if msg == "" {
+			delete(customErrorMessages, code)
+			continue
+		}
+		customErrorMessages[code] = msg
+	}
 }
 
 // UnregisterErrorMessage 移除指定错误码自定义的提示信息（并发安全），恢复内置默认文案。

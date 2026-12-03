@@ -1,9 +1,8 @@
 package errorx
 
 import (
+	"errors"
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 func BenchmarkNew_ClientCode(b *testing.B) {
@@ -21,9 +20,10 @@ func BenchmarkNew_ServerCode(b *testing.B) {
 }
 
 func BenchmarkFromDBError(b *testing.B) {
+	cause := errors.New("record not found")
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = FromDBError(gorm.ErrRecordNotFound)
+		_ = FromDBError(cause)
 	}
 }
 
@@ -34,5 +34,21 @@ func BenchmarkIsCode(b *testing.B) {
 		if !IsCode(err, CodeInvalidParam) {
 			b.Fatal("IsCode returned false")
 		}
+	}
+}
+
+func BenchmarkWrap_ServerCode(b *testing.B) {
+	cause := errors.New("invalid db")
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = Wrap(cause, CodeSystemError, "")
+	}
+}
+
+func BenchmarkIsCode_Miss(b *testing.B) {
+	err := CodeInvalidParam.Error()
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = IsCode(err, CodeForbidden)
 	}
 }

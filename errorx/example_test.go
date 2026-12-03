@@ -16,14 +16,14 @@ func (exampleResponseContext) AbortWithStatusJSON(status int, obj any) {
 
 func Example() {
 	err := errorx.CodeInvalidParam.Error()
-	fmt.Printf("code=%d msg=%s\n", err.Code, err.Msg)
+	fmt.Printf("code=%d msg=%s\n", err.Code(), err.Msg())
 	// Output: code=10001 msg=参数校验失败
 }
 
 func ExampleError_WithDetails() {
 	err := errorx.CodeValidationFailed.Error().
 		WithDetails("email invalid", "age must be positive")
-	fmt.Printf("%d %s %d\n", err.Code, err.Msg, len(err.Details))
+	fmt.Printf("%d %s %d\n", err.Code(), err.Msg(), len(err.Details()))
 	// Output: 10006 参数验证错误 2
 }
 
@@ -32,7 +32,7 @@ func ExampleFromError() {
 	err := fmt.Errorf("query failed: %w", inner)
 
 	bizErr, ok := errorx.FromError(err)
-	fmt.Println(ok, bizErr.Code == errorx.CodeResourceNotFound)
+	fmt.Println(ok, bizErr.Code() == errorx.CodeResourceNotFound)
 	// Output: true true
 }
 

@@ -46,6 +46,8 @@ func (m *mockResponseContext) AbortWithStatusJSON(code int, jsonObj any) {
 }
 
 func TestRespondWithError_NilInputs(t *testing.T) {
+	buf := captureSlog(t)
+
 	// 1. nil context, nil error
 	RespondWithError(nil, nil)
 
@@ -54,9 +56,11 @@ func TestRespondWithError_NilInputs(t *testing.T) {
 	RespondWithError(mock, nil)
 	assert.False(t, mock.called)
 
-	// 3. nil context, non-nil error
+	// 3. nil context, non-nil error：无法写回响应时必须留下日志
 	RespondWithError(nil, CodeInvalidParam.Error())
 	assert.False(t, mock.called)
+	assert.Contains(t, buf.String(), "nil response context")
+	assert.Contains(t, buf.String(), "参数校验失败")
 }
 
 func TestRespondWithError_BizError(t *testing.T) {
@@ -97,7 +101,7 @@ func TestRespondWithError_StandardError(t *testing.T) {
 	assert.True(t, mock.called)
 	assert.Equal(t, http.StatusInternalServerError, mock.statusCode)
 	assert.Equal(t, CodeSystemError.Int(), mock.body["code"])
-	assert.Equal(t, CodeSystemError.Message(), mock.body["msg"])
+	assert.Equal(t, publicServerErrorMessage, mock.body["msg"])
 	assert.Nil(t, mock.body["data"])
 	assert.Contains(t, buf.String(), "raw database dead lock error")
 }
@@ -149,7 +153,7 @@ func TestRecover(t *testing.T) {
 	assert.True(t, mock.called)
 	assert.Equal(t, http.StatusInternalServerError, mock.statusCode)
 	assert.Equal(t, CodePanic.Int(), mock.body["code"])
-	assert.Equal(t, CodePanic.Message(), mock.body["msg"])
+	assert.Equal(t, publicServerErrorMessage, mock.body["msg"])
 	assert.Contains(t, buf.String(), "系统发生未处理异常")
 }
 
