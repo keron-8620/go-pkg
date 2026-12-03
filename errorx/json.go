@@ -1,6 +1,9 @@
 package errorx
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // jsonError 是 Error / *Error 直接 JSON 序列化时使用的响应体结构，
 // 字段与 RespondWithError 写回的 {code,msg,data} 完全一致。
@@ -38,12 +41,24 @@ func (e Error) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON 从 {code,msg,data} 响应体中恢复业务错误码。
 // Msg/Details/PublicMsg 属于内部诊断信息，不会从客户端可见的响应体反序列化；
 // 如需读取完整响应，请使用独立的 DTO。
+//
+// 只接受正数码值：CodeOK（0）、负数与缺失 code 都表示这不是一个错误响应，
+// 返回错误且不修改接收者；未知正数码按原样恢复，便于跨服务透传自定义错误码。
+//
+// nil 接收者直接返回 nil：Error 的其余方法都是 nil 安全的，反序列化路径
+// （如 map[string]*Error 中缺失的 value）不应因未分配指针而 panic。
 func (e *Error) UnmarshalJSON(data []byte) error {
+	if e == nil {
+		return nil
+	}
 	var payload struct {
 		Code int `json:"code"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
+	}
+	if payload.Code <= 0 {
+		return fmt.Errorf("errorx: invalid biz code %d", payload.Code)
 	}
 	// 反序列化按值替换，避免复用旧实例时残留内部诊断字段。
 	*e = Error{data: &errorData{code: BizCode(payload.Code)}}

@@ -20,7 +20,7 @@ func TestError_MarshalJSON(t *testing.T) {
 	})
 
 	t.Run("5xx redacts msg and details", func(t *testing.T) {
-		err := New(CodeDBError, "pq: password authentication failed for user app").
+		err := testRegistry.New(CodeDBError, "pq: password authentication failed for user app").
 			WithDetails("trace-1")
 		data, marshalErr := json.Marshal(err)
 		require.NoError(t, marshalErr)
@@ -34,7 +34,7 @@ func TestError_MarshalJSON(t *testing.T) {
 	})
 
 	t.Run("5xx uses PublicMsg", func(t *testing.T) {
-		err := New(CodeSystemError, "连接 db-01 失败").
+		err := testRegistry.New(CodeSystemError, "连接 db-01 失败").
 			WithPublicMessage("服务暂时不可用").
 			WithDetails("trace-2")
 		data, marshalErr := json.Marshal(err)
@@ -47,7 +47,7 @@ func TestError_MarshalJSON(t *testing.T) {
 	})
 
 	t.Run("4xx keeps msg and details", func(t *testing.T) {
-		err := New(CodeInvalidParam, "年龄必须大于 0").
+		err := testRegistry.New(CodeInvalidParam, "年龄必须大于 0").
 			WithDetails(map[string]any{"field": "age"})
 		data, marshalErr := json.Marshal(err)
 		require.NoError(t, marshalErr)
@@ -59,18 +59,18 @@ func TestError_MarshalJSON(t *testing.T) {
 	})
 
 	t.Run("4xx empty msg falls back to code message", func(t *testing.T) {
-		data, marshalErr := json.Marshal(New(CodeInvalidParam, ""))
+		data, marshalErr := json.Marshal(testRegistry.New(CodeInvalidParam, ""))
 		require.NoError(t, marshalErr)
 
 		payload := string(data)
-		assert.Contains(t, payload, `"msg":"`+CodeInvalidParam.Message()+`"`)
+		assert.Contains(t, payload, `"msg":"`+testRegistry.Message(CodeInvalidParam)+`"`)
 		assert.Contains(t, payload, `"data":null`)
 	})
 
 	t.Run("CodeOK misuse is normalized to system error", func(t *testing.T) {
 		// CodeOK 不是错误：直接序列化时与 RespondWithError 一致，按 CodeSystemError
 		// 输出，绝不返回 code=0；误带的 PublicMsg/Details 同样被丢弃。
-		err := New(CodeOK, "not an error").WithPublicMessage("ignored")
+		err := testRegistry.New(CodeOK, "not an error").WithPublicMessage("ignored")
 		data, marshalErr := json.Marshal(err)
 		require.NoError(t, marshalErr)
 		assert.JSONEq(t,
@@ -79,7 +79,7 @@ func TestError_MarshalJSON(t *testing.T) {
 	})
 
 	t.Run("metadata cause and stack are never serialized", func(t *testing.T) {
-		err := New(CodeDBError, "boom").
+		err := testRegistry.New(CodeDBError, "boom").
 			WithField("secret", "s3cr3t").
 			WithCause(fmt.Errorf("underlying: token=abc"))
 		data, marshalErr := json.Marshal(err)
@@ -93,7 +93,7 @@ func TestError_MarshalJSON(t *testing.T) {
 	})
 
 	t.Run("value serialization does not leak", func(t *testing.T) {
-		err := New(CodeDBError, "pq: password authentication failed for user app").
+		err := testRegistry.New(CodeDBError, "pq: password authentication failed for user app").
 			WithDetails("trace-1")
 
 		// MarshalJSON 定义在值接收者上，Error 值与 *Error 一样走脱敏逻辑。
@@ -126,16 +126,53 @@ func TestError_UnmarshalJSON(t *testing.T) {
 	})
 
 	t.Run("reuse clears stale internal fields", func(t *testing.T) {
-		got := New(CodeInvalidParam, "old").WithDetails("trace")
+		got := testRegistry.New(CodeInvalidParam, "old").WithDetails("trace")
 		require.NoError(t, json.Unmarshal([]byte(`{"code":20001}`), got))
 		assert.Equal(t, BizCode(20001), got.Code())
 		assert.Empty(t, got.Msg())
 		assert.Empty(t, got.Details())
 	})
 
-	t.Run("missing code leaves zero value", func(t *testing.T) {
+	t.Run("rejects non-positive code and keeps receiver unchanged", func(t *testing.T) {
+		for _, payload := range []string{`{"code":0}`, `{"code":-1}`, `{"msg":"x"}`} {
+			got := testRegistry.New(CodeInvalidParam, "old").WithDetails("trace")
+			err := json.Unmarshal([]byte(payload), got)
+			require.Error(t, err)
+			assert.Equal(t, CodeInvalidParam, got.Code())
+			assert.Equal(t, "old", got.Msg())
+			assert.Equal(t, []any{"trace"}, got.Details())
+		}
+	})
+
+	t.Run("accepts unknown positive code", func(t *testing.T) {
 		var got Error
-		require.NoError(t, json.Unmarshal([]byte(`{"msg":"x"}`), &got))
-		assert.Equal(t, CodeOK, got.Code())
+		require.NoError(t, json.Unmarshal([]byte(`{"code":98765}`), &got))
+		assert.Equal(t, BizCode(98765), got.Code())
+	})
+}
+
+// FuzzUnmarshalJSON 保证任意输入都不会 panic；合法响应只恢复正数码值。
+func FuzzUnmarshalJSON(f *testing.F) {
+	for _, seed := range [][]byte{
+		[]byte(`{"code":10404}`),
+		[]byte(`{"code":0}`),
+		[]byte(`{"code":-1}`),
+		[]byte(`{"code":"x"}`),
+		[]byte(`null`),
+		[]byte(`{}`),
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var e Error
+		_ = e.UnmarshalJSON(data)
+	})
+}
+
+// TestUnmarshalJSON_NilReceiver 验证 nil *Error 反序列化不会 panic（nil-safe 方法约定）。
+func TestUnmarshalJSON_NilReceiver(t *testing.T) {
+	var e *Error
+	assert.NotPanics(t, func() {
+		assert.NoError(t, e.UnmarshalJSON([]byte(`{"code":10001}`)))
 	})
 }

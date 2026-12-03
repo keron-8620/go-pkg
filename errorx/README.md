@@ -8,6 +8,7 @@
 import "github.com/keron-8620/go-pkg/errorx"
 
 reg := errorx.NewRegistry(errorx.Options{}) // 应用启动时创建，按需注入 Options
+// Registry 含锁与 atomic 状态，创建后请始终传递同一 *Registry，不要按值复制。
 ```
 
 要求 Go 1.24 及以上（基准测试使用 `testing.B.Loop`；运行时只依赖标准库，不依赖 Web 框架或 ORM）。变更记录见 [CHANGELOG.md](CHANGELOG.md)。
@@ -95,7 +96,7 @@ codes := errorx.Codes(err)            // 错误链中全部业务错误码（按
 
 - `IsCode`/`Codes` 沿 `Unwrap`/`errors.Join` 遍历错误链，最多 64 层：循环或异常深的错误链会被截断（`IsCode` 按未命中处理，`Codes` 返回已收集部分），不会挂死；正常业务错误链远低于该上限。
 - `FromError` 只返回错误链中最外层的 `*Error`，`Codes` 会枚举链上全部业务错误码（按出现顺序去重）。
-- `WithDetails` 会在传入时深拷贝明细；`Details()` 返回的也是深拷贝。非敏感错误（4xx 业务/客户端错误）的明细会原样返回客户端；2xxxx/3xxxx、未知码与自定义 5xx 一律不返回。`*Error` 的 `%+v`/slog 仍会展示明细用于日志，请勿放入敏感数据。
+- `WithDetails` 会在传入时深拷贝明细；`Details()` 返回的也是深拷贝。覆盖 map/slice/指针/数组与结构体的导出字段；结构体的未导出字段是有意例外（保持浅拷贝），避免破坏 `time.Time` 等标准库类型。非敏感错误（4xx 业务/客户端错误）的明细会原样返回客户端；2xxxx/3xxxx、未知码与自定义 5xx 一律不返回。`*Error` 的 `%+v`/slog 仍会展示明细用于日志，请勿放入敏感数据。
 
 ### 错误码方法
 
@@ -174,13 +175,15 @@ defer reg.RecoverWithFilter(c, func(v any) bool {
 - 响应体 `msg` 的取值顺序：`PublicMsg()` > 敏感错误固定安全文案（`系统繁忙，请稍后重试`）> 非敏感错误的 `Msg()`。敏感错误包括 2xxxx、3xxxx、未知码、以及最终映射为 5xx 的错误；即使把 `CodeDBError` 自定义映射成 400，也不会把 SQL/下游地址/ORM 细节写回客户端。敏感错误的 `data` 恒为 `null`，`Details()` 只在非敏感错误（通常是 4xx 客户端/业务错误）返回，完整信息仍写入日志。
 - 直接 `json.Marshal(err)` 或 `c.JSON(status, err)` 也会走 `Error.MarshalJSON`，与 `RespondWithError` 使用同一套脱敏规则（`msg` 采用公开文案，且不输出 `metadata`、`cause` 与调用栈）；推荐仍然使用 `RespondWithError`，避免自己计算 HTTP 状态码。敏感错误即使被自定义为 4xx，`msg`/`data` 仍会被抑制；非敏感错误的 `Details()` 会原样返回给客户端，请勿放入敏感数据。`MarshalJSON` 定义在值接收者上，`*Error` 与 `Error` 值都会脱敏；`json.Marshal((*Error)(nil))` 输出 `null`，但直接调用 nil 指针的 `.MarshalJSON()` 会 panic。
 - 误用 `CodeOK` 调用 `RespondWithError` 或直接 `json.Marshal(err)` 时按 `CodeSystemError`（500）处理，不会返回 200/code=0（`MarshalJSON` 为保证序列化无副作用，不额外记录日志）。
+- `(*Error).UnmarshalJSON` 只恢复正数码值：`{"code":0}`、负数或缺失 `code` 会返回错误且不改动接收者；`msg`/`data` 不会从响应体恢复，读取完整响应请使用独立 DTO。
+- `Error` 值的 `String()` 对敏感错误只输出错误码，`(*Error).Error()` 仍包含 msg/cause（面向日志）；把错误交给 `fmt`/slog 时请按用途选择值或指针。
 - `c == nil` 时不静默丢弃错误，会通过当前 logger 记录一条 Error 日志。
 - 5xx 响应会自动通过当前 logger 记录一条错误日志（含 code、msg、cause、stack）；可通过 `reg.SetAutoLog(false)` 关闭。可用 `reg.SetLogger(logger)` 注入自定义 `*slog.Logger`，传入 `nil` 恢复 `slog.Default()`。
 - `reg.Recover(c)` 捕获 panic 后返回 `CodePanic`（20003/500），panic 信息与 `debug.Stack()` 存入错误元数据（不返回给客户端）；panic 现场会**始终**通过当前 logger 记录一次，不受 `SetAutoLog(false)` 影响（且不会重复记录 5xx 响应日志）。`RecoverWithFilter` 的 filter 返回 false 时保持原 panic 继续向上传播。
 
 ### 状态码映射
 
-映射优先级：**自定义注册 > 精确匹配 > 区间兜底**。注册时只接受 `200`–`599` 且排除 `204`/`205`/`304` 的状态码（这些状态码不允许或通常不携带响应体，写 JSON 时容易被框架丢弃或 panic）；非法值会被忽略并记录 Warn。未登记的未知错误码按区间兜底，`5xxxx` 归为 500 而不是 200。
+映射优先级：**自定义注册 > 精确匹配 > 区间兜底**。注册时只接受 `400`–`599` 的状态码：错误响应不允许 2xx/3xx（会让客户端误判成功或触发重定向），204/205/304 也不携带响应体；非法值会被忽略并记录 Warn。未登记的未知错误码按区间兜底，`5xxxx` 归为 500 而不是 200。
 
 | 错误码 | HTTP 状态码 |
 | --- | --- |

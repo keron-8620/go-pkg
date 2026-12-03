@@ -59,7 +59,7 @@ func deepCopyValue(rv reflect.Value, seen map[visit]reflect.Value) reflect.Value
 		out := reflect.New(rv.Type()).Elem()
 		out.Set(deepCopyValue(rv.Elem(), seen))
 		return out
-	case reflect.Ptr:
+	case reflect.Pointer:
 		if rv.IsNil() {
 			return rv
 		}
@@ -83,7 +83,9 @@ func deepCopyValue(rv reflect.Value, seen map[visit]reflect.Value) reflect.Value
 		seen[key] = out
 		iter := rv.MapRange()
 		for iter.Next() {
-			out.SetMapIndex(iter.Key(), deepCopyValue(iter.Value(), seen))
+			// key 也要深拷贝：若 key 为指针/结构体，直接共享会让调用方改 key
+			// 指向的数据时，两个错误实例的 metadata/Details 同步变化。
+			out.SetMapIndex(deepCopyValue(iter.Key(), seen), deepCopyValue(iter.Value(), seen))
 		}
 		return out
 	case reflect.Slice:

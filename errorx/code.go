@@ -146,19 +146,11 @@ const (
 	httpStatusClientClosedRequest   = 499 // nginx 扩展的 "Client Closed Request"
 )
 
-// validHTTPStatus 判断状态码是否适合作为带 JSON body 的最终 HTTP 响应。
-// 除 200–599 范围外，还排除 204/205/304：这些状态码按 RFC 不允许/通常不携带
-// 响应体，用 AbortWithStatusJSON 写回时多数框架会丢弃 body 或直接 panic。
+// validHTTPStatus 判断状态码是否适合作为错误响应的最终 HTTP 状态。
+// 错误响应只接受 400–599：2xx/3xx 会让客户端把错误误判为成功（3xx 还会触发
+// 重定向），而 204/205/304 按 RFC 不携带响应体、无法写回 JSON body，均拒绝。
 func validHTTPStatus(status int) bool {
-	if status < 200 || status > 599 {
-		return false
-	}
-	switch status {
-	case 204, 205, 304:
-		return false
-	default:
-		return true
-	}
+	return status >= 400 && status <= 599
 }
 
 // Int 返回整型错误码。

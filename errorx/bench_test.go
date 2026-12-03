@@ -8,14 +8,14 @@ import (
 func BenchmarkNew_ClientCode(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = CodeInvalidParam.Error()
+		_ = testRegistry.New(CodeInvalidParam, "")
 	}
 }
 
 func BenchmarkNew_ServerCode(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = CodeSystemError.Error()
+		_ = testRegistry.New(CodeSystemError, "")
 	}
 }
 
@@ -23,12 +23,12 @@ func BenchmarkFromDBError(b *testing.B) {
 	cause := errors.New("record not found")
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = FromDBError(cause)
+		_ = testRegistry.FromDBError(cause)
 	}
 }
 
 func BenchmarkIsCode(b *testing.B) {
-	err := CodeInvalidParam.Error()
+	err := testRegistry.New(CodeInvalidParam, "")
 	b.ReportAllocs()
 	for b.Loop() {
 		if !IsCode(err, CodeInvalidParam) {
@@ -41,12 +41,12 @@ func BenchmarkWrap_ServerCode(b *testing.B) {
 	cause := errors.New("invalid db")
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = Wrap(cause, CodeSystemError, "")
+		_ = testRegistry.Wrap(cause, CodeSystemError, "")
 	}
 }
 
 func BenchmarkIsCode_Miss(b *testing.B) {
-	err := CodeInvalidParam.Error()
+	err := testRegistry.New(CodeInvalidParam, "")
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = IsCode(err, CodeForbidden)

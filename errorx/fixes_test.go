@@ -57,7 +57,7 @@ func TestNewWithStack_StackTopFrameIsCaller(t *testing.T) {
 
 // TestIsCode_ZeroAlloc 验证 IsCode 不再为每次比较分配临时 *Error。
 func TestIsCode_ZeroAlloc(t *testing.T) {
-	e := CodeInvalidParam.Error()
+	e := testRegistry.New(CodeInvalidParam, "")
 	wrapped := fmt.Errorf("layer: %w", e)
 	plain := errors.New("plain")
 
@@ -73,7 +73,7 @@ func TestIsCode_ZeroAlloc(t *testing.T) {
 // TestWrap_AllocsBounded 验证 Wrap 不再重复捕获两份调用栈。
 func TestWrap_AllocsBounded(t *testing.T) {
 	allocs := testing.AllocsPerRun(200, func() {
-		_ = Wrap(errors.New("db down"), CodeSystemError, "")
+		_ = testRegistry.Wrap(errors.New("db down"), CodeSystemError, "")
 	})
 	t.Logf("Wrap allocs/op = %.1f", allocs)
 	assert.LessOrEqual(t, allocs, 4.0, "Wrap should not capture duplicate stacks")
@@ -81,7 +81,7 @@ func TestWrap_AllocsBounded(t *testing.T) {
 
 // TestError_FormatDoesNotDuplicateMessage 验证 %+v 不会把 Msg 打印两遍。
 func TestError_FormatDoesNotDuplicateMessage(t *testing.T) {
-	e := New(CodeSystemError, "系统故障")
+	e := testRegistry.New(CodeSystemError, "系统故障")
 	out := fmt.Sprintf("%+v", e)
 	assert.Equal(t, 1, strings.Count(out, "系统故障"), "output: %s", out)
 	assert.Contains(t, out, "code = 20000")
@@ -100,26 +100,26 @@ func TestError_NilFormatting(t *testing.T) {
 // TestRegisterErrorMessage_EmptyRestoresBuiltin 验证空文案等同于注销自定义文案，
 // 从而解除对内置文案的遮蔽。
 func TestRegisterErrorMessage_EmptyRestoresBuiltin(t *testing.T) {
-	defer ResetErrorMessages()
+	defer testRegistry.ResetErrorMessages()
 
-	RegisterErrorMessage(CodeInvalidParam, "自定义参数错误")
-	assert.Equal(t, "自定义参数错误", New(CodeInvalidParam, "").Msg())
+	testRegistry.RegisterErrorMessage(CodeInvalidParam, "自定义参数错误")
+	assert.Equal(t, "自定义参数错误", testRegistry.New(CodeInvalidParam, "").Msg())
 
-	RegisterErrorMessage(CodeInvalidParam, "")
-	assert.Equal(t, "参数校验失败", New(CodeInvalidParam, "").Msg())
-	assert.Equal(t, "参数校验失败", CodeInvalidParam.Message())
+	testRegistry.RegisterErrorMessage(CodeInvalidParam, "")
+	assert.Equal(t, "参数校验失败", testRegistry.New(CodeInvalidParam, "").Msg())
+	assert.Equal(t, "参数校验失败", testRegistry.Message(CodeInvalidParam))
 
-	RegisterErrorMessages(map[BizCode]string{
+	testRegistry.RegisterErrorMessages(map[BizCode]string{
 		CodeInvalidParam: "批量自定义",
 		CodeMissingParam: "批量自定义2",
 	})
-	assert.Equal(t, "批量自定义", CodeInvalidParam.Message())
-	RegisterErrorMessages(map[BizCode]string{
+	assert.Equal(t, "批量自定义", testRegistry.Message(CodeInvalidParam))
+	testRegistry.RegisterErrorMessages(map[BizCode]string{
 		CodeInvalidParam: "",
 		CodeMissingParam: "",
 	})
-	assert.Equal(t, "参数校验失败", CodeInvalidParam.Message())
-	assert.Equal(t, "缺少必要参数", CodeMissingParam.Message())
+	assert.Equal(t, "参数校验失败", testRegistry.Message(CodeInvalidParam))
+	assert.Equal(t, "缺少必要参数", testRegistry.Message(CodeMissingParam))
 }
 
 // TestDefaultMsg_CategoryFallback 验证未登记文案的错误码按分类返回兜底文案。
@@ -133,14 +133,14 @@ func TestDefaultMsg_CategoryFallback(t *testing.T) {
 		BizCode(59999): "内部服务错误",
 	}
 	for code, want := range cases {
-		assert.Equal(t, want, code.Message(), "code %d", code)
+		assert.Equal(t, want, testRegistry.Message(code), "code %d", code)
 	}
 }
 
 // TestError_IsTypedNilTarget 验证 errors.Is 遇到 typed-nil 的 *Error 目标时安全返回 false。
 func TestError_IsTypedNilTarget(t *testing.T) {
 	var typedNil *Error
-	err := CodeInvalidParam.Error()
+	err := testRegistry.New(CodeInvalidParam, "")
 
 	assert.False(t, errors.Is(err, typedNil), "typed-nil target must not match")
 	assert.False(t, errors.Is(errors.New("plain"), typedNil))
@@ -167,7 +167,7 @@ func TestIsCode_CustomIsFallback(t *testing.T) {
 	wrapped := fmt.Errorf("layer: %w", isMatcher{target: CodeForbidden})
 	assert.True(t, IsCode(wrapped, CodeForbidden))
 
-	joined := errors.Join(CodeInvalidParam.Error(), isMatcher{target: CodeForbidden})
+	joined := errors.Join(testRegistry.New(CodeInvalidParam, ""), isMatcher{target: CodeForbidden})
 	assert.True(t, IsCode(joined, CodeForbidden))
 	assert.False(t, IsCode(joined, CodeExternalError))
 
@@ -189,7 +189,7 @@ func TestFromDBError_GenericWordsExactMatch(t *testing.T) {
 		"invalid transaction state",
 	}
 	for _, msg := range unrelated {
-		mapped := FromDBError(errors.New(msg))
+		mapped := testRegistry.FromDBError(errors.New(msg))
 		assert.Equal(t, CodeDBError, mapped.Code(), "msg %q should not be treated as a GORM sentinel", msg)
 	}
 
@@ -201,7 +201,7 @@ func TestFromDBError_GenericWordsExactMatch(t *testing.T) {
 		"store: registered":       CodeRegistered,
 	}
 	for msg, want := range matched {
-		assert.Equal(t, want, FromDBError(errors.New(msg)).Code(), "msg %q", msg)
+		assert.Equal(t, want, testRegistry.FromDBError(errors.New(msg)).Code(), "msg %q", msg)
 	}
 
 	assert.False(t, IsRecordNotFound(errors.New("driver already registered")))
@@ -219,13 +219,13 @@ func TestError_NilReceiverMethods(t *testing.T) {
 	var e *Error
 	assert.Empty(t, e.Error())
 	assert.True(t, e.Is(nil))
-	assert.False(t, CodeInvalidParam.Error().Is(nil))
-	assert.False(t, e.Is(CodeInvalidParam.Error()))
+	assert.False(t, testRegistry.New(CodeInvalidParam, "").Is(nil))
+	assert.False(t, e.Is(testRegistry.New(CodeInvalidParam, "")))
 }
 
 // TestWithMetadata_Empty 验证空元数据返回克隆副本而不是直接返回原对象。
 func TestWithMetadata_Empty(t *testing.T) {
-	e := CodeInvalidParam.Error()
+	e := testRegistry.New(CodeInvalidParam, "")
 	clone := e.WithMetadata(nil)
 	require.NotNil(t, clone)
 	assert.NotSame(t, e, clone)
@@ -235,7 +235,7 @@ func TestWithMetadata_Empty(t *testing.T) {
 
 // TestFormat_VerboseWithCause 验证 %+v 会打印 cause 文本。
 func TestFormat_VerboseWithCause(t *testing.T) {
-	e := Wrap(errors.New("boom"), CodeSystemError, "系统故障")
+	e := testRegistry.Wrap(errors.New("boom"), CodeSystemError, "系统故障")
 	out := fmt.Sprintf("%+v", e)
 	assert.Contains(t, out, "boom")
 	assert.Contains(t, out, "error: code = 20000 msg = 系统故障")
@@ -257,14 +257,14 @@ func TestCodes_WrappedPlain(t *testing.T) {
 
 // TestHTTPStatus_UnknownCode 验证未落入任何分类区间的错误码兜底为 500。
 func TestHTTPStatus_UnknownCode(t *testing.T) {
-	assert.Equal(t, httpStatusInternalServerError, BizCode(1).HTTPStatus())
-	assert.Equal(t, httpStatusBadGateway, BizCode(39999).HTTPStatus())
+	assert.Equal(t, httpStatusInternalServerError, testRegistry.HTTPStatus(BizCode(1)))
+	assert.Equal(t, httpStatusBadGateway, testRegistry.HTTPStatus(BizCode(39999)))
 }
 
 // TestFromDBError_SQLSentinels 验证 sql.ErrTxDone / sql.ErrConnDone 的映射。
 func TestFromDBError_SQLSentinels(t *testing.T) {
-	assert.Equal(t, CodeInvalidTransaction, FromDBError(sql.ErrTxDone).Code())
-	assert.Equal(t, CodeInvalidDB, FromDBError(sql.ErrConnDone).Code())
+	assert.Equal(t, CodeInvalidTransaction, testRegistry.FromDBError(sql.ErrTxDone).Code())
+	assert.Equal(t, CodeInvalidDB, testRegistry.FromDBError(sql.ErrConnDone).Code())
 }
 
 // TestCaptureStack_Empty 验证超出调用深度时返回 nil 而不是空切片。
@@ -274,7 +274,7 @@ func TestCaptureStack_Empty(t *testing.T) {
 
 // TestError_ErrorWithCause 验证 Error() 拼入 cause 文本。
 func TestError_ErrorWithCause(t *testing.T) {
-	e := Wrap(errors.New("boom"), CodeDBError, "")
+	e := testRegistry.Wrap(errors.New("boom"), CodeDBError, "")
 	assert.Equal(t, "error: code = 20001 msg = 数据服务异常, cause = boom", e.Error())
 }
 
@@ -311,7 +311,7 @@ func TestError_CycleGuards(t *testing.T) {
 	})
 
 	// *Error 自引用（异常构造）同样被深度上限截断。
-	self := New(CodeSystemError, "self")
+	self := testRegistry.New(CodeSystemError, "self")
 	self.data.cause = self
 	assert.NotPanics(t, func() {
 		assert.False(t, IsCode(self, CodeInvalidParam))
@@ -323,49 +323,49 @@ func TestError_CycleGuards(t *testing.T) {
 
 // TestError_MsgVariadicIgnoresExtras 固化 msg 变参的语义：只使用第一个参数。
 func TestError_MsgVariadicIgnoresExtras(t *testing.T) {
-	e := CodeInvalidParam.Error("first", "second")
+	e := testRegistry.New(CodeInvalidParam, "first")
 	assert.Equal(t, "first", e.Msg())
 
 	// msg[0] 为空串时退回默认文案，后续参数仍被忽略。
-	e = CodeInvalidParam.Error("", "second")
-	assert.Equal(t, CodeInvalidParam.Message(), e.Msg())
+	e = testRegistry.New(CodeInvalidParam, "")
+	assert.Equal(t, testRegistry.Message(CodeInvalidParam), e.Msg())
 	assert.NotEqual(t, "second", e.Msg())
 
 	// FromDBError 的覆盖文案同样只取第一个参数。
-	dbErr := FromDBError(errors.New("driver: bad connection"), "first", "second")
+	dbErr := testRegistry.FromDBError(errors.New("driver: bad connection"), "first", "second")
 	require.NotNil(t, dbErr)
 	assert.Equal(t, "first", dbErr.Msg())
 
-	dbErr = FromDBError(errors.New("driver: bad connection"), "", "second")
+	dbErr = testRegistry.FromDBError(errors.New("driver: bad connection"), "", "second")
 	require.NotNil(t, dbErr)
-	assert.Equal(t, dbErr.Code().Message(), dbErr.Msg())
+	assert.Equal(t, testRegistry.Message(dbErr.Code()), dbErr.Msg())
 	assert.NotEqual(t, "second", dbErr.Msg())
 }
 
 // TestUnknownServerCode_CapturesStack 验证未知 5xxxx 错误码按服务端错误处理并抓栈。
 func TestUnknownServerCode_CapturesStack(t *testing.T) {
 	unknown := BizCode(59999)
-	assert.Equal(t, httpStatusInternalServerError, unknown.HTTPStatus())
-	assert.True(t, unknown.shouldCaptureStack())
+	assert.Equal(t, httpStatusInternalServerError, testRegistry.HTTPStatus(unknown))
+	assert.True(t, testRegistry.shouldCaptureStack(unknown))
 
-	e := New(unknown, "")
+	e := testRegistry.New(unknown, "")
 	assert.Equal(t, unknown, e.Code())
 	assert.NotEmpty(t, e.Stack(), "unknown 5xx code must capture stack")
 
 	// 成功码、客户端错误与业务错误保持不抓栈，避免高频路径上的额外开销。
-	assert.False(t, CodeOK.shouldCaptureStack())
-	assert.Empty(t, New(CodeOK, "ok").Stack())
-	assert.False(t, CodeInvalidParam.shouldCaptureStack())
-	assert.False(t, BizCode(40001).shouldCaptureStack())
-	assert.False(t, BizCode(10001).shouldCaptureStack())
+	assert.False(t, testRegistry.shouldCaptureStack(CodeOK))
+	assert.Empty(t, testRegistry.New(CodeOK, "ok").Stack())
+	assert.False(t, testRegistry.shouldCaptureStack(CodeInvalidParam))
+	assert.False(t, testRegistry.shouldCaptureStack(BizCode(40001)))
+	assert.False(t, testRegistry.shouldCaptureStack(BizCode(10001)))
 }
 
 // TestRecover_LogsPanicWhenAutoLogDisabled 验证 panic 日志独立于 SetAutoLog，
 // 且 panic 响应路径不会重复记录 5xx 错误日志。
 func TestRecover_LogsPanicWhenAutoLogDisabled(t *testing.T) {
 	buf := captureSlog(t)
-	SetAutoLog(false)
-	t.Cleanup(func() { SetAutoLog(true) })
+	testRegistry.SetAutoLog(false)
+	t.Cleanup(func() { testRegistry.SetAutoLog(true) })
 
 	mock := &mockResponseContext{}
 	assert.NotPanics(t, func() {

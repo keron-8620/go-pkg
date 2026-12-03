@@ -32,6 +32,14 @@ type Options struct {
 //
 // Registry 的导出方法并发安全；错误实例在创建时会把 HTTP 状态固化到自身，
 // 因此创建后再修改 Registry 不会改变已存在错误的响应状态。
+//
+// 零值 Registry 也可直接使用：读取内置文案/状态映射与 slog.Default()，
+// 注册方法会懒初始化内部 map；但零值的自动日志开关为关闭状态，若需要
+// NewRegistry 的默认行为（开启 5xx 自动日志），请显式创建 Registry。
+//
+// Registry 含有 sync.RWMutex 与 atomic 字段，必须在首次使用后保持唯一指针：
+// 不要把 Registry 按值复制、拷贝或作为 map 的 value 直接传出，复制品会与原实例
+// 各自加锁、各自维护配置，导致并发与状态不一致问题（go vet 的 copylocks 也会报告）。
 type Registry struct {
 	mu       sync.RWMutex
 	statuses map[BizCode]int
@@ -100,7 +108,8 @@ func (r *Registry) logError(msg string, args ...any) {
 }
 
 // RegisterHTTPStatus 为指定错误码自定义绑定 HTTP 状态码（并发安全）。
-// 非法状态码（不在 200–599 范围内，或为 204/205/304）会被忽略并记录 Warn 日志。
+// 非法状态码（不是 400–599 范围内的错误响应状态码）会被忽略并记录 Warn 日志；
+// 2xx/3xx 以及 204/205/304 都不可用于错误响应。
 func (r *Registry) RegisterHTTPStatus(code BizCode, status int) {
 	if !validHTTPStatus(status) {
 		r.logWarn("errorx: invalid HTTP status ignored", "code", code, "status", status)

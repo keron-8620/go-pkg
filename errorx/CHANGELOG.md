@@ -71,7 +71,8 @@
   分别返回 499 / 504，而不是统一 500。
 - `Recover` / `RecoverWithFilter` / `RespondWithError` 在包内构造错误时不再抓取只会
   指向 `http.go` 的调用栈；真实 panic 栈保存在 `metadata["stack"]`。
-- `(*Registry).RegisterHTTPStatus` 只接受 200–599 且排除 204/205/304 的状态码；非法值忽略并记录 Warn。
+- `(*Registry).RegisterHTTPStatus` 只接受 400–599 的错误响应状态码；2xx/3xx 与
+  204/205/304 等不携带响应体的状态码一律拒绝，非法值忽略并记录 Warn。
 - `(*Registry).FromDBError` 对 `CodeOK` 归一为 `CodeSystemError`；传入 msg 覆盖时清空旧 `PublicMsg()`。
 - `Registry.FromDBError` 文档明确：错误链中已有 `*Error` 保留原始堆栈（无栈也不补栈），
   只有新建错误才抓栈。
@@ -79,6 +80,14 @@
 
 ### 修复
 
+- `(*Error).UnmarshalJSON` 在 nil 接收者上直接返回 nil，不再 panic；与 `*Error`
+  其余 nil-safe 方法保持一致。
+- `(*Error).UnmarshalJSON` 只接受正数码值：`{"code":0}`、负数与缺失 `code` 返回
+  错误且不修改接收者；未知正数码按原样恢复。
+- `Registry.FromDBError` 把 typed-nil 错误（接口非 nil、底层指针为 nil）按无错误
+  处理，返回 nil，不再映射成携带空 cause 的 `CodeDBError`。
+- `Clone`/`WithDetails`/`WithMetadata` 的深拷贝补上 map key：key 为指针或结构体时
+  不再与源错误共享，避免调用方修改 key 指向的数据反向污染错误状态。
 - GORM 文本匹配改为递归遍历错误链，支持 `errors.Join` 的多错误展开；规则切片改为包级
   变量，避免每次调用重新分配。
 - 驱动错误匹配不再只看最外层文本，可识别被 `fmt.Errorf("...: %w", driverErr)` 包装的
@@ -118,11 +127,19 @@
   `%+v`/slog 仍是诊断输出，可能包含明细。
 - 未知 5xx 错误码（如 `BizCode(59999)`）现在会自动抓栈，构造时多一次栈捕获开销；
   仅影响未登记的自定义码。
-- 反序列化：`UnmarshalJSON` 只恢复 `code`，不会恢复 `msg`/`data`；如需读取完整
-  响应体请按 `{code,msg,data}` 结构（或自定义 DTO）解析。
+- 反序列化：`UnmarshalJSON` 只恢复 `code`（且必须为正数），不会恢复 `msg`/`data`；
+  如需读取完整响应体请按 `{code,msg,data}` 结构（或自定义 DTO）解析。
+- `FromDBError` 收到 typed-nil 错误时现在返回 `nil`；此前会得到 `CodeDBError`。
 
 ### 测试与工程
 
+- 包内测试不再通过 `helpers_test.go` 模拟已删除的包级 API，统一直接调用
+  `Registry` 方法；新增 `api_test.go`（`package errorx_test`）黑盒覆盖公开接口。
+- 根 `Makefile` 的模块发现改用 `find` 递归查找 `go.mod`，不再受通配符目录深度限制；
+  `make test/lint` 会覆盖 `errorx/internal/gormcontract`，此前仅在 CI 中单独执行。
+- 文档明确 `Registry` 零值行为、结构体未导出字段深拷贝的例外，以及 `Error` 值与
+  `*Error` 在敏感错误文本上的差异；CI lint 显式 `--config ../.golangci.yml`，并新增
+  `FuzzUnmarshalJSON` 冒烟。
 - 补充敏感错误文案/Details 脱敏、context 映射、`errors.Join`、CodeOK、PublicMsg 覆盖、
   状态码范围、nil context 日志等回归测试。
 - 新增 Error 值 fmt/slog 防泄漏、深浅拷贝隔离、CodeNoContext 500/抓栈、自定义 4xx

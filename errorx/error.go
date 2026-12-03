@@ -89,6 +89,8 @@ func (e *Error) PublicMsg() string {
 
 // Clone 返回 *Error 的深克隆副本：metadata 与 Details 中的 map/slice 等
 // 可变容器会被递归复制，避免克隆副本与原实例共享嵌套对象。
+// 有意例外：结构体的未导出字段保持浅拷贝（避免破坏 time.Time 等标准库类型），
+// 若结构体内部持有引用且需要完全隔离，请先用可导出的容器包装后再传入。
 func Clone(err *Error) *Error {
 	if err == nil {
 		return nil
@@ -198,6 +200,9 @@ func (e *Error) WithMetadata(fields map[string]any) *Error {
 //
 // 注意：4xx 的明细会原样回给客户端，请勿放入敏感数据。*Error 的 %+v/slog 仍会展示
 // 明细用于日志；Error 值的 fmt 输出已脱敏。
+//
+// 深拷贝覆盖 map/slice/指针/数组与结构体的导出字段；结构体的未导出字段保持
+// 浅拷贝（有意例外，避免破坏 time.Time 等标准库类型）。
 func (e *Error) WithDetails(details ...any) *Error {
 	if e == nil {
 		return nil

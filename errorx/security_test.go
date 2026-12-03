@@ -16,7 +16,7 @@ import (
 // TestErrorValue_FormattingDoesNotLeak 验证 Error 值（而不仅是指针）经 fmt 输出时
 // 不会反射打印 metadata/cause/stack。
 func TestErrorValue_FormattingDoesNotLeak(t *testing.T) {
-	e := New(CodeDBError, "SQL: select secret from users").
+	e := testRegistry.New(CodeDBError, "SQL: select secret from users").
 		WithDetails(map[string]any{"token": "tok"}).
 		WithField("token", "tok").
 		WithCause(errors.New("underlying secret"))
@@ -37,7 +37,7 @@ func TestErrorValue_FormattingDoesNotLeak(t *testing.T) {
 
 func TestErrorValue_SlogDoesNotLeak(t *testing.T) {
 	buf := captureSlog(t)
-	e := New(CodeSystemError, "boom").WithField("token", "tok").WithCause(errors.New("cause secret"))
+	e := testRegistry.New(CodeSystemError, "boom").WithField("token", "tok").WithCause(errors.New("cause secret"))
 	slog.Any("e", *e)
 	_ = slog.Default().Handler()
 	logger := slog.New(slog.NewTextHandler(buf, nil))
@@ -49,22 +49,22 @@ func TestErrorValue_SlogDoesNotLeak(t *testing.T) {
 }
 
 func TestResponse_CustomStatusRedactsSensitiveError(t *testing.T) {
-	t.Cleanup(func() { ResetHTTPStatuses() })
-	RegisterHTTPStatus(CodeDBError, httpStatusBadRequest)
-	e := New(CodeDBError, "SQL: select secret from users").
+	t.Cleanup(func() { testRegistry.ResetHTTPStatuses() })
+	testRegistry.RegisterHTTPStatus(CodeDBError, httpStatusBadRequest)
+	e := testRegistry.New(CodeDBError, "SQL: select secret from users").
 		WithDetails("row=secret").
 		WithPublicMessage("")
 
 	mock := &mockResponseContext{}
-	RespondWithError(mock, e)
+	testRegistry.RespondWithError(mock, e)
 	assert.Equal(t, httpStatusBadRequest, mock.statusCode)
 	assert.Equal(t, publicServerErrorMessage, mock.body["msg"])
 	assert.Nil(t, mock.body["data"])
 
 	// 业务错误自定义成 5xx 时，同样不能泄漏 Msg/Details。
-	RegisterHTTPStatus(CodeBusinessError, httpStatusInternalServerError)
+	testRegistry.RegisterHTTPStatus(CodeBusinessError, httpStatusInternalServerError)
 	mock = &mockResponseContext{}
-	RespondWithError(mock, CodeBusinessError.Error().WithDetails("secret detail"))
+	testRegistry.RespondWithError(mock, testRegistry.New(CodeBusinessError, "").WithDetails("secret detail"))
 	assert.Equal(t, httpStatusInternalServerError, mock.statusCode)
 	assert.Equal(t, publicServerErrorMessage, mock.body["msg"])
 	assert.Nil(t, mock.body["data"])
@@ -72,14 +72,14 @@ func TestResponse_CustomStatusRedactsSensitiveError(t *testing.T) {
 
 func TestResponse_ClientErrorKeepsMessageAndDetails(t *testing.T) {
 	mock := &mockResponseContext{}
-	RespondWithError(mock, New(CodeInvalidParam, "字段非法").WithDetails("age=999"))
+	testRegistry.RespondWithError(mock, testRegistry.New(CodeInvalidParam, "字段非法").WithDetails("age=999"))
 	assert.Equal(t, httpStatusBadRequest, mock.statusCode)
 	assert.Equal(t, "字段非法", mock.body["msg"])
 	assert.Equal(t, []any{"age=999"}, mock.body["data"])
 }
 
 func TestGoString_ServerErrorOmitsDetails(t *testing.T) {
-	e := New(CodeSystemError, "boom").
+	e := testRegistry.New(CodeSystemError, "boom").
 		WithDetails("secret detail").
 		WithPublicMessage("please retry")
 	got := e.GoString()
@@ -91,14 +91,14 @@ func TestGoString_ServerErrorOmitsDetails(t *testing.T) {
 }
 
 func TestCodeNoContext_InternalFailure(t *testing.T) {
-	assert.Equal(t, httpStatusInternalServerError, CodeNoContext.HTTPStatus())
-	e := CodeNoContext.Error()
-	assert.Equal(t, httpStatusInternalServerError, HTTPStatus(e))
+	assert.Equal(t, httpStatusInternalServerError, testRegistry.HTTPStatus(CodeNoContext))
+	e := testRegistry.New(CodeNoContext, "")
+	assert.Equal(t, httpStatusInternalServerError, e.HTTPStatus())
 	assert.NotEmpty(t, e.Stack())
 }
 
 func TestSensitive_UnknownCode(t *testing.T) {
-	e := New(BizCode(99999), "secret unknown").WithDetails("secret detail")
+	e := testRegistry.New(BizCode(99999), "secret unknown").WithDetails("secret detail")
 	b, err := json.Marshal(e)
 	require.NoError(t, err)
 	var body map[string]any
@@ -111,7 +111,7 @@ func TestSensitive_UnknownCode(t *testing.T) {
 
 func TestWithDetails_InputIsolation(t *testing.T) {
 	inner := map[string]any{"k": "v"}
-	e := New(CodeInvalidParam, "x").WithDetails(inner)
+	e := testRegistry.New(CodeInvalidParam, "x").WithDetails(inner)
 	inner["k"] = "changed"
 	got := e.Details()[0].(map[string]any)
 	assert.Equal(t, "v", got["k"])
@@ -119,7 +119,7 @@ func TestWithDetails_InputIsolation(t *testing.T) {
 
 func TestWithFieldAndMetadata_InputIsolation(t *testing.T) {
 	inner := map[string]any{"k": "v"}
-	e := New(CodeInvalidParam, "x").WithField("field", inner)
+	e := testRegistry.New(CodeInvalidParam, "x").WithField("field", inner)
 	inner["k"] = "changed"
 	assert.Equal(t, "v", e.Metadata()["field"].(map[string]any)["k"])
 
@@ -132,7 +132,7 @@ func TestWithFieldAndMetadata_InputIsolation(t *testing.T) {
 func TestClone_DeepCopiesNestedValues(t *testing.T) {
 	inner := map[string]any{"k": "v"}
 	slice := []any{inner}
-	e := New(CodeInvalidParam, "x").WithDetails(slice).WithField("nested", inner)
+	e := testRegistry.New(CodeInvalidParam, "x").WithDetails(slice).WithField("nested", inner)
 	c := Clone(e)
 	require.NotNil(t, c)
 

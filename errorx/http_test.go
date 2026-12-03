@@ -49,15 +49,15 @@ func TestRespondWithError_NilInputs(t *testing.T) {
 	buf := captureSlog(t)
 
 	// 1. nil context, nil error
-	RespondWithError(nil, nil)
+	testRegistry.RespondWithError(nil, nil)
 
 	// 2. non-nil context, nil error
 	mock := &mockResponseContext{}
-	RespondWithError(mock, nil)
+	testRegistry.RespondWithError(mock, nil)
 	assert.False(t, mock.called)
 
 	// 3. nil context, non-nil error：无法写回响应时必须留下日志
-	RespondWithError(nil, CodeInvalidParam.Error())
+	testRegistry.RespondWithError(nil, testRegistry.New(CodeInvalidParam, ""))
 	assert.False(t, mock.called)
 	assert.Contains(t, buf.String(), "nil response context")
 	assert.Contains(t, buf.String(), "参数校验失败")
@@ -65,9 +65,9 @@ func TestRespondWithError_NilInputs(t *testing.T) {
 
 func TestRespondWithError_BizError(t *testing.T) {
 	mock := &mockResponseContext{}
-	err := CodeInvalidParam.Error("用户名不能为空")
+	err := testRegistry.New(CodeInvalidParam, "用户名不能为空")
 
-	RespondWithError(mock, err)
+	testRegistry.RespondWithError(mock, err)
 	assert.True(t, mock.called)
 	assert.Equal(t, http.StatusBadRequest, mock.statusCode)
 	assert.Equal(t, CodeInvalidParam.Int(), mock.body["code"])
@@ -77,13 +77,13 @@ func TestRespondWithError_BizError(t *testing.T) {
 
 func TestRespondWithError_WithDetails(t *testing.T) {
 	mock := &mockResponseContext{}
-	err := CodeValidationFailed.Error().WithDetails("email invalid", "age must be positive")
+	err := testRegistry.New(CodeValidationFailed, "").WithDetails("email invalid", "age must be positive")
 
-	RespondWithError(mock, err)
+	testRegistry.RespondWithError(mock, err)
 	assert.True(t, mock.called)
 	assert.Equal(t, http.StatusBadRequest, mock.statusCode)
 	assert.Equal(t, CodeValidationFailed.Int(), mock.body["code"])
-	assert.Equal(t, CodeValidationFailed.Message(), mock.body["msg"])
+	assert.Equal(t, testRegistry.Message(CodeValidationFailed), mock.body["msg"])
 
 	details, ok := mock.body["data"].([]any)
 	assert.True(t, ok)
@@ -97,7 +97,7 @@ func TestRespondWithError_StandardError(t *testing.T) {
 	mock := &mockResponseContext{}
 	rawErr := errors.New("raw database dead lock error")
 
-	RespondWithError(mock, rawErr)
+	testRegistry.RespondWithError(mock, rawErr)
 	assert.True(t, mock.called)
 	assert.Equal(t, http.StatusInternalServerError, mock.statusCode)
 	assert.Equal(t, CodeSystemError.Int(), mock.body["code"])
@@ -108,10 +108,10 @@ func TestRespondWithError_StandardError(t *testing.T) {
 
 func TestRespondWithError_WrappedError(t *testing.T) {
 	mock := &mockResponseContext{}
-	inner := CodeForbidden.Error("无权访问该资源")
+	inner := testRegistry.New(CodeForbidden, "无权访问该资源")
 	wrapped := fmt.Errorf("middleware auth check failed: %w", inner)
 
-	RespondWithError(mock, wrapped)
+	testRegistry.RespondWithError(mock, wrapped)
 	assert.True(t, mock.called)
 	assert.Equal(t, http.StatusForbidden, mock.statusCode)
 	assert.Equal(t, CodeForbidden.Int(), mock.body["code"])
@@ -121,23 +121,23 @@ func TestRespondWithError_WrappedError(t *testing.T) {
 
 func TestRespondWithError_AutoLog(t *testing.T) {
 	buf := captureSlog(t)
-	SetAutoLog(true)
-	t.Cleanup(func() { SetAutoLog(true) })
+	testRegistry.SetAutoLog(true)
+	t.Cleanup(func() { testRegistry.SetAutoLog(true) })
 
 	// 5xx：自动记录错误日志
-	RespondWithError(&mockResponseContext{}, errors.New("connection reset by peer"))
+	testRegistry.RespondWithError(&mockResponseContext{}, errors.New("connection reset by peer"))
 	assert.Contains(t, buf.String(), "responding with server error")
 	assert.Contains(t, buf.String(), "connection reset by peer")
 
 	// 4xx：不记录
 	buf.Reset()
-	RespondWithError(&mockResponseContext{}, CodeInvalidParam.Error())
+	testRegistry.RespondWithError(&mockResponseContext{}, testRegistry.New(CodeInvalidParam, ""))
 	assert.Empty(t, buf.String())
 
 	// 关闭自动日志后 5xx 也不记录
 	buf.Reset()
-	SetAutoLog(false)
-	RespondWithError(&mockResponseContext{}, CodeSystemError.Error())
+	testRegistry.SetAutoLog(false)
+	testRegistry.RespondWithError(&mockResponseContext{}, testRegistry.New(CodeSystemError, ""))
 	assert.Empty(t, buf.String())
 }
 
@@ -177,9 +177,9 @@ func TestRecover_NilResponseContext(t *testing.T) {
 }
 
 func TestSetAutoLog(t *testing.T) {
-	SetAutoLog(false)
-	t.Cleanup(func() { SetAutoLog(true) })
-	assert.False(t, autoLog.Load())
-	SetAutoLog(true)
-	assert.True(t, autoLog.Load())
+	testRegistry.SetAutoLog(false)
+	t.Cleanup(func() { testRegistry.SetAutoLog(true) })
+	assert.False(t, testRegistry.AutoLog())
+	testRegistry.SetAutoLog(true)
+	assert.True(t, testRegistry.AutoLog())
 }

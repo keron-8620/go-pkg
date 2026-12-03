@@ -38,7 +38,7 @@ func ExampleFromError() {
 	// Output: true true
 }
 
-func ExampleRespondWithError() {
+func ExampleRegistry_RespondWithError() {
 	err := exampleRegistry.New(errorx.CodeInvalidParam, "用户名不能为空")
 	exampleRegistry.RespondWithError(exampleResponseContext{}, err)
 	// Output: 400 10001 用户名不能为空

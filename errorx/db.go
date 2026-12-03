@@ -23,7 +23,7 @@ type ErrorCoder interface {
 // FromDBError 将底层持久化层（GORM / database/sql / 驱动 / 自定义仓储等）返回的原始错误映射为具备明确语义的业务 *Error。
 //
 // 映射规则：
-//   - 若 err 为 nil，直接返回 nil；
+//   - 若 err 为 nil 或 typed-nil（如 (*MyError)(nil)），直接返回 nil；
 //   - 若错误链中已存在 *Error，返回链中第一个（最外层）*Error；非 errorx 包装层
 //     的文本不会保留（若提供了非空 msg[0]，则更新并返回克隆后的 *Error，同时清空
 //     旧 PublicMsg()，避免覆盖后的内部文案继续作为公开文案返回）；
@@ -41,7 +41,9 @@ type ErrorCoder interface {
 // msg 为可选的覆盖文案：仅使用第一个参数 msg[0]；为空串或未传入时使用映射错误码的
 // 默认文案，多余参数会被忽略。
 func (r *Registry) FromDBError(err error, msg ...string) *Error {
-	if err == nil {
+	// typed-nil（接口非 nil、底层指针为 nil）按无错误处理：否则会被映射成
+	// CodeDBError，并携带一个 Unwrap() 非 nil 的空错误作为 cause。
+	if err == nil || isNilInterface(err) {
 		return nil
 	}
 
@@ -146,7 +148,7 @@ func isNilInterface(v any) bool {
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
 		return rv.IsNil()
 	default:
 		return false

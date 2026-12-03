@@ -17,7 +17,7 @@ func TestErrorAccessors_Nil(t *testing.T) {
 }
 
 func TestErrorDetails_ReturnsCopy(t *testing.T) {
-	e := New(CodeInvalidParam, "").WithDetails("a", 1)
+	e := testRegistry.New(CodeInvalidParam, "").WithDetails("a", 1)
 	got := e.Details()
 	assert.Equal(t, []any{"a", 1}, got)
 	got[0] = "changed"
@@ -25,33 +25,33 @@ func TestErrorDetails_ReturnsCopy(t *testing.T) {
 }
 
 func TestHTTPStatus_ServiceUnavailable(t *testing.T) {
-	assert.Equal(t, httpStatusServiceUnavailable, CodeCacheError.HTTPStatus())
-	assert.Equal(t, httpStatusServiceUnavailable, CodeMQError.HTTPStatus())
-	assert.Equal(t, httpStatusServiceUnavailable, BizCode(30002).HTTPStatus())
+	assert.Equal(t, httpStatusServiceUnavailable, testRegistry.HTTPStatus(CodeCacheError))
+	assert.Equal(t, httpStatusServiceUnavailable, testRegistry.HTTPStatus(CodeMQError))
+	assert.Equal(t, httpStatusServiceUnavailable, testRegistry.HTTPStatus(BizCode(30002)))
 }
 
 func TestResponseMessage_EmptyMsgFallsBackToCodeMessage(t *testing.T) {
 	e := &Error{data: &errorData{code: CodeInvalidParam}}
-	assert.Equal(t, CodeInvalidParam.Message(), responseMessage(e))
+	assert.Equal(t, testRegistry.Message(CodeInvalidParam), responseMessage(e))
 }
 
 func TestSetLogger(t *testing.T) {
-	t.Cleanup(func() { SetLogger(nil) })
+	t.Cleanup(func() { testRegistry.SetLogger(nil) })
 
-	SetLogger(nil)
-	assert.Same(t, slog.Default(), currentLogger())
+	testRegistry.SetLogger(nil)
+	assert.Same(t, slog.Default(), testRegistry.Logger())
 
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	SetLogger(logger)
-	assert.Same(t, logger, currentLogger())
+	testRegistry.SetLogger(logger)
+	assert.Same(t, logger, testRegistry.Logger())
 
-	logWarn("p3-warn", "key", "value")
-	logError("p3-error", "key", "value")
+	testRegistry.logWarn("p3-warn", "key", "value")
+	testRegistry.logError("p3-error", "key", "value")
 	out := buf.String()
 	assert.Contains(t, out, "p3-warn")
 	assert.Contains(t, out, "p3-error")
 
-	SetLogger(nil)
-	assert.Same(t, slog.Default(), currentLogger())
+	testRegistry.SetLogger(nil)
+	assert.Same(t, slog.Default(), testRegistry.Logger())
 }

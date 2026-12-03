@@ -40,16 +40,21 @@ var (
 )
 
 func TestFromDBError_Nil(t *testing.T) {
-	assert.Nil(t, FromDBError(nil))
+	assert.Nil(t, testRegistry.FromDBError(nil))
+
+	// typed-nil（接口非 nil、底层指针为 nil）按无错误处理，不映射成 CodeDBError。
+	var typedNil *Error
+	assert.Nil(t, testRegistry.FromDBError(typedNil))
+	assert.Nil(t, testRegistry.FromDBError(typedNil, "ignored"))
 }
 
 func TestFromDBError_AlreadyError(t *testing.T) {
-	original := CodeResourceNotFound.Error("资源不存在")
-	mapped := FromDBError(original)
+	original := testRegistry.New(CodeResourceNotFound, "资源不存在")
+	mapped := testRegistry.FromDBError(original)
 	assert.Same(t, original, mapped)
 
 	// 带自定义 msg 时覆盖并返回 Clone
-	overridden := FromDBError(original, "用户不存在")
+	overridden := testRegistry.FromDBError(original, "用户不存在")
 	assert.NotSame(t, original, overridden)
 	assert.Equal(t, CodeResourceNotFound, overridden.Code())
 	assert.Equal(t, "用户不存在", overridden.Msg())
@@ -57,7 +62,7 @@ func TestFromDBError_AlreadyError(t *testing.T) {
 
 func TestFromDBError_RecordNotFound(t *testing.T) {
 	// errDBRecordNotFound
-	err1 := FromDBError(errDBRecordNotFound)
+	err1 := testRegistry.FromDBError(errDBRecordNotFound)
 	assert.NotNil(t, err1)
 	assert.Equal(t, CodeRecordNotFound, err1.Code())
 	assert.Equal(t, "请求的资源不存在", err1.Msg())
@@ -69,7 +74,7 @@ func TestFromDBError_RecordNotFound(t *testing.T) {
 	assert.True(t, IsRecordNotFound(errDBRecordNotFound))
 
 	// sql.ErrNoRows
-	err2 := FromDBError(sql.ErrNoRows, "指定用户不存在")
+	err2 := testRegistry.FromDBError(sql.ErrNoRows, "指定用户不存在")
 	assert.NotNil(t, err2)
 	assert.Equal(t, CodeRecordNotFound, err2.Code())
 	assert.Equal(t, "指定用户不存在", err2.Msg())
@@ -78,7 +83,7 @@ func TestFromDBError_RecordNotFound(t *testing.T) {
 
 	// 驱动原生文本特征
 	driverErr := errors.New("sql: no rows in result set")
-	err3 := FromDBError(driverErr)
+	err3 := testRegistry.FromDBError(driverErr)
 	assert.Equal(t, CodeRecordNotFound, err3.Code())
 	assert.True(t, IsRecordNotFound(err3))
 	assert.True(t, IsRecordNotFound(driverErr))
@@ -90,19 +95,19 @@ func TestFromDBError_RecordNotFound(t *testing.T) {
 	// 非 RecordNotFound
 	assert.False(t, IsRecordNotFound(nil))
 	assert.False(t, IsRecordNotFound(errors.New("connection failed")))
-	assert.False(t, IsRecordNotFound(CodeInvalidParam.Error()))
+	assert.False(t, IsRecordNotFound(testRegistry.New(CodeInvalidParam, "")))
 }
 
 func TestFromDBError_Constraints(t *testing.T) {
 	// errDBDuplicatedKey
-	dupErr := FromDBError(errDBDuplicatedKey)
+	dupErr := testRegistry.FromDBError(errDBDuplicatedKey)
 	assert.Equal(t, CodeDuplicatedKey, dupErr.Code())
 	assert.True(t, IsDuplicatedKey(dupErr))
 	assert.True(t, IsDuplicatedKey(errDBDuplicatedKey))
 
 	// 驱动原生唯一键冲突文本
 	driverDup := errors.New("Error 1062: Duplicate entry 'admin' for key 'users.idx_username'")
-	assert.Equal(t, CodeDuplicatedKey, FromDBError(driverDup).Code())
+	assert.Equal(t, CodeDuplicatedKey, testRegistry.FromDBError(driverDup).Code())
 	assert.True(t, IsDuplicatedKey(driverDup))
 
 	// 非 DuplicatedKey
@@ -110,55 +115,55 @@ func TestFromDBError_Constraints(t *testing.T) {
 	assert.False(t, IsDuplicatedKey(errors.New("random error")))
 
 	// errDBForeignKeyViolated
-	fkErr := FromDBError(errDBForeignKeyViolated)
+	fkErr := testRegistry.FromDBError(errDBForeignKeyViolated)
 	assert.Equal(t, CodeForeignKeyViolated, fkErr.Code())
 	assert.True(t, IsForeignKeyViolated(fkErr))
 	assert.True(t, IsForeignKeyViolated(errDBForeignKeyViolated))
 
 	// 驱动原生外键约束文本
 	driverFK := errors.New("violates foreign key constraint 'fk_users_role'")
-	assert.Equal(t, CodeForeignKeyViolated, FromDBError(driverFK).Code())
+	assert.Equal(t, CodeForeignKeyViolated, testRegistry.FromDBError(driverFK).Code())
 	assert.True(t, IsForeignKeyViolated(driverFK))
 	assert.False(t, IsForeignKeyViolated(nil))
 	assert.False(t, IsForeignKeyViolated(errors.New("other error")))
 
 	// errDBCheckConstraintViolated
-	chkErr := FromDBError(errDBCheckConstraintViolated)
+	chkErr := testRegistry.FromDBError(errDBCheckConstraintViolated)
 	assert.Equal(t, CodeCheckConstraintViolated, chkErr.Code())
 	assert.True(t, IsCheckConstraintViolated(chkErr))
 	assert.True(t, IsCheckConstraintViolated(errDBCheckConstraintViolated))
 
 	// 驱动原生 check 约束文本
 	driverChk := errors.New("error 3819: check constraint 'chk_age' is violated")
-	assert.Equal(t, CodeCheckConstraintViolated, FromDBError(driverChk).Code())
+	assert.Equal(t, CodeCheckConstraintViolated, testRegistry.FromDBError(driverChk).Code())
 	assert.True(t, IsCheckConstraintViolated(driverChk))
 	assert.False(t, IsCheckConstraintViolated(nil))
 	assert.False(t, IsCheckConstraintViolated(errors.New("other error")))
 }
 
 func TestFromDBError_ContextErrors(t *testing.T) {
-	cancelErr := FromDBError(context.Canceled)
+	cancelErr := testRegistry.FromDBError(context.Canceled)
 	assert.Equal(t, CodeCanceled, cancelErr.Code())
 
-	timeoutErr := FromDBError(context.DeadlineExceeded)
+	timeoutErr := testRegistry.FromDBError(context.DeadlineExceeded)
 	assert.Equal(t, CodeDeadlineExceeded, timeoutErr.Code())
 }
 
 func TestFromDBError_SystemAndQueryErrors(t *testing.T) {
-	txErr := FromDBError(errDBInvalidTransaction)
+	txErr := testRegistry.FromDBError(errDBInvalidTransaction)
 	assert.Equal(t, CodeInvalidTransaction, txErr.Code())
 
-	whereErr := FromDBError(errDBMissingWhereClause)
+	whereErr := testRegistry.FromDBError(errDBMissingWhereClause)
 	assert.Equal(t, CodeMissingWhereClause, whereErr.Code())
 
-	notImplErr := FromDBError(errDBNotImplemented)
+	notImplErr := testRegistry.FromDBError(errDBNotImplemented)
 	assert.Equal(t, CodeNotImplemented, notImplErr.Code())
 
-	dbConnErr := FromDBError(errDBInvalidDB)
+	dbConnErr := testRegistry.FromDBError(errDBInvalidDB)
 	assert.Equal(t, CodeInvalidDB, dbConnErr.Code())
 
 	// 未知数据库错误兜底为 CodeDBError
-	unknownErr := FromDBError(errors.New("dial tcp 127.0.0.1:3306: connect: connection refused"))
+	unknownErr := testRegistry.FromDBError(errors.New("dial tcp 127.0.0.1:3306: connect: connection refused"))
 	assert.Equal(t, CodeDBError, unknownErr.Code())
 	assert.Equal(t, "数据服务异常", unknownErr.Msg())
 }
@@ -182,36 +187,36 @@ func (e *customErrorCodeErr) ErrorCode() int { return e.code }
 func TestFromDBError_InterfaceCoders(t *testing.T) {
 	// 1. 测试 BizCoder 接口支持
 	bizErr := &customBizCodeErr{code: CodeRecordNotFound, msg: "custom record not found"}
-	mappedBizErr := FromDBError(bizErr)
+	mappedBizErr := testRegistry.FromDBError(bizErr)
 	assert.Equal(t, CodeRecordNotFound, mappedBizErr.Code())
 	assert.True(t, IsRecordNotFound(mappedBizErr))
 	assert.True(t, IsRecordNotFound(bizErr))
 
 	// 2. 测试 ErrorCoder 接口支持（返回整型，解耦 errorx）
 	intErr := &customErrorCodeErr{code: int(CodeDuplicatedKey), msg: "custom duplicate key"}
-	mappedIntErr := FromDBError(intErr)
+	mappedIntErr := testRegistry.FromDBError(intErr)
 	assert.Equal(t, CodeDuplicatedKey, mappedIntErr.Code())
 	assert.True(t, IsDuplicatedKey(mappedIntErr))
 	assert.True(t, IsDuplicatedKey(intErr))
 
 	// 3. 测试外键与 Check 约束识别
 	fkErr := &customErrorCodeErr{code: int(CodeForeignKeyViolated), msg: "custom fk error"}
-	assert.Equal(t, CodeForeignKeyViolated, FromDBError(fkErr).Code())
+	assert.Equal(t, CodeForeignKeyViolated, testRegistry.FromDBError(fkErr).Code())
 	assert.True(t, IsForeignKeyViolated(fkErr))
 
 	chkErr := &customBizCodeErr{code: CodeCheckConstraintViolated, msg: "custom chk error"}
-	assert.Equal(t, CodeCheckConstraintViolated, FromDBError(chkErr).Code())
+	assert.Equal(t, CodeCheckConstraintViolated, testRegistry.FromDBError(chkErr).Code())
 	assert.True(t, IsCheckConstraintViolated(chkErr))
 
 	// 4. 包装嵌套错误 (wrapped error)
 	wrappedErr := fmt.Errorf("repo query failed: %w", bizErr)
-	mappedWrapped := FromDBError(wrappedErr)
+	mappedWrapped := testRegistry.FromDBError(wrappedErr)
 	assert.Equal(t, CodeRecordNotFound, mappedWrapped.Code())
 	assert.True(t, IsRecordNotFound(wrappedErr))
 
 	// 5. 错误码返回 0 时回退到默认匹配机制
 	zeroErr := &customErrorCodeErr{code: 0, msg: "no specific code"}
-	mappedZero := FromDBError(zeroErr)
+	mappedZero := testRegistry.FromDBError(zeroErr)
 	assert.Equal(t, CodeDBError, mappedZero.Code())
 }
 
@@ -248,7 +253,7 @@ func TestFromDBError_DriverDialectSamples(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rawErr := errors.New(tt.rawMsg)
-			mapped := FromDBError(rawErr)
+			mapped := testRegistry.FromDBError(rawErr)
 			assert.Equal(t, tt.expectedCode, mapped.Code(), "FromDBError should map %s to %v", tt.name, tt.expectedCode)
 			assert.True(t, tt.assertFn(rawErr), "assertFn should recognize raw error for %s", tt.name)
 			assert.True(t, tt.assertFn(mapped), "assertFn should recognize mapped error for %s", tt.name)
@@ -291,7 +296,7 @@ func TestFromDBError_BuiltinErrorTextContract(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.err.Error(), func(t *testing.T) {
-			mapped := FromDBError(tc.err)
+			mapped := testRegistry.FromDBError(tc.err)
 			assert.Equal(t, tc.code, mapped.Code(), "内置文案 %q 的映射结果发生变化，请同步 matchGormErrorText", tc.err.Error())
 			// 文案契约同时用于 IsRecordNotFound 等便捷判断。
 			if tc.code == CodeResourceNotFound {

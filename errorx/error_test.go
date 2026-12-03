@@ -13,36 +13,36 @@ import (
 )
 
 func TestError_NewAndErrorf(t *testing.T) {
-	err1 := New(CodeInvalidParam, "")
+	err1 := testRegistry.New(CodeInvalidParam, "")
 	assert.Equal(t, CodeInvalidParam, err1.Code())
 	assert.Equal(t, "参数校验失败", err1.Msg())
 	assert.Equal(t, "error: code = 10001 msg = 参数校验失败", err1.Error())
 
-	err2 := Errorf(CodeResourceNotFound, "用户 %d 未找到", 1001)
+	err2 := testRegistry.Errorf(CodeResourceNotFound, "用户 %d 未找到", 1001)
 	assert.Equal(t, CodeResourceNotFound, err2.Code())
 	assert.Equal(t, "用户 1001 未找到", err2.Msg())
 	assert.Nil(t, err2.Unwrap())
 }
 
 func TestError_WrapAndUnwrap(t *testing.T) {
-	assert.Nil(t, Wrap(nil, CodeSystemError, "db fail"))
-	assert.Nil(t, Wrapf(nil, CodeSystemError, "db fail: %s", "timeout"))
+	assert.Nil(t, testRegistry.Wrap(nil, CodeSystemError, "db fail"))
+	assert.Nil(t, testRegistry.Wrapf(nil, CodeSystemError, "db fail: %s", "timeout"))
 
 	baseErr := errors.New("connection reset by peer")
-	wrapped := Wrap(baseErr, CodeDBError, "查询数据库失败")
+	wrapped := testRegistry.Wrap(baseErr, CodeDBError, "查询数据库失败")
 	assert.NotNil(t, wrapped)
 	assert.Equal(t, CodeDBError, wrapped.Code())
 	assert.Equal(t, "查询数据库失败", wrapped.Msg())
 	assert.NotNil(t, wrapped.Unwrap())
 	assert.True(t, errors.Is(wrapped, baseErr))
 
-	wrappedf := Wrapf(baseErr, CodeTimeout, "请求 %s 超时", "redis")
+	wrappedf := testRegistry.Wrapf(baseErr, CodeTimeout, "请求 %s 超时", "redis")
 	assert.Equal(t, CodeTimeout, wrappedf.Code())
 	assert.Equal(t, "请求 redis 超时", wrappedf.Msg())
 }
 
 func TestError_CloneAndImmutability(t *testing.T) {
-	original := New(CodeInvalidParam, "参数错误")
+	original := testRegistry.New(CodeInvalidParam, "参数错误")
 
 	withField := original.WithField("field", "username")
 	assert.NotSame(t, original, withField)
@@ -80,7 +80,7 @@ func TestError_CloneAndImmutability(t *testing.T) {
 }
 
 func TestError_Concurrency(t *testing.T) {
-	sentinel := New(CodeSystemError, "全局系统错误")
+	sentinel := testRegistry.New(CodeSystemError, "全局系统错误")
 	var wg sync.WaitGroup
 
 	for i := 0; i < 50; i++ {
@@ -110,7 +110,7 @@ func TestError_Concurrency(t *testing.T) {
 }
 
 func TestError_Format(t *testing.T) {
-	err := New(CodeInvalidParam, "参数错误").
+	err := testRegistry.New(CodeInvalidParam, "参数错误").
 		WithDetails("field 'age' invalid").
 		WithField("req_id", "req-1")
 
@@ -137,7 +137,7 @@ func TestError_Format(t *testing.T) {
 
 func TestError_LogValue(t *testing.T) {
 	cause := errors.New("io error")
-	err := Wrap(cause, CodeDBError, "db failed").
+	err := testRegistry.Wrap(cause, CodeDBError, "db failed").
 		WithField("table", "users").
 		WithDetails("query timeout")
 
@@ -169,7 +169,7 @@ func TestError_LogValue(t *testing.T) {
 }
 
 func TestError_FromErrorAndIsCode(t *testing.T) {
-	e := CodeResourceNotFound.Error()
+	e := testRegistry.New(CodeResourceNotFound, "")
 
 	from, ok := FromError(e)
 	assert.True(t, ok)
@@ -195,7 +195,7 @@ func TestError_FromErrorAndIsCode(t *testing.T) {
 
 func TestError_StackTracing(t *testing.T) {
 	// 1. 服务端系统级错误 (2xxxx) 默认自动捕获堆栈
-	serverErr := New(CodeSystemError, "系统故障")
+	serverErr := testRegistry.New(CodeSystemError, "系统故障")
 	assert.NotEmpty(t, serverErr.Stack())
 	assert.Contains(t, serverErr.Stack(), "error_test.go")
 	assert.Nil(t, serverErr.Unwrap())
@@ -223,7 +223,7 @@ func TestError_StackTracing(t *testing.T) {
 	assert.False(t, hasCause)
 
 	// 2. 客户端错误默认不捕获堆栈以保持高性能
-	clientErr := New(CodeInvalidParam, "参数错误")
+	clientErr := testRegistry.New(CodeInvalidParam, "参数错误")
 	assert.Empty(t, clientErr.Stack())
 
 	// 3. 显式 WithStack 增强（保护性克隆，不可变）
@@ -235,7 +235,7 @@ func TestError_StackTracing(t *testing.T) {
 
 	// 已有 cause 的错误调用 WithStack
 	underlying := errors.New("underlying io issue")
-	wrapped := Wrap(underlying, CodeExternalError, "依赖故障")
+	wrapped := testRegistry.Wrap(underlying, CodeExternalError, "依赖故障")
 	assert.NotEmpty(t, wrapped.Stack())
 	assert.Contains(t, wrapped.Stack(), "error_test.go")
 	assert.NotContains(t, wrapped.Stack(), "underlying io issue", "Stack 只应包含栈帧，不包含错误消息")
@@ -244,29 +244,29 @@ func TestError_StackTracing(t *testing.T) {
 	assert.NotEmpty(t, stackedWrapped.Stack())
 
 	// 1xxxx 客户端错误包裹 cause 时默认不抓栈
-	clientWrapped := Wrap(errors.New("bad input"), CodeInvalidParam, "")
+	clientWrapped := testRegistry.Wrap(errors.New("bad input"), CodeInvalidParam, "")
 	assert.Empty(t, clientWrapped.Stack())
 
 	// 4. 显式构造函数 NewWithStack 与 ErrorfWithStack
-	explicitStackErr := NewWithStack(CodeInvalidParam, "显式记录堆栈")
+	explicitStackErr := testRegistry.NewWithStack(CodeInvalidParam, "显式记录堆栈")
 	assert.NotEmpty(t, explicitStackErr.Stack())
 	assert.Contains(t, explicitStackErr.Stack(), "error_test.go")
 
-	explicitFormatStackErr := ErrorfWithStack(CodeForbidden, "无权访问 %s", "/admin")
+	explicitFormatStackErr := testRegistry.ErrorfWithStack(CodeForbidden, "无权访问 %s", "/admin")
 	assert.NotEmpty(t, explicitFormatStackErr.Stack())
 	assert.Equal(t, "无权访问 /admin", explicitFormatStackErr.Msg())
 
 	// 5. BizCode 扩展方法构建
-	bizServerErr := CodeSystemError.Error("系统服务异常")
+	bizServerErr := testRegistry.New(CodeSystemError, "系统服务异常")
 	assert.NotEmpty(t, bizServerErr.Stack())
 
-	bizClientErr := CodeInvalidParam.Error("普通参数错误")
+	bizClientErr := testRegistry.New(CodeInvalidParam, "普通参数错误")
 	assert.Empty(t, bizClientErr.Stack())
 
-	bizStackErr := CodeInvalidParam.ErrorWithStack("带堆栈参数错误")
+	bizStackErr := testRegistry.NewWithStack(CodeInvalidParam, "带堆栈参数错误")
 	assert.NotEmpty(t, bizStackErr.Stack())
 
-	bizFormatStackErr := CodeInvalidParam.ErrorfWithStack("字段 %s 无效", "age")
+	bizFormatStackErr := testRegistry.ErrorfWithStack(CodeInvalidParam, "字段 %s 无效", "age")
 	assert.NotEmpty(t, bizFormatStackErr.Stack())
 	assert.Equal(t, "字段 age 无效", bizFormatStackErr.Msg())
 }
@@ -304,8 +304,8 @@ func TestFromError_TypedNil(t *testing.T) {
 }
 
 func TestError_Codes(t *testing.T) {
-	e1 := CodeInvalidParam.Error()
-	e2 := CodeSystemError.Error()
+	e1 := testRegistry.New(CodeInvalidParam, "")
+	e2 := testRegistry.New(CodeSystemError, "")
 
 	joined := errors.Join(e1, e2)
 	assert.Equal(t, []BizCode{CodeInvalidParam, CodeSystemError}, Codes(joined))
@@ -321,7 +321,7 @@ func TestError_Codes(t *testing.T) {
 }
 
 func TestError_JSONTags(t *testing.T) {
-	err := New(CodeInvalidParam, "参数错误").WithDetails("field age invalid")
+	err := testRegistry.New(CodeInvalidParam, "参数错误").WithDetails("field age invalid")
 	data, marshalErr := json.Marshal(err)
 	assert.NoError(t, marshalErr)
 
