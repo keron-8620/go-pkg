@@ -4,6 +4,14 @@
 
 ### 新增
 
+- 新增可注入的 `Registry` / `Options`：错误码文案、HTTP 状态映射、logger 与 autoLog
+  都归属 Registry 实例，不再有包级可变状态。`NewRegistry` 支持在启动时注入
+  `Messages`/`HTTPStatuses`/`Logger`/`DisableAutoLog`；Registry 提供
+  `Register*`/`Unregister*`/`Reset*`、`Message`/`HTTPStatus`、`New`/`Errorf`/
+  `NewWithStack`/`ErrorfWithStack`/`Wrap`/`Wrapf`、`FromDBError`、
+  `RespondWithError`、`Recover`/`RecoverWithFilter` 等方法。
+- 新增 `(*Error).HTTPStatus()`：错误创建时把 Registry 解析后的 HTTP 状态固化到
+  错误自身，之后修改 Registry 不会改变已存在错误的响应状态。
 - 新增 `PublicMsg()` 读取方法与 `WithPublicMessage` 方法：分离日志/诊断用的 `Msg()` 与
   返回给客户端的公开文案。
 - 新增 `RecoverWithFilter`：按 `filter(any) bool` 决定 panic 是转换为 `CodePanic` 还是
@@ -22,15 +30,23 @@
   `fmt`/`slog` 不再能通过值反射读取 metadata、cause、stack；`%#v` 只显示内部指针。
 - 新增 `(*Error).UnmarshalJSON`：从 `{code,...}` 响应体恢复业务错误码，不恢复
   客户端不可见的内部诊断字段。
-- 新增 `SetLogger(*slog.Logger)`：注入包内日志使用的 logger；传入 nil 恢复 `slog.Default()`。
+- 新增 `(*Registry).SetLogger(*slog.Logger)`：注入该 Registry 使用的 logger；传入 nil 恢复 `slog.Default()`。
 - 新增 `CodeCacheError` / `CodeMQError` 的 503 精确映射，落实 3xxxx “502/503/504” 文档承诺。
-- 新增 `(*Error).GoString`：`%#v` 输出可读的 `errorx.New(...)` 构造表达式（4xx 可含
+- 新增 `(*Error).GoString`：`%#v` 输出可读的
+  `errorx.NewRegistry(errorx.Options{}).New(...)` 构造表达式（4xx 可含
   `WithDetails`/`WithPublicMessage`），不再暴露 metadata、cause 与原始栈 PC；敏感错误
   省略 Details。
 
 ### 变更
 
-- 破坏性：`Error` 的 `Code`/`Msg`/`Details`/`PublicMsg` 字段改为未导出，读取请使用
+- **破坏性**：移除包级 `New`/`Errorf`/`Wrap`/`Wrapf`/`FromDBError`/`RespondWithError`/
+  `Recover`/`RecoverWithFilter`/`SetLogger`/`SetAutoLog` 与 `Register*`/`Unregister*`/
+  `Reset*`/`GetErrorMessage`；请先 `reg := errorx.NewRegistry(errorx.Options{})`，再调用
+  `reg.New`/`reg.FromDBError`/`reg.RespondWithError` 等方法。
+- **破坏性**：移除 `BizCode.Message()`、`BizCode.HTTPStatus()`、`BizCode.Error()`/
+  `Errorf()`/`ErrorWithStack()`/`ErrorfWithStack()`；默认文案/状态请用
+  `reg.Message(code)`/`reg.HTTPStatus(code)`，构造请用 `reg.New`/`reg.Errorf`。
+- **破坏性**：`Error` 的 `Code`/`Msg`/`Details`/`PublicMsg` 字段改为未导出，读取请使用
   `Code()`/`Msg()`/`Details()`/`PublicMsg()`；直接写 `&errorx.Error{Code: ...}` 不再编译，
   请改用 `New`/`Errorf`/`With*` 构造。
 - 破坏性：`CodeRateLimitExceeded` 的值由 10430 调整为 `CodeTooManyRequests`（10429）；
@@ -46,7 +62,7 @@
 - `IsCode` / `Codes` 增加错误链遍历深度上限（64），循环 `Unwrap` 实现会被截断，
   不再有挂死风险。
 - 敏感错误（2xxxx、3xxxx、未知码、最终映射为 5xx 的错误）使用固定安全文案
-  `系统繁忙，请稍后重试`（未设置 `PublicMsg()` 时），不再使用 `Code.Message()` 或 `Msg()`；
+  `系统繁忙，请稍后重试`（未设置 `PublicMsg()` 时），不再使用错误码内置文案或 `Msg()`；
   敏感错误的 `Data` 恒为 `null`，`Details()` 只在非敏感错误返回。即使把敏感码自定义
   映射为 4xx，也不会泄漏 Msg/Details。
 - 3xxxx 中的缓存/消息队列错误（`CodeCacheError`/`CodeMQError`）由 502 改为 503；
@@ -55,9 +71,9 @@
   分别返回 499 / 504，而不是统一 500。
 - `Recover` / `RecoverWithFilter` / `RespondWithError` 在包内构造错误时不再抓取只会
   指向 `http.go` 的调用栈；真实 panic 栈保存在 `metadata["stack"]`。
-- `RegisterHTTPStatus` 只接受 200–599 且排除 204/205/304 的状态码；非法值忽略并记录 Warn。
-- `FromDBError` 对 `CodeOK` 归一为 `CodeSystemError`；传入 msg 覆盖时清空旧 `PublicMsg()`。
-- `FromDBError` 文档明确：错误链中已有 `*Error` 保留原始堆栈（无栈也不补栈），
+- `(*Registry).RegisterHTTPStatus` 只接受 200–599 且排除 204/205/304 的状态码；非法值忽略并记录 Warn。
+- `(*Registry).FromDBError` 对 `CodeOK` 归一为 `CodeSystemError`；传入 msg 覆盖时清空旧 `PublicMsg()`。
+- `Registry.FromDBError` 文档明确：错误链中已有 `*Error` 保留原始堆栈（无栈也不补栈），
   只有新建错误才抓栈。
 - `go.mod` 的 Go 版本下限由 1.26.0 降至 1.24.0（`errors.AsType` 改用 `errors.As`；基准测试保留 `testing.B.Loop`）。
 
@@ -75,7 +91,7 @@
 - 修正文档与实际行为不一致：`Error` 的接口描述（`Unwrap`/`Is` 方法 + `fmt.Formatter`
   + `slog.LogValuer`）、README 中未知错误码的兜底文案、`doc.go` 中 5xx 文案优先级；
   README 补充直接 JSON 序列化的脱敏说明与 4xx `Details()` 警告。
-- 明确 `BizCode.Error` / `FromDBError` 的变参文案语义：只使用第一个参数 `msg[0]`，
+- 明确 `Registry.New` / `Registry.FromDBError` 的变参/文案语义：只使用第一个参数 `msg[0]`，
   为空串时使用默认文案，多余参数忽略。
 - 文档修正：README 响应示例补 `"data": null`、说明 `IsCode`/`Codes` 的 64 层截断行为；
   `WithDetails` 增补敏感数据与循环引用警告；
@@ -85,6 +101,9 @@
 
 ### 迁移与兼容性注意
 
+- 迁移到 Registry：把 `errorx.New(...)` 改为 `reg.New(...)`，
+  `errorx.RespondWithError` 改为 `reg.RespondWithError`，`errorx.SetLogger` 改为
+  `reg.SetLogger`；每个测试/业务模块可创建独立 Registry 隔离状态。
 - 直接 JSON 序列化：`Error` 的 `MarshalJSON` 定义在值接收者上，`*Error` 与 `Error`
   值都输出与 `RespondWithError` 一致的响应体，`data` 键**始终存在**（无明细时为
   `null`）；`json.Marshal((*Error)(nil))` 输出 `null`，但直接调用 nil 指针的
@@ -110,6 +129,8 @@
   敏感错误脱敏、GoString 敏感错误省略 Details、typed-nil coder、克隆循环引用等回归测试。
 - 新增直接 JSON 序列化（`MarshalJSON`）、`%#v` 内部字段脱敏、循环错误链、变参文案、
   未知 5xx 抓栈、panic 日志独立于 `autoLog` 的回归测试。
+- 新增 Registry 注入/隔离、Options 校验、状态快照、并发注册、Registry 级 logger/autoLog
+  与 `FromDBError`/`RespondWithError` 使用 Registry 配置的回归测试。
 - 新增 `Error` 值/嵌套结构体值序列化的脱敏回归测试（值接收者 `MarshalJSON` 统一脱敏），
   以及 `UnmarshalJSON`、`SetLogger`、`Code()` 等访问器、503 映射的回归测试。
 - 契约测试继续使用真实 GORM v1.31.2 的 23 个 sentinel 钉住文案。

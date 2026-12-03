@@ -272,7 +272,7 @@ func TestError_StackTracing(t *testing.T) {
 }
 
 func TestError_StackTopFrameIsCaller(t *testing.T) {
-	err := Wrap(errors.New("db down"), CodeDBError, "查询失败")
+	err := testRegistry.Wrap(errors.New("db down"), CodeDBError, "查询失败")
 	stack := err.Stack()
 	lines := strings.Split(stack, "\n")
 	if assert.GreaterOrEqual(t, len(lines), 2) {
@@ -282,8 +282,8 @@ func TestError_StackTopFrameIsCaller(t *testing.T) {
 	}
 	assert.Contains(t, err.WithStack().Stack(), "error_test.go")
 
-	// ErrorfWithStack 的栈顶同样应指向调用方，而不是 errorx.ErrorfWithStack 内部帧
-	efs := ErrorfWithStack(CodeSystemError, "db down %d", 1)
+	// ErrorfWithStack 的栈顶同样应指向调用方，而不是 Registry.ErrorfWithStack 内部帧
+	efs := testRegistry.ErrorfWithStack(CodeSystemError, "db down %d", 1)
 	efsLines := strings.Split(efs.Stack(), "\n")
 	if assert.GreaterOrEqual(t, len(efsLines), 2) {
 		assert.Contains(t, efsLines[1], "error_test.go")

@@ -32,7 +32,7 @@ func TestHTTPStatus_ServiceUnavailable(t *testing.T) {
 
 func TestResponseMessage_EmptyMsgFallsBackToCodeMessage(t *testing.T) {
 	e := &Error{data: &errorData{code: CodeInvalidParam}}
-	assert.Equal(t, CodeInvalidParam.Message(), responseMessage(e, httpStatusBadRequest))
+	assert.Equal(t, CodeInvalidParam.Message(), responseMessage(e))
 }
 
 func TestSetLogger(t *testing.T) {

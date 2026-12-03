@@ -33,6 +33,7 @@ type Error struct {
 type errorData struct {
 	code      BizCode
 	msg       string
+	status    int    // 创建时按 Registry 的映射解析并固化，避免错误跨 Registry 时状态漂移
 	details   []any  // 与 HTTP 响应体中的 data 字段对应，但只由 MarshalJSON 输出
 	publicMsg string // 专门面向客户端的公开文案
 
@@ -86,87 +87,6 @@ func (e *Error) PublicMsg() string {
 	return e.core().publicMsg
 }
 
-// newErrorNoStack 构建 *Error 并解析默认文案，不捕获调用栈。
-func newErrorNoStack(code BizCode, message string) *Error {
-	if message == "" {
-		message = defaultMsg(code)
-	}
-	return &Error{data: &errorData{
-		code: code,
-		msg:  message,
-	}}
-}
-
-// newError 构建 *Error；服务端错误 (2xxxx)、外部依赖错误 (3xxxx)、
-// CodeDeadlineExceeded、CodeNoContext，以及 HTTPStatus() 为 5xx 的未知错误码
-// 默认自动捕获调用栈。
-// skip 表示 newError 之上需要额外跳过的帧数（不含 newError 自身），
-// 由调用方传入以保证栈顶帧是业务调用方。
-//
-//go:noinline
-func newError(code BizCode, message string, skip int) *Error {
-	err := newErrorNoStack(code, message)
-	// shouldCaptureStack 统一判定是否需要抓栈（含未知 5xx 码的兜底）；
-	// 其余客户端错误与业务错误属于可预期结果，不记录堆栈以保持高频路径上的性能。
-	if code.shouldCaptureStack() {
-		err.data.stack = captureStack(skip + 1)
-	}
-	return err
-}
-
-// New 使用指定错误码与文案构建 *Error；当 message 为空时使用该错误码的默认文案。
-func New(code BizCode, message string) *Error {
-	return newError(code, message, 1)
-}
-
-// Errorf 使用指定错误码与格式化文案构建 *Error。
-func Errorf(code BizCode, format string, args ...any) *Error {
-	return newError(code, fmt.Sprintf(format, args...), 1)
-}
-
-// NewWithStack 显式构建包含调用栈的 *Error 实例（不论错误码类型）。
-// 栈顶帧指向 NewWithStack 的调用方。
-func NewWithStack(code BizCode, message string) *Error {
-	err := newErrorNoStack(code, message)
-	err.data.stack = captureStack(1)
-	return err
-}
-
-// ErrorfWithStack 基于格式化字符串显式构建包含调用栈的 *Error 实例。
-// 栈顶帧指向 ErrorfWithStack 的调用方。
-func ErrorfWithStack(code BizCode, format string, args ...any) *Error {
-	err := newErrorNoStack(code, fmt.Sprintf(format, args...))
-	err.data.stack = captureStack(1)
-	return err
-}
-
-// wrap 将 cause 包裹为 *Error。
-// 栈顶帧指向 wrap 的调用方（即 Wrap/FromDBError 等公开函数的调用方），
-// 因此 skip 固定为 2（跳过 newError 与 wrap 两层）。
-//
-//go:noinline
-func wrap(cause error, code BizCode, message string) *Error {
-	if cause == nil {
-		return nil
-	}
-	err := newError(code, message, 2)
-	err.data.cause = cause
-	return err
-}
-
-// Wrap 将底层错误 cause 包裹为带有业务错误码的 *Error。
-// 对于服务端错误 (2xxxx)、外部依赖错误 (3xxxx) 与映射为 5xx 的未知错误码，会记录调用栈，
-// 且栈顶帧指向 Wrap 的调用方；客户端/业务错误不记录堆栈。
-// cause 本身保持原样，errors.Is/errors.As 仍可穿透到它。
-func Wrap(cause error, code BizCode, message string) *Error {
-	return wrap(cause, code, message)
-}
-
-// Wrapf 是 Wrap 的格式化文案版本。
-func Wrapf(cause error, code BizCode, format string, args ...any) *Error {
-	return wrap(cause, code, fmt.Sprintf(format, args...))
-}
-
 // Clone 返回 *Error 的深克隆副本：metadata 与 Details 中的 map/slice 等
 // 可变容器会被递归复制，避免克隆副本与原实例共享嵌套对象。
 func Clone(err *Error) *Error {
@@ -180,6 +100,7 @@ func Clone(err *Error) *Error {
 	return &Error{data: &errorData{
 		code:      d.code,
 		msg:       d.msg,
+		status:    d.status,
 		publicMsg: d.publicMsg,
 		details:   cloneDetails(d.details),
 		metadata:  cloneMetadata(d.metadata),
@@ -310,7 +231,7 @@ func (e *Error) WithCause(cause error) *Error {
 	}
 	err := Clone(e)
 	d := err.mutable()
-	if d.code.shouldCaptureStack() && len(d.stack) == 0 {
+	if e.sensitive() && len(d.stack) == 0 {
 		d.stack = captureStack(1)
 	}
 	d.cause = cause
@@ -348,7 +269,7 @@ func (e *Error) Metadata() map[string]any {
 
 // GoString 实现 fmt.GoStringer，返回不含内部状态的构造函数表达式。
 //
-// 输出使用 errorx.New(...)，可按需追加 WithDetails/WithPublicMessage；不会暴露
+// 输出使用 errorx.NewRegistry(errorx.Options{}).New(...)，可按需追加 WithDetails/WithPublicMessage；不会暴露
 // metadata、cause 与调用栈 PC（这些内容应通过 LogValue/Format %+v 查看）。
 // 敏感错误（2xxxx、3xxxx、未知码与映射为 5xx 的错误）不会输出 Details，
 // 避免明细随 %#v 进入日志/字符串。
@@ -359,10 +280,14 @@ func (e *Error) GoString() string {
 	d := e.core()
 	displayMsg := d.msg
 	if e.sensitive() {
-		// 敏感错误的 Msg 可能包含 SQL、下游地址等内部信息，%#v 只展示码的内置文案。
-		displayMsg = d.code.Message()
+		// 敏感错误的 Msg 可能包含 SQL、下游地址等内部信息，%#v 只展示码的
+		// 内置/类别兜底文案（未知码的内置文案为空）。
+		displayMsg = builtinMessage(d.code)
+		if displayMsg == "" {
+			displayMsg = fallbackMessage(d.code, e.HTTPStatus())
+		}
 	}
-	out := fmt.Sprintf("errorx.New(errorx.BizCode(%d), %q)", int(d.code), displayMsg)
+	out := fmt.Sprintf("errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(%d), %q)", int(d.code), displayMsg)
 	if len(d.details) > 0 && !e.sensitive() {
 		parts := make([]string, 0, len(d.details))
 		for _, v := range d.details {
@@ -381,15 +306,31 @@ func (e *Error) GoString() string {
 // 即使调用方把 2xxxx/3xxxx 错误自定义映射为 4xx，也不能因此泄漏内部信息。
 func (e *Error) sensitive() bool {
 	d := e.core()
-	if d.code.IsServerError() || d.code.IsDependencyError() {
+	return sensitiveCode(d.code, e.HTTPStatus())
+}
+
+// HTTPStatus 返回错误创建时由 Registry 解析并固化的 HTTP 状态码。
+// 固化而不是每次查询 Registry，保证同一个错误在响应、JSON、日志中的状态一致；
+// 零值 Error 回退到内置默认映射。
+func (e *Error) HTTPStatus() int {
+	d := e.core()
+	if d.status != 0 {
+		return d.status
+	}
+	return builtinHTTPStatus(d.code)
+}
+
+// sensitiveCode 判断错误码与最终状态是否属于必须隐藏内部文案/明细的类别。
+func sensitiveCode(code BizCode, status int) bool {
+	if code.IsServerError() || code.IsDependencyError() {
 		return true
 	}
-	if d.code.HTTPStatus() >= httpStatusInternalServerError {
+	if status >= httpStatusInternalServerError {
 		return true
 	}
 	// 未知码（不在 1xxxx–4xxxx 内）默认按内部错误处理：即使被自定义映射成 4xx，
 	// 也不应把 Msg/Details 当作客户端可见信息。
-	return d.code != CodeOK && !d.code.IsClientError() && !d.code.IsBusinessError()
+	return code != CodeOK && !code.IsClientError() && !code.IsBusinessError()
 }
 
 // Format 实现 fmt.Formatter。

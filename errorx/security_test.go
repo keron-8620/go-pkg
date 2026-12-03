@@ -83,7 +83,7 @@ func TestGoString_ServerErrorOmitsDetails(t *testing.T) {
 		WithDetails("secret detail").
 		WithPublicMessage("please retry")
 	got := e.GoString()
-	assert.Contains(t, got, "errorx.New(errorx.BizCode(20000)")
+	assert.Contains(t, got, "errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(20000)")
 	assert.NotContains(t, got, "secret detail")
 	assert.NotContains(t, got, "WithDetails")
 	assert.False(t, strings.Contains(got, "stack"))
@@ -236,4 +236,12 @@ func TestDeepCopyValue_Branches(t *testing.T) {
 
 	// default 标量
 	assert.Equal(t, 42, deepCopyValue(reflect.ValueOf(42), seen).Interface())
+}
+
+func TestGoString_UnknownSensitiveCodeFallback(t *testing.T) {
+	err := testRegistry.New(BizCode(59999), "secret internal detail")
+	got := fmt.Sprintf("%#v", err)
+	assert.Contains(t, got, "errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(59999)")
+	assert.NotContains(t, got, "secret internal detail")
+	assert.Contains(t, got, fallbackMessage(BizCode(59999), err.HTTPStatus()))
 }

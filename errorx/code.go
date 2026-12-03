@@ -1,10 +1,6 @@
 package errorx
 
-import (
-	"fmt"
-	"strconv"
-	"sync"
-)
+import "strconv"
 
 // BizCode 代表业务错误码。
 // 建议采用 5 位数字编码规范：
@@ -150,11 +146,6 @@ const (
 	httpStatusClientClosedRequest   = 499 // nginx 扩展的 "Client Closed Request"
 )
 
-var (
-	httpStatusMu       sync.RWMutex
-	customHTTPStatuses = make(map[BizCode]int)
-)
-
 // validHTTPStatus 判断状态码是否适合作为带 JSON body 的最终 HTTP 响应。
 // 除 200–599 范围外，还排除 204/205/304：这些状态码按 RFC 不允许/通常不携带
 // 响应体，用 AbortWithStatusJSON 写回时多数框架会丢弃 body 或直接 panic。
@@ -170,51 +161,6 @@ func validHTTPStatus(status int) bool {
 	}
 }
 
-// RegisterHTTPStatus 为指定错误码自定义绑定的 HTTP 状态码（并发安全）。
-// 非法状态码（不在 200–599 范围内，或为 204/205/304）会被忽略并记录一条 Warn 日志。
-func RegisterHTTPStatus(code BizCode, status int) {
-	if !validHTTPStatus(status) {
-		logWarn("errorx: invalid HTTP status ignored", "code", code, "status", status)
-		return
-	}
-	httpStatusMu.Lock()
-	defer httpStatusMu.Unlock()
-	customHTTPStatuses[code] = status
-}
-
-// RegisterHTTPStatuses 批量自定义绑定的 HTTP 状态码（并发安全）。
-// 非法状态码（不在 200–599 范围内，或为 204/205/304）会被跳过并记录 Warn 日志，
-// 其余条目正常生效。
-func RegisterHTTPStatuses(statuses map[BizCode]int) {
-	httpStatusMu.Lock()
-	for code, status := range statuses {
-		if validHTTPStatus(status) {
-			customHTTPStatuses[code] = status
-		}
-	}
-	httpStatusMu.Unlock()
-
-	for code, status := range statuses {
-		if !validHTTPStatus(status) {
-			logWarn("errorx: invalid HTTP status ignored", "code", code, "status", status)
-		}
-	}
-}
-
-// UnregisterHTTPStatus 移除指定错误码自定义绑定的 HTTP 状态码（并发安全），恢复默认映射。
-func UnregisterHTTPStatus(code BizCode) {
-	httpStatusMu.Lock()
-	defer httpStatusMu.Unlock()
-	delete(customHTTPStatuses, code)
-}
-
-// ResetHTTPStatuses 清空所有自定义绑定的 HTTP 状态码（并发安全），恢复全部默认映射。
-func ResetHTTPStatuses() {
-	httpStatusMu.Lock()
-	defer httpStatusMu.Unlock()
-	clear(customHTTPStatuses)
-}
-
 // Int 返回整型错误码。
 func (c BizCode) Int() int {
 	return int(c)
@@ -223,11 +169,6 @@ func (c BizCode) Int() int {
 // String 实现 fmt.Stringer，返回错误码的数字字符串。
 func (c BizCode) String() string {
 	return strconv.Itoa(int(c))
-}
-
-// Message 获取当前错误码的默认文案描述。
-func (c BizCode) Message() string {
-	return defaultMsg(c)
 }
 
 // IsSuccess 判断是否为成功码。
@@ -255,75 +196,9 @@ func (c BizCode) IsBusinessError() bool {
 	return c >= 40000 && c < 50000
 }
 
-// shouldCaptureStack 判断当前错误码在构造时是否需要自动捕获调用栈。
-// 服务端内部错误 (2xxxx) 与外部依赖错误 (3xxxx) 需要栈信息辅助排障；
-// CodeDeadlineExceeded 虽然归在 1xxxx（通常是调用方传入的 context 超时），
-// 但经常由服务端/下游耗时导致，因此同样保留调用栈用于定位。
-// 其余客户端错误与业务错误属于可预期结果，不自动抓栈以保持性能。
-//
-// 未落入 2xxxx/3xxxx 的未知错误码（例如自定义的 59999）按 HTTP 语义兜底：
-// 只要映射为 5xx（且不属于 1xxxx/4xxxx 类别），同样视为服务端错误并抓栈，
-// 避免“状态码 500 却没有调用栈”的排障盲区。
-func (c BizCode) shouldCaptureStack() bool {
-	if c.IsServerError() || c.IsDependencyError() || c == CodeDeadlineExceeded || c == CodeNoContext {
-		return true
-	}
-	return !c.IsClientError() && !c.IsBusinessError() && c.HTTPStatus() >= httpStatusInternalServerError
-}
-
-// Error 基于当前错误码构建 *Error 实例。
-// 仅使用第一个参数 msg[0] 作为文案；未传入或 msg[0] 为空时自动使用默认文案，
-// 多余参数会被忽略（保留变参是为了兼容无文案调用）。
-// 当错误码为服务端错误 (2xxxx)、外部依赖错误 (3xxxx)、CodeDeadlineExceeded
-// 或映射为 5xx 的未知错误码时，会自动记录调用栈。
-func (c BizCode) Error(msg ...string) *Error {
-	m := ""
-	if len(msg) > 0 && msg[0] != "" {
-		m = msg[0]
-	}
-	return newError(c, m, 1)
-}
-
-// Errorf 基于当前错误码与格式化字符串构建 *Error 实例。
-// 当错误码为服务端错误 (2xxxx)、外部依赖错误 (3xxxx)、CodeDeadlineExceeded
-// 或映射为 5xx 的未知错误码时，会自动记录调用栈。
-func (c BizCode) Errorf(format string, args ...any) *Error {
-	return newError(c, fmt.Sprintf(format, args...), 1)
-}
-
-// ErrorWithStack 基于当前错误码构建显式携带调用栈的 *Error 实例（不论错误码类型）。
-// 若未传入 msg 或 msg[0] 为空，则自动使用默认文案；多余参数会被忽略。
-// 栈顶帧指向 ErrorWithStack 的调用方。
-func (c BizCode) ErrorWithStack(msg ...string) *Error {
-	m := ""
-	if len(msg) > 0 && msg[0] != "" {
-		m = msg[0]
-	}
-	err := newErrorNoStack(c, m)
-	err.data.stack = captureStack(1)
-	return err
-}
-
-// ErrorfWithStack 基于当前错误码与格式化字符串构建显式携带调用栈的 *Error 实例。
-// 栈顶帧指向 ErrorfWithStack 的调用方。
-func (c BizCode) ErrorfWithStack(format string, args ...any) *Error {
-	err := newErrorNoStack(c, fmt.Sprintf(format, args...))
-	err.data.stack = captureStack(1)
-	return err
-}
-
-// HTTPStatus 获取当前错误码推荐映射的 HTTP 状态码。
-// 优先返回通过 RegisterHTTPStatus(s) 注册的自定义映射，其次按错误码语义精确匹配，
-// 最后按 1xxxx/2xxxx/3xxxx/4xxxx 分类兜底。
-func (c BizCode) HTTPStatus() int {
-	// 优先查询自定义映射
-	httpStatusMu.RLock()
-	if status, ok := customHTTPStatuses[c]; ok {
-		httpStatusMu.RUnlock()
-		return status
-	}
-	httpStatusMu.RUnlock()
-
+// builtinHTTPStatus 返回错误码的内置 HTTP 状态映射。
+// Registry.HTTPStatus 会先查自定义映射，再回退到本函数。
+func builtinHTTPStatus(c BizCode) int {
 	// 特殊精确匹配
 	switch c {
 	case CodeOK:
@@ -380,34 +255,4 @@ func (c BizCode) HTTPStatus() int {
 	default:
 		return httpStatusInternalServerError
 	}
-}
-
-// defaultMsg 根据错误码获取默认提示信息。
-func defaultMsg(c BizCode) string {
-	if msg := GetErrorMessage(c); msg != "" {
-		return msg
-	}
-	switch {
-	case c.IsServerError():
-		return "内部服务错误"
-	case c.IsDependencyError():
-		return "依赖服务异常，请稍后重试"
-	case c.IsBusinessError():
-		return "操作失败"
-	}
-	// 未落入 1xxxx–4xxxx 的未知码（例如 59999、999）按 HTTP 语义兜底：
-	// HTTPStatus 返回 5xx 时给安全的服务端文案，避免“状态 500 但提示参数错误”的自相矛盾。
-	if c.HTTPStatus() >= httpStatusInternalServerError {
-		return "内部服务错误"
-	}
-	return "请求参数有误"
-}
-
-// HTTPStatus 根据 *Error 获取对应的 HTTP 状态码。
-// 若 e 为 nil 则返回 200 (OK)。
-func HTTPStatus(e *Error) int {
-	if e == nil {
-		return httpStatusOK
-	}
-	return e.core().code.HTTPStatus()
 }

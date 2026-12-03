@@ -24,21 +24,21 @@ func stackTopLine(t *testing.T, e *Error) (funcName, location string) {
 // TestFromDBError_StackTopFrameIsCaller 验证 FromDBError 捕获的栈顶帧是业务调用方，
 // 而不是 errorx 包内部的 FromDBError / wrap / newError / captureStack。
 func TestFromDBError_StackTopFrameIsCaller(t *testing.T) {
-	err := FromDBError(errors.New("boom"))
+	err := testRegistry.FromDBError(errors.New("boom"))
 	require.NotNil(t, err)
 	require.Equal(t, CodeDBError, err.Code())
 
 	funcName, location := stackTopLine(t, err)
 	assert.Contains(t, funcName, "TestFromDBError_StackTopFrameIsCaller")
 	assert.Contains(t, location, "fixes_test.go")
-	for _, internal := range []string{"errorx.FromDBError", "errorx.wrap", "errorx.newError", "errorx.captureStack"} {
+	for _, internal := range []string{"errorx.(*Registry).FromDBError", "errorx.(*Registry).wrap", "errorx.(*Registry).newError", "errorx.captureStack"} {
 		assert.NotContains(t, funcName, internal)
 	}
 }
 
 // TestWrap_StackTopFrameIsCaller 验证 Wrap 同样跳过包内部帧。
 func TestWrap_StackTopFrameIsCaller(t *testing.T) {
-	err := Wrap(errors.New("upstream down"), CodeExternalError, "")
+	err := testRegistry.Wrap(errors.New("upstream down"), CodeExternalError, "")
 	require.NotNil(t, err)
 
 	funcName, _ := stackTopLine(t, err)
@@ -48,7 +48,7 @@ func TestWrap_StackTopFrameIsCaller(t *testing.T) {
 
 // TestNewWithStack_StackTopFrameIsCaller 验证 ErrorWithStack/NewWithStack 栈顶帧语义。
 func TestNewWithStack_StackTopFrameIsCaller(t *testing.T) {
-	err := NewWithStack(CodeInvalidParam, "bad")
+	err := testRegistry.NewWithStack(CodeInvalidParam, "bad")
 	require.NotNil(t, err)
 
 	funcName, _ := stackTopLine(t, err)
@@ -369,7 +369,7 @@ func TestRecover_LogsPanicWhenAutoLogDisabled(t *testing.T) {
 
 	mock := &mockResponseContext{}
 	assert.NotPanics(t, func() {
-		defer Recover(mock)
+		defer testRegistry.Recover(mock)
 		panic("boom with autolog off")
 	})
 

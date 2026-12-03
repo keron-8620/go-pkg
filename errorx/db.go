@@ -39,8 +39,8 @@ type ErrorCoder interface {
 //     错误实例的身份与更早的现场。
 //
 // msg 为可选的覆盖文案：仅使用第一个参数 msg[0]；为空串或未传入时使用映射错误码的
-// 默认文案，多余参数会被忽略（保留变参是为了兼容无文案调用）。
-func FromDBError(err error, msg ...string) *Error {
+// 默认文案，多余参数会被忽略。
+func (r *Registry) FromDBError(err error, msg ...string) *Error {
 	if err == nil {
 		return nil
 	}
@@ -53,7 +53,8 @@ func FromDBError(err error, msg ...string) *Error {
 			e = Clone(e)
 			nd := e.mutable()
 			nd.code = CodeSystemError
-			nd.msg = CodeSystemError.Message()
+			nd.msg = r.Message(CodeSystemError)
+			nd.status = r.HTTPStatus(CodeSystemError)
 			nd.publicMsg = ""
 			if len(nd.stack) == 0 {
 				nd.stack = captureStack(1)
@@ -78,7 +79,7 @@ func FromDBError(err error, msg ...string) *Error {
 	if len(msg) > 0 {
 		customMsg = msg[0]
 	}
-	return wrap(err, code, customMsg)
+	return r.wrap(err, code, customMsg)
 }
 
 // IsRecordNotFound 检查错误是否代表“记录未找到”错误 (CodeResourceNotFound)。

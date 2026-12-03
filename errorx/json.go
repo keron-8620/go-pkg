@@ -28,11 +28,10 @@ func (e Error) MarshalJSON() ([]byte, error) {
 		e = Error{data: &errorData{code: CodeSystemError}}
 	}
 	d := e.core()
-	status := d.code.HTTPStatus()
 	return json.Marshal(jsonError{
 		Code: d.code.Int(),
-		Msg:  responseMessage(&e, status),
-		Data: responseData(&e, status),
+		Msg:  responseMessage(&e),
+		Data: responseData(&e),
 	})
 }
 

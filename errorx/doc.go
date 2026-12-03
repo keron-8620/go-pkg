@@ -7,6 +7,26 @@ package errorx
 // internal/gormcontract 的测试保障，因此 errorx 模块自身不依赖 gorm，
 // 便于 CLI 等场景控制二进制体积。
 //
+// # Registry 与可注入配置
+//
+// errorx 不保存包级可变状态。错误码文案、HTTP 状态映射、logger 与自动日志开关
+// 都属于 *Registry；不同业务、不同测试可以各自创建 Registry 并互不影响。
+// 应用启动时创建一个（或按模块创建多个）Registry：
+//
+//	reg := errorx.NewRegistry(errorx.Options{
+//		Messages: map[errorx.BizCode]string{
+//			errorx.CodeInvalidParam: "请求参数不合法",
+//		},
+//		HTTPStatuses: map[errorx.BizCode]int{
+//			errorx.CodeDBError: 503,
+//		},
+//		Logger: slog.Default(),
+//	})
+//
+// 也可以在创建后通过 reg.RegisterErrorMessage、reg.RegisterHTTPStatus、
+// reg.SetLogger、reg.SetAutoLog 动态配置。错误实例创建时会把 HTTP 状态
+// 固化到自身，之后修改 Registry 不会改变已存在错误的响应状态。
+//
 // # 错误码分类
 //
 // 错误码采用 5 位数字编码，按首位数字区分错误大类：
@@ -21,13 +41,14 @@ package errorx
 //
 // 直接构造错误：
 //
-//	err := errorx.New(errorx.CodeInvalidParam, "用户名不能为空")
-//	err = errorx.CodeResourceNotFound.Error()             // 使用默认文案
-//	err = errorx.CodeInvalidParam.Errorf("字段 %s 非法", "age")
+//	err := reg.New(errorx.CodeInvalidParam, "用户名不能为空")
+//	err = reg.New(errorx.CodeResourceNotFound, "")          // 使用默认文案
+//	err = reg.Errorf(errorx.CodeInvalidParam, "字段 %s 非法", "age")
 //
 // 包裹底层错误并保留上下文：
 //
-//	err := errorx.Wrap(sqlErr, errorx.CodeDBError, "查询用户失败")
+//	err := reg.Wrap(sqlErr, errorx.CodeDBError, "查询用户失败")
+//	err = reg.Wrapf(sqlErr, errorx.CodeDBError, "查询用户 %s 失败", id)
 //
 // 判断与提取错误码：
 //
@@ -40,33 +61,32 @@ package errorx
 // Web 响应：
 //
 //	// handler 中写回错误响应
-//	errorx.RespondWithError(c, err)
+//	reg.RespondWithError(c, err)
 //
 //	// 中间件中兜底 panic
-//	defer errorx.Recover(c)
+//	defer reg.Recover(c)
 //
 //	// 需要放行特定 panic 时
-//	defer errorx.RecoverWithFilter(c, func(v any) bool { return v != http.ErrAbortHandler })
+//	defer reg.RecoverWithFilter(c, func(v any) bool { return v != http.ErrAbortHandler })
 //
 // # 堆栈策略
 //
-// 服务端错误 (2xxxx)、外部依赖错误 (3xxxx)、CodeDeadlineExceeded (10103) 与
-// CodeNoContext (10101，内部漏传 context) 在构造时自动捕获调用栈；其余客户端错误
-// (1xxxx) 与业务错误 (4xxxx) 不自动捕获，以避免高频路径上的性能开销。未落入这些
-// 区间但 HTTPStatus() 为 5xx 的未知错误码（例如自定义的 59999）同样按服务端错误
-// 处理并捕获堆栈。
+// 服务端错误 (2xxxx)、外部依赖错误 (3xxxx)、CodeDeadlineExceeded (10103)、
+// CodeNoContext (10101，内部漏传 context)，以及映射为 5xx 的错误码在构造时
+// 自动捕获调用栈；其余客户端错误 (1xxxx) 与业务错误 (4xxxx) 不自动捕获，
+// 以避免高频路径上的性能开销。
 // 堆栈以 PC 列表形式保存在 *Error 上，调用 Stack() 时才解析
 // 为文本；已有堆栈不会被后续 WithCause 覆盖。
-// 栈顶帧始终是业务调用方：Wrap、FromDBError 等包内函数不会出现在栈中。
+// 栈顶帧始终是业务调用方：Registry.Wrap、Registry.FromDBError 等包内方法不会出现在栈中。
 // FromDBError 遇到错误链中已有的 *Error 时保留其原始堆栈，不会补栈。
-// 可通过 NewWithStack、(*Error).WithStack 或 BizCode.ErrorWithStack 显式记录堆栈。
+// 可通过 reg.NewWithStack、(*Error).WithStack 显式记录堆栈。
 //
 // # 数据库错误映射
 //
 // FromDBError 依次识别自定义 BizCoder/ErrorCoder、context 取消/超时、database/sql 标准错误、
 // GORM 内置错误文案与常见驱动原生文本，无法识别时兜底为 CodeDBError 并保留原始 cause。
 // GORM 文案递归遍历错误链（含 errors.Join）并逐层精确匹配，驱动规则只保留错误号/SQLSTATE
-// 等强特征，避免误判非数据库错误。
+// 等强特征，避免误判非数据库错误。Registry 的文案/状态覆盖同样作用于 FromDBError。
 //
 // # 公开文案
 //
@@ -84,5 +104,5 @@ package errorx
 // Details 会原样返回给客户端，请勿放入敏感数据。误用 CodeOK 时两者均按 CodeSystemError
 // 处理，不会输出 code=0 的成功响应。
 // 非 *Error 的 context.Canceled / context.DeadlineExceeded 会分别映射为 499/504。
-// 包内日志默认使用 slog.Default()，可通过 SetLogger 注入自定义 *slog.Logger。
-// Recover 捕获的 panic 现场会始终写入日志，不受 SetAutoLog 控制。
+// 包内日志默认使用 slog.Default()，可通过 reg.SetLogger 注入自定义 *slog.Logger。
+// Recover 捕获的 panic 现场会始终写入日志，不受 reg.SetAutoLog 控制。

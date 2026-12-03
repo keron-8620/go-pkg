@@ -15,6 +15,7 @@ import (
 )
 
 func TestGormErrorTextContract(t *testing.T) {
+	reg := errorx.NewRegistry(errorx.Options{})
 	cases := []struct {
 		err  error
 		code errorx.BizCode
@@ -45,9 +46,9 @@ func TestGormErrorTextContract(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.err.Error(), func(t *testing.T) {
-			mapped := errorx.FromDBError(tc.err)
+			mapped := reg.FromDBError(tc.err)
 			if mapped.Code() != tc.code {
-				t.Fatalf("errorx.FromDBError(%q) = %d, want %d; GORM 文案变化时请同步 errorx.matchGormErrorText",
+				t.Fatalf("reg.FromDBError(%q) = %d, want %d; GORM 文案变化时请同步 errorx.matchGormErrorText",
 					tc.err.Error(), mapped.Code(), tc.code)
 			}
 			if tc.code == errorx.CodeResourceNotFound && !errorx.IsRecordNotFound(tc.err) {
@@ -60,6 +61,7 @@ func TestGormErrorTextContract(t *testing.T) {
 // TestGormErrorTextContract_WrappedPrefix 校验泛化词在带上下文前缀时仍能命中
 // （errorx 对泛化词采用整串相等或 ": 关键词" 后缀匹配）。
 func TestGormErrorTextContract_WrappedPrefix(t *testing.T) {
+	reg := errorx.NewRegistry(errorx.Options{})
 	cases := []struct {
 		err  error
 		code errorx.BizCode
@@ -71,9 +73,9 @@ func TestGormErrorTextContract_WrappedPrefix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.err.Error(), func(t *testing.T) {
-			mapped := errorx.FromDBError(tc.err)
+			mapped := reg.FromDBError(tc.err)
 			if mapped.Code() != tc.code {
-				t.Fatalf("errorx.FromDBError(%q) = %d, want %d", tc.err.Error(), mapped.Code(), tc.code)
+				t.Fatalf("reg.FromDBError(%q) = %d, want %d", tc.err.Error(), mapped.Code(), tc.code)
 			}
 		})
 	}

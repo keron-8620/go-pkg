@@ -146,7 +146,7 @@ func TestRecover(t *testing.T) {
 	mock := &mockResponseContext{}
 
 	assert.NotPanics(t, func() {
-		defer Recover(mock)
+		defer testRegistry.Recover(mock)
 		panic("unexpected boom")
 	})
 
@@ -160,7 +160,7 @@ func TestRecover(t *testing.T) {
 func TestRecover_NoPanic(t *testing.T) {
 	mock := &mockResponseContext{}
 	func() {
-		defer Recover(mock)
+		defer testRegistry.Recover(mock)
 	}()
 	assert.False(t, mock.called)
 }
@@ -169,7 +169,7 @@ func TestRecover_NilResponseContext(t *testing.T) {
 	buf := captureSlog(t)
 
 	assert.NotPanics(t, func() {
-		defer Recover(nil)
+		defer testRegistry.Recover(nil)
 		panic("boom without response context")
 	})
 	assert.Contains(t, buf.String(), "response context is nil")

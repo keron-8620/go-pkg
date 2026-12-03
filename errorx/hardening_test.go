@@ -49,8 +49,8 @@ func TestError_Format_NewVerbs(t *testing.T) {
 
 	// %#v 走 Go 语法表示，而不是 Error() 文本。
 	goSyntax := fmt.Sprintf("%#v", e)
-	assert.Contains(t, goSyntax, "errorx.New(errorx.BizCode(10001)")
-	assert.Contains(t, goSyntax, `errorx.New(errorx.BizCode(10001), "参数错误")`)
+	assert.Contains(t, goSyntax, "errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(10001)")
+	assert.Contains(t, goSyntax, `errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(10001), "参数错误")`)
 	assert.Contains(t, goSyntax, `WithDetails("field=age")`)
 	assert.Contains(t, goSyntax, `WithPublicMessage("请输入合法参数")`)
 	// %#v 不应暴露内部状态（metadata/cause/stack）。
@@ -157,7 +157,7 @@ func TestRecoverWithFilter(t *testing.T) {
 	t.Run("filter accepts", func(t *testing.T) {
 		mock := &mockResponseContext{}
 		assert.NotPanics(t, func() {
-			defer RecoverWithFilter(mock, func(any) bool { return true })
+			defer testRegistry.RecoverWithFilter(mock, func(any) bool { return true })
 			panic("boom")
 		})
 		assert.True(t, mock.called)
@@ -167,7 +167,7 @@ func TestRecoverWithFilter(t *testing.T) {
 	t.Run("filter rejects re-panics", func(t *testing.T) {
 		mock := &mockResponseContext{}
 		assert.PanicsWithValue(t, "abort", func() {
-			defer RecoverWithFilter(mock, func(any) bool { return false })
+			defer testRegistry.RecoverWithFilter(mock, func(any) bool { return false })
 			panic("abort")
 		})
 		assert.False(t, mock.called)
@@ -176,7 +176,7 @@ func TestRecoverWithFilter(t *testing.T) {
 	t.Run("nil filter behaves like Recover", func(t *testing.T) {
 		mock := &mockResponseContext{}
 		assert.NotPanics(t, func() {
-			defer RecoverWithFilter(mock, nil)
+			defer testRegistry.RecoverWithFilter(mock, nil)
 			panic("boom")
 		})
 		assert.True(t, mock.called)

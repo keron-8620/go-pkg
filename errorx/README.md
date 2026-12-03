@@ -6,6 +6,8 @@
 
 ```go
 import "github.com/keron-8620/go-pkg/errorx"
+
+reg := errorx.NewRegistry(errorx.Options{}) // 应用启动时创建，按需注入 Options
 ```
 
 要求 Go 1.24 及以上（基准测试使用 `testing.B.Loop`；运行时只依赖标准库，不依赖 Web 框架或 ORM）。变更记录见 [CHANGELOG.md](CHANGELOG.md)。
@@ -13,12 +15,12 @@ import "github.com/keron-8620/go-pkg/errorx"
 ## 特性
 
 - **统一的错误码体系**：5 位数字编码，按首位区分客户端错误、服务端错误、外部依赖错误和业务规则错误。
-- **错误码 ↔ HTTP 状态码映射**：内置映射、区间兜底，并支持运行时注册/注销/重置自定义映射。
+- **错误码 ↔ HTTP 状态码映射**：内置映射、区间兜底，并支持按 Registry 实例注册/注销/重置自定义映射。
 - **错误包裹**：`Wrap`/`Wrapf` 保留底层 cause，支持 `errors.Is`/`errors.As`/`errors.Join` 语义。
 - **按需堆栈**：服务端错误与外部依赖错误自动记录调用栈，客户端错误零额外开销；栈顶帧指向业务调用方，不包含包内部帧。
 - **可读输出**：`*Error` 的 `Error()`、`%v`、`%+v`、`%#v`、`%q` 以及 `slog.LogValuer` 友好；`Error` 值也实现安全的 `String()`，`%v` 不会反射泄漏内部字段，`%#v` 只显示内部指针。文本动词支持宽度/精度，整数动词（`%d`/`%x` 等）直接输出业务错误码，便于日志按码检索。
 - **数据库错误映射**：识别 GORM 内置错误文案（如 `ErrRecordNotFound`）、`database/sql` 标准错误、唯一键/外键/检查约束冲突及常见驱动的原生错误文本。
-- **Web 集成**：`RespondWithError` 输出统一响应体，支持公开/内部文案分离（`WithPublicMessage`），5xx 自动记录日志；`Recover`/`RecoverWithFilter` 将 panic 转换为 500 响应。
+- **Web 集成**：`(*Registry).RespondWithError` 输出统一响应体，支持公开/内部文案分离（`WithPublicMessage`），5xx 自动记录日志；`Recover`/`RecoverWithFilter` 将 panic 转换为 500 响应。
 
 ## 错误码分段
 
@@ -67,14 +69,17 @@ import "github.com/keron-8620/go-pkg/errorx"
 ## 快速开始
 
 ```go
+// 创建 Registry（可注入文案、状态映射、logger 与 autoLog）
+reg := errorx.NewRegistry(errorx.Options{})
+
 // 构造错误
-err := errorx.New(errorx.CodeInvalidParam, "用户名不能为空")
-err = errorx.CodeResourceNotFound.Error()               // 使用默认文案
-err = errorx.CodeInvalidParam.Errorf("字段 %s 非法", "age")
+err := reg.New(errorx.CodeInvalidParam, "用户名不能为空")
+err = reg.New(errorx.CodeResourceNotFound, "")          // 使用默认文案
+err = reg.Errorf(errorx.CodeInvalidParam, "字段 %s 非法", "age")
 
 // 包裹底层错误
-err = errorx.Wrap(sqlErr, errorx.CodeDBError, "查询用户失败")
-err = errorx.Wrapf(sqlErr, errorx.CodeDBError, "查询用户 %s 失败", id)
+err = reg.Wrap(sqlErr, errorx.CodeDBError, "查询用户失败")
+err = reg.Wrapf(sqlErr, errorx.CodeDBError, "查询用户 %s 失败", id)
 
 // 附加结构化信息
 err = err.WithField("biz_id", "u-1").
@@ -98,14 +103,15 @@ codes := errorx.Codes(err)            // 错误链中全部业务错误码（按
 code := errorx.CodeInvalidParam
 code.Int()                 // 10001
 code.String()              // "10001"
-code.Message()             // 默认文案或注册的自定义文案
 code.IsClientError()       // true
 code.IsServerError()       // false
 code.IsDependencyError()   // false
 code.IsBusinessError()     // false
-code.HTTPStatus()          // 400
-code.Error()               // *Error
-code.Errorf("...")         // *Error
+
+reg.Message(code)          // 默认文案或 Registry 自定义文案
+reg.HTTPStatus(code)       // 400（含 Registry 自定义映射）
+reg.New(code, "")          // *Error
+reg.Errorf(code, "...")    // *Error
 ```
 
 ## 堆栈策略
@@ -118,13 +124,13 @@ code.Errorf("...")         // *Error
 | `4xxxx` 业务规则错误 | ❌ | 业务分支，通常无需堆栈 |
 | 其他映射为 `5xx` 的未知码 | ✅ | 例如自定义 `59999`，按服务端错误处理 |
 
-- 栈顶帧为**业务调用方**（`Wrap`、`FromDBError` 等函数内部帧不会出现在栈中）。
+- 栈顶帧为**业务调用方**（`Registry.Wrap`、`Registry.FromDBError` 等包内方法不会出现在栈中）。
 - 堆栈保存在 `*Error` 自身（仅存 PC 列表，`Stack()` 时才解析为文本）；`Wrap`/`Wrapf`/`WithCause`/`FromDBError` 仅在目标错误码需要堆栈且当前没有栈时记录调用栈，避免覆盖更早的现场。
 - `FromDBError` 遇到错误链中已有的 `*Error` 时保留其原始堆栈，不会补栈；只有新建错误才按错误码抓栈。
 - `CodeDeadlineExceeded`（`10103`）是唯一默认抓栈的 `1xxxx` 码：它通常来自服务端处理或下游超时，需要定位调用点。
 - 未落入 `1xxxx`–`4xxxx` 的未知错误码按 `HTTPStatus()` 兜底：映射为 `5xx` 时同样自动抓栈（如 `BizCode(59999)`），避免“状态 500 却没有调用栈”。`CodeNoContext`（10101）虽然属于 1xxxx，但语义是内部漏传 context，按 500 处理并抓栈。
 - cause 原样保留，不修改底层错误，`errors.Is`/`errors.As` 可正常穿透。
-- 可显式记录：`NewWithStack`、`ErrorfWithStack`、`(*Error).WithStack`、`code.ErrorWithStack`。
+- 可显式记录：`reg.NewWithStack`、`reg.ErrorfWithStack`、`(*Error).WithStack`。
 - 查看内置堆栈：`err.Stack()`（纯栈帧文本），或 `fmt.Sprintf("%+v", err)`。
 - 取错误码做日志字段：`fmt.Sprintf("%d", err)` 等价于 `int(err.Code())`。
 
@@ -141,18 +147,18 @@ type ResponseContext interface {
 ```go
 func handler(c framework.Context) {
 	if err := doSomething(); err != nil {
-		errorx.RespondWithError(c, err)
+		reg.RespondWithError(c, err)
 	}
 }
 
 // 中间件兜底 panic
 func middleware(c framework.Context) {
-	defer errorx.Recover(c)
+	defer reg.Recover(c)
 	c.Next()
 }
 
 // 需要放行特定 panic（如 net/http 的 ErrAbortHandler）时：
-defer errorx.RecoverWithFilter(c, func(v any) bool {
+defer reg.RecoverWithFilter(c, func(v any) bool {
 	return v != http.ErrAbortHandler
 })
 ```
@@ -169,8 +175,8 @@ defer errorx.RecoverWithFilter(c, func(v any) bool {
 - 直接 `json.Marshal(err)` 或 `c.JSON(status, err)` 也会走 `Error.MarshalJSON`，与 `RespondWithError` 使用同一套脱敏规则（`msg` 采用公开文案，且不输出 `metadata`、`cause` 与调用栈）；推荐仍然使用 `RespondWithError`，避免自己计算 HTTP 状态码。敏感错误即使被自定义为 4xx，`msg`/`data` 仍会被抑制；非敏感错误的 `Details()` 会原样返回给客户端，请勿放入敏感数据。`MarshalJSON` 定义在值接收者上，`*Error` 与 `Error` 值都会脱敏；`json.Marshal((*Error)(nil))` 输出 `null`，但直接调用 nil 指针的 `.MarshalJSON()` 会 panic。
 - 误用 `CodeOK` 调用 `RespondWithError` 或直接 `json.Marshal(err)` 时按 `CodeSystemError`（500）处理，不会返回 200/code=0（`MarshalJSON` 为保证序列化无副作用，不额外记录日志）。
 - `c == nil` 时不静默丢弃错误，会通过当前 logger 记录一条 Error 日志。
-- 5xx 响应会自动通过当前 logger 记录一条错误日志（含 code、msg、cause、stack）；可通过 `errorx.SetAutoLog(false)` 关闭。可用 `errorx.SetLogger(logger)` 注入自定义 `*slog.Logger`，传入 `nil` 恢复 `slog.Default()`。
-- `errorx.Recover(c)` 捕获 panic 后返回 `CodePanic`（20003/500），panic 信息与 `debug.Stack()` 存入错误元数据（不返回给客户端）；panic 现场会**始终**通过当前 logger 记录一次，不受 `SetAutoLog(false)` 影响（且不会重复记录 5xx 响应日志）。`RecoverWithFilter` 的 filter 返回 false 时保持原 panic 继续向上传播。
+- 5xx 响应会自动通过当前 logger 记录一条错误日志（含 code、msg、cause、stack）；可通过 `reg.SetAutoLog(false)` 关闭。可用 `reg.SetLogger(logger)` 注入自定义 `*slog.Logger`，传入 `nil` 恢复 `slog.Default()`。
+- `reg.Recover(c)` 捕获 panic 后返回 `CodePanic`（20003/500），panic 信息与 `debug.Stack()` 存入错误元数据（不返回给客户端）；panic 现场会**始终**通过当前 logger 记录一次，不受 `SetAutoLog(false)` 影响（且不会重复记录 5xx 响应日志）。`RecoverWithFilter` 的 filter 返回 false 时保持原 panic 继续向上传播。
 
 ### 状态码映射
 
@@ -197,17 +203,17 @@ defer errorx.RecoverWithFilter(c, func(v any) bool {
 运行时自定义：
 
 ```go
-errorx.RegisterHTTPStatus(errorx.BizCode(49999), http.StatusTeapot)
-errorx.RegisterHTTPStatuses(map[errorx.BizCode]int{errorx.CodeInvalidParam: http.StatusUnprocessableEntity})
-errorx.UnregisterHTTPStatus(errorx.BizCode(49999))
-errorx.ResetHTTPStatuses() // 恢复内置映射
+reg.RegisterHTTPStatus(errorx.BizCode(49999), http.StatusTeapot)
+reg.RegisterHTTPStatuses(map[errorx.BizCode]int{errorx.CodeInvalidParam: http.StatusUnprocessableEntity})
+reg.UnregisterHTTPStatus(errorx.BizCode(49999))
+reg.ResetHTTPStatuses() // 恢复内置映射
 ```
 
 ## 数据库错误映射
 
 ```go
-err := errorx.FromDBError(dbErr)          // 使用规范码默认文案
-err = errorx.FromDBError(dbErr, "用户不存在") // 覆盖文案
+err := reg.FromDBError(dbErr)          // 使用规范码默认文案
+err = reg.FromDBError(dbErr, "用户不存在") // 覆盖文案
 
 if errorx.IsRecordNotFound(err) { ... }
 if errorx.IsDuplicatedKey(err) { ... }
@@ -236,16 +242,16 @@ if errorx.IsCheckConstraintViolated(err) { ... }
 ## 文案注册表
 
 ```go
-errorx.RegisterErrorMessage(errorx.CodeInvalidParam, "参数不合法")
-errorx.RegisterErrorMessages(map[errorx.BizCode]string{...})
-errorx.UnregisterErrorMessage(errorx.CodeInvalidParam)
-errorx.ResetErrorMessages()
-errorx.GetErrorMessage(errorx.CodeInvalidParam)
+reg.RegisterErrorMessage(errorx.CodeInvalidParam, "参数不合法")
+reg.RegisterErrorMessages(map[errorx.BizCode]string{...})
+reg.UnregisterErrorMessage(errorx.CodeInvalidParam)
+reg.ResetErrorMessages()
+reg.Message(errorx.CodeInvalidParam)
 ```
 
 未注册时回退到内置文案；无内置文案的错误码按分类返回默认提示：`2xxxx` 为“内部服务错误”，`3xxxx` 为“依赖服务异常，请稍后重试”，`4xxxx` 为“操作失败”；其余错误码按 `HTTPStatus()` 兜底（5xx 为“内部服务错误”，否则为“请求参数有误”）。
 
-> 错误码/文案/HTTP 状态注册表与 `autoLog` 都是**进程级全局状态**，适合在应用启动阶段配置；测试中可用 `ResetHTTPStatuses`、`ResetErrorMessages`、`SetAutoLog(true)` 隔离。
+> 错误码文案/HTTP 状态映射/logger/autoLog 都属于 Registry 实例，不再是进程级全局状态。测试可以创建独立 Registry，或使用 `reg.ResetHTTPStatuses()`、`reg.ResetErrorMessages()`、`reg.SetAutoLog(true)` 重置。
 
 传入空字符串等同注销该错误码的自定义文案（恢复内置文案），不会用空串遮蔽内置提示。
 
@@ -253,7 +259,7 @@ errorx.GetErrorMessage(errorx.CodeInvalidParam)
 
 新增或调整错误码时，请同步以下位置，避免映射漂移：
 
-1. [code.go](code.go)：常量定义 + `HTTPStatus` 精确映射（如涉及特殊状态码）；新增内部编程错误时归入 `2xxxx`，不要归入 `4xxxx`。
+1. [code.go](code.go)：常量定义 + `builtinHTTPStatus` 精确映射（如涉及特殊状态码）；新增内部编程错误时归入 `2xxxx`，不要归入 `4xxxx`。
 2. [message.go](message.go)：默认文案（若需要）。
 3. 测试：`code_test.go` 的映射表与消息表断言；若涉及 GORM 内建文案，还需同步 `db_test.go` 的本地 sentinel 表，并确认 `internal/gormcontract` 的契约测试通过。
 

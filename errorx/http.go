@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"runtime/debug"
-	"sync/atomic"
 )
 
 // ResponseContext 抽象 Web 框架的响应上下文（例如 Gin 的 *gin.Context）。
@@ -13,51 +12,8 @@ type ResponseContext interface {
 	AbortWithStatusJSON(code int, jsonObj any)
 }
 
-// autoLog 控制 RespondWithError 是否自动记录服务端错误日志，默认开启。
-var autoLog = func() *atomic.Bool {
-	b := new(atomic.Bool)
-	b.Store(true)
-	return b
-}()
-
-// packageLogger 保存通过 SetLogger 注入的 logger；nil 表示动态使用 slog.Default()。
-// 使用 atomic.Pointer 保证运行期更新与并发日志写入之间没有数据竞争。
-var packageLogger atomic.Pointer[slog.Logger]
-
-// SetLogger 注入 errorx 包内日志使用的 *slog.Logger；传入 nil 恢复使用 slog.Default()。
-// 该设置是进程级全局状态，建议在应用启动阶段调用。默认动态读取 slog.Default()，
-// 因此调用 slog.SetDefault 后无需再次 SetLogger。
-func SetLogger(logger *slog.Logger) {
-	packageLogger.Store(logger)
-}
-
-// currentLogger 返回当前生效的 logger。
-func currentLogger() *slog.Logger {
-	if logger := packageLogger.Load(); logger != nil {
-		return logger
-	}
-	return slog.Default()
-}
-
-// logWarn 使用当前 logger 记录 Warn 级别日志。
-func logWarn(msg string, args ...any) {
-	currentLogger().Warn(msg, args...)
-}
-
-// logError 使用当前 logger 记录 Error 级别日志。
-func logError(msg string, args ...any) {
-	currentLogger().Error(msg, args...)
-}
-
-// SetAutoLog 控制 RespondWithError 是否自动将 5xx 服务端错误通过当前 logger
-// （SetLogger 注入的 logger，未注入时为 slog.Default()）记录为 Error 级别日志（默认开启）。
-// 关闭后仍会正常写回错误响应，只是不再自动打日志。
-func SetAutoLog(enabled bool) {
-	autoLog.Store(enabled)
-}
-
 // publicServerErrorMessage 是敏感错误的固定安全兜底文案。
-// 不使用错误码的 Code.Message()：错误码文案面向日志/诊断，可能包含
+// 不使用错误码的内置文案：错误码文案面向日志/诊断，可能包含
 // “缺少where条件”等内部细节；调用方可按需通过 WithPublicMessage 覆盖。
 const publicServerErrorMessage = "系统繁忙，请稍后重试"
 
@@ -78,20 +34,20 @@ const publicServerErrorMessage = "系统繁忙，请稍后重试"
 // 敏感错误不会返回 Details（data 恒为 null），避免内部明细泄漏；完整信息仍会
 // 通过日志记录。当响应状态码为 5xx 且自动日志开启时，会通过当前 logger
 // 记录一次错误日志（含 code、msg、cause、details 与调用栈）。
-func RespondWithError(c ResponseContext, err error) {
-	respondWithError(c, err, true)
+func (r *Registry) RespondWithError(c ResponseContext, err error) {
+	r.respondWithError(c, err, true)
 }
 
 // respondWithError 是 RespondWithError 的实现；logResponse 控制是否额外记录
 // “responding with server error”日志（panic 恢复路径已单独记录 panic 现场，
 // 不需要重复记录）。
-func respondWithError(c ResponseContext, err error, logResponse bool) {
+func (r *Registry) respondWithError(c ResponseContext, err error, logResponse bool) {
 	if err == nil {
 		return
 	}
 	if c == nil {
 		// 无法写回响应时不能静默丢弃错误，至少留下日志。
-		logError("errorx: RespondWithError called with nil response context",
+		r.logError("errorx: RespondWithError called with nil response context",
 			slog.Any("error", err),
 		)
 		return
@@ -99,21 +55,21 @@ func respondWithError(c ResponseContext, err error, logResponse bool) {
 
 	rErr, ok := FromError(err)
 	if !ok {
-		if ctxErr, ctxOK := contextErrorNoStack(err); ctxOK {
+		if ctxErr, ctxOK := r.contextErrorNoStack(err); ctxOK {
 			rErr = ctxErr
 		} else {
-			rErr = systemErrorNoStack(err)
+			rErr = r.systemErrorNoStack(err)
 		}
 	}
 	if rErr.core().code == CodeOK {
 		// CodeOK 不是错误：如果误用它响应，按服务端错误处理，绝不能返回 200/code=0。
-		logWarn("errorx: RespondWithError called with CodeOK; falling back to CodeSystemError")
-		rErr = systemErrorNoStack(err)
+		r.logWarn("errorx: RespondWithError called with CodeOK; falling back to CodeSystemError")
+		rErr = r.systemErrorNoStack(err)
 	}
 
-	status := rErr.core().code.HTTPStatus()
-	if logResponse && autoLog.Load() && status >= httpStatusInternalServerError {
-		logError("errorx: responding with server error",
+	status := rErr.HTTPStatus()
+	if logResponse && r.AutoLog() && status >= httpStatusInternalServerError {
+		r.logError("errorx: responding with server error",
 			slog.Int("status", status),
 			slog.Any("error", rErr),
 		)
@@ -121,8 +77,8 @@ func respondWithError(c ResponseContext, err error, logResponse bool) {
 
 	resp := map[string]any{
 		"code": rErr.core().code.Int(),
-		"msg":  responseMessage(rErr, status),
-		"data": responseData(rErr, status),
+		"msg":  responseMessage(rErr),
+		"data": responseData(rErr),
 	}
 
 	c.AbortWithStatusJSON(status, resp)
@@ -130,15 +86,15 @@ func respondWithError(c ResponseContext, err error, logResponse bool) {
 
 // systemErrorNoStack 构造一个不抓栈的 CodeSystemError，并挂载原始 cause。
 // 用于 RespondWithError：普通错误没有 errorx 栈，包内抓栈只会指向 http.go。
-func systemErrorNoStack(cause error) *Error {
-	rErr := newErrorNoStack(CodeSystemError, "")
+func (r *Registry) systemErrorNoStack(cause error) *Error {
+	rErr := r.newErrorNoStack(CodeSystemError, "")
 	rErr.data.cause = cause
 	return rErr
 }
 
 // contextErrorNoStack 将标准 context 错误映射为对应的业务错误码，且不抓栈。
 // 这种映射用于 RespondWithError 的兜底路径；错误链中已有 *Error 时优先使用 *Error。
-func contextErrorNoStack(cause error) (*Error, bool) {
+func (r *Registry) contextErrorNoStack(cause error) (*Error, bool) {
 	var code BizCode
 	switch {
 	case errors.Is(cause, context.Canceled):
@@ -148,7 +104,7 @@ func contextErrorNoStack(cause error) (*Error, bool) {
 	default:
 		return nil, false
 	}
-	rErr := newErrorNoStack(code, "")
+	rErr := r.newErrorNoStack(code, "")
 	rErr.data.cause = cause
 	return rErr, true
 }
@@ -156,32 +112,32 @@ func contextErrorNoStack(cause error) (*Error, bool) {
 // responseMessage 计算写回客户端的公开文案。
 // 是否隐藏内部 Msg 由错误码类别与映射状态共同决定（见 sensitive），
 // 不能只看最终 status：把 2xxxx/3xxxx 自定义映射为 4xx 也不能泄漏内部文案。
-func responseMessage(e *Error, status int) string {
+func responseMessage(e *Error) string {
 	d := e.core()
 	if d.publicMsg != "" {
 		return d.publicMsg
 	}
-	if e.sensitive() || status >= httpStatusInternalServerError {
+	if e.sensitive() {
 		return publicServerErrorMessage
 	}
 	if d.msg == "" {
-		return d.code.Message()
+		return builtinMessage(d.code)
 	}
 	return d.msg
 }
 
 // responseData 计算响应体的 data 字段：仅非敏感错误返回 Details，其余一律为 null。
 // Details 返回深拷贝，避免响应层或后续中间件修改错误内部状态。
-func responseData(e *Error, status int) any {
+func responseData(e *Error) any {
 	d := e.core()
-	if e.sensitive() || status >= httpStatusInternalServerError || len(d.details) == 0 {
+	if e.sensitive() || len(d.details) == 0 {
 		return nil
 	}
 	return cloneDetails(d.details)
 }
 
 // Recover 从 panic 中恢复，将 panic 转换为 CodePanic 错误并通过 RespondWithError 写回客户端。
-// 典型用法：defer errorx.Recover(c)。
+// 典型用法：defer reg.Recover(c)。
 //
 // panic 值与完整堆栈会写入错误 metadata（不会泄漏到响应体），并通过日志始终
 // 记录一次（不受 SetAutoLog 影响），便于日志排查；该错误本身不记录 errorx 调用栈，
@@ -190,9 +146,9 @@ func responseData(e *Error, status int) any {
 //
 // 若需要过滤/重抛特定 panic（例如 net/http 的 http.ErrAbortHandler），
 // 请使用 RecoverWithFilter。
-func Recover(c ResponseContext) {
-	if r := recover(); r != nil {
-		handleRecoveredPanic(c, r)
+func (r *Registry) Recover(c ResponseContext) {
+	if p := recover(); p != nil {
+		r.handleRecoveredPanic(c, p)
 	}
 }
 
@@ -202,15 +158,15 @@ func Recover(c ResponseContext) {
 //
 // 典型用法：不吞掉 net/http 用于中止响应的 http.ErrAbortHandler：
 //
-//	defer errorx.RecoverWithFilter(c, func(v any) bool {
+//	defer reg.RecoverWithFilter(c, func(v any) bool {
 //		return v != http.ErrAbortHandler
 //	})
-func RecoverWithFilter(c ResponseContext, filter func(panicValue any) bool) {
-	if r := recover(); r != nil {
-		if filter != nil && !filter(r) {
-			panic(r)
+func (r *Registry) RecoverWithFilter(c ResponseContext, filter func(panicValue any) bool) {
+	if p := recover(); p != nil {
+		if filter != nil && !filter(p) {
+			panic(p)
 		}
-		handleRecoveredPanic(c, r)
+		r.handleRecoveredPanic(c, p)
 	}
 }
 
@@ -220,27 +176,27 @@ func RecoverWithFilter(c ResponseContext, filter func(panicValue any) bool) {
 //
 // panic 值与完整堆栈始终通过当前 logger 记录（不受 SetAutoLog 控制），
 // 因为 panic 属于服务端故障现场，即使关闭了错误响应的自动日志也不能丢失。
-func handleRecoveredPanic(c ResponseContext, r any) {
+func (r *Registry) handleRecoveredPanic(c ResponseContext, p any) {
 	stack := string(debug.Stack())
 	if c == nil {
 		// c 为 nil 时无法写回响应，但仍需把 panic 记录到日志，避免被静默吞掉。
-		logError("errorx: recovered panic but response context is nil",
-			slog.Any("panic", r),
+		r.logError("errorx: recovered panic but response context is nil",
+			slog.Any("panic", p),
 			slog.String("stack", stack),
 		)
 		return
 	}
-	logError("errorx: recovered panic",
+	r.logError("errorx: recovered panic",
 		slog.Int("code", CodePanic.Int()),
-		slog.String("message", CodePanic.Message()),
-		slog.Any("panic", r),
+		slog.String("message", r.Message(CodePanic)),
+		slog.Any("panic", p),
 		slog.String("stack", stack),
 	)
-	err := newErrorNoStack(CodePanic, "")
+	err := r.newErrorNoStack(CodePanic, "")
 	err.data.metadata = map[string]any{
-		"panic": r,
+		"panic": p,
 		"stack": stack,
 	}
 	// panic 现场已经在上方记录，这里不再重复写 5xx 错误日志。
-	respondWithError(c, err, false)
+	r.respondWithError(c, err, false)
 }
