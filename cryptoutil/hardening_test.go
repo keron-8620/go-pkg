@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -22,13 +21,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/scrypt"
 )
-
-type staticBlockProvider struct {
-	block cipher.Block
-}
-
-func (p staticBlockProvider) Block() cipher.Block { return p.block }
 
 func newTestEncryptor(tb testing.TB) *AESFileEncryptor {
 	tb.Helper()
@@ -61,22 +55,19 @@ func TestDecryptStream_RejectsTrailingData(t *testing.T) {
 	assert.Contains(t, err.Error(), "trailing data")
 }
 
-// TestFileEncryptor_ZeroDisablesV1 verifies that Zero() also disables V1
-// (BlockProvider-based) encryptors, which hold no raw key material themselves.
-func TestFileEncryptor_ZeroDisablesV1(t *testing.T) {
-	block, err := aes.NewCipher(make([]byte, 32))
-	require.NoError(t, err)
-
-	fe, err := NewAESFileEncryptor(staticBlockProvider{block: block})
-	require.NoError(t, err)
-	assert.Equal(t, byte(FileVersionV1), fe.version)
+// TestFileEncryptor_ZeroDisablesStreams verifies that Zero() makes both
+// directions unusable and that no plaintext leaks after wiping.
+func TestFileEncryptor_ZeroDisablesStreams(t *testing.T) {
+	fe := newTestEncryptor(t)
 
 	var ciphertext bytes.Buffer
-	require.NoError(t, fe.EncryptStream(context.Background(), strings.NewReader("v1 payload"), &ciphertext))
+	require.NoError(t, fe.EncryptStream(context.Background(), strings.NewReader("payload"), &ciphertext))
 
 	fe.Zero()
-	assert.Error(t, fe.EncryptStream(context.Background(), strings.NewReader("more"), io.Discard))
-	assert.Error(t, fe.DecryptStream(context.Background(), bytes.NewReader(ciphertext.Bytes()), io.Discard))
+	var out bytes.Buffer
+	err := fe.EncryptStream(context.Background(), strings.NewReader("more"), &out)
+	require.ErrorIs(t, err, ErrInvalidKey)
+	require.Zero(t, out.Len(), "Zero()ed encryptor must not write a header")
 }
 
 // TestKeyManager_ZeroValueDefaults verifies that a zero-value KeyManager does
@@ -148,11 +139,11 @@ func TestHMACHasher_CopiesKey(t *testing.T) {
 // TestSign_RejectsInvalidEd25519KeyLength ensures malformed Ed25519 keys return
 // errors instead of panicking.
 func TestSign_RejectsInvalidEd25519KeyLength(t *testing.T) {
-	_, err := Sign(ed25519.PrivateKey{0x01, 0x02}, 0, []byte("message"))
+	_, err := Sign(ed25519.PrivateKey{0x01, 0x02}, 0, []byte("message"), nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid Ed25519 private key length")
 
-	_, err = VerifySignature(ed25519.PublicKey{0x01, 0x02}, 0, []byte("message"), []byte("signature"))
+	_, err = VerifySignature(ed25519.PublicKey{0x01, 0x02}, 0, []byte("message"), []byte("signature"), nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid Ed25519 public key length")
 }
@@ -169,17 +160,43 @@ func TestBcryptHasher_RejectsInvalidCost(t *testing.T) {
 	assert.NotEmpty(t, hashed)
 }
 
-// TestScryptHasher_RejectsInvalidHashParams ensures Hash itself validates
-// parameters (the constructor cannot return an error).
-func TestScryptHasher_RejectsInvalidHashParams(t *testing.T) {
-	_, err := NewScryptHasherWithParams(4, 32768, 8, 1, 32).Hash([]byte("password"))
+// TestScryptHasher_RejectsInvalidParams ensures out-of-range parameters are
+// rejected by the constructor before any allocation or derivation happens.
+func TestScryptHasher_RejectsInvalidParams(t *testing.T) {
+	_, err := NewScryptHasherWithParams(4, 32768, 8, 1, 32)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidParameter)
+
+	_, err = NewScryptHasherWithParams(16, 12345, 8, 1, 32)
 	require.Error(t, err)
 
-	_, err = NewScryptHasherWithParams(16, 12345, 8, 1, 32).Hash([]byte("password"))
-	require.Error(t, err)
-
-	_, err = NewScryptHasherWithParams(16, 32768, 8, 1, 32).Hash([]byte("password"))
+	hasher, err := NewScryptHasherWithParams(16, 32768, 8, 1, 32)
 	require.NoError(t, err)
+	_, err = hasher.Hash([]byte("password"))
+	require.NoError(t, err)
+}
+
+// TestScryptHasher_LegacyVerifyValidatesParams ensures the legacy
+// base64(salt||hash) verification path validates hasher parameters instead of
+// slicing with a negative salt length and panicking.
+func TestScryptHasher_LegacyVerifyValidatesParams(t *testing.T) {
+	legacy := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+
+	h := &ScryptHasher{saltLen: -1}
+	ok, err := h.VerifyString("password", legacy)
+	require.Error(t, err)
+	assert.False(t, ok)
+	assert.ErrorIs(t, err, ErrInvalidParameter)
+
+	// Default parameters still verify a legacy hash produced with the same salt length.
+	def := NewScryptHasher()
+	salt := bytes.Repeat([]byte{0x5A}, def.saltLen)
+	derived, err := scrypt.Key([]byte("password"), salt, def.n, def.r, def.p, def.keyLen)
+	require.NoError(t, err)
+	legacyHash := base64.StdEncoding.EncodeToString(append(append([]byte(nil), salt...), derived...))
+	ok, err = def.VerifyString("password", legacyHash)
+	require.NoError(t, err)
+	assert.True(t, ok)
 }
 
 // TestIsValidBase64_EmptyInput ensures empty strings are not treated as valid

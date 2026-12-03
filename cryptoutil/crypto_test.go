@@ -191,7 +191,8 @@ func TestScryptHasher(t *testing.T) {
 
 	// Cross-parameter upgrade test:
 	// A hash generated with custom parameters can still be verified by the default hasher
-	customHasher := NewScryptHasherWithParams(16, 16384, 8, 1, 32)
+	customHasher, err := NewScryptHasherWithParams(16, 16384, 8, 1, 32)
+	require.NoError(t, err)
 	customHash, err := customHasher.HashString(password)
 	require.NoError(t, err)
 
@@ -281,10 +282,10 @@ func TestHMACHasher(t *testing.T) {
 	assert.False(t, valid)
 
 	// Test String & Case-Insensitive Hex Verification
-	hexMAC, err := hasher256.HashString(string(data))
+	hexMAC, err := hasher256.HashHex(string(data))
 	require.NoError(t, err)
 
-	valid, err = hasher256.VerifyString(string(data), hexMAC)
+	valid, err = hasher256.VerifyHex(string(data), hexMAC)
 	require.NoError(t, err)
 	assert.True(t, valid)
 
@@ -306,7 +307,7 @@ func TestHMACHasher(t *testing.T) {
 	assert.Error(t, err)
 
 	// Uppercase hex
-	valid, err = hasher256.VerifyString(string(data), bytes.NewBufferString(hexMAC).String())
+	valid, err = hasher256.VerifyHex(string(data), bytes.NewBufferString(hexMAC).String())
 	require.NoError(t, err)
 	assert.True(t, valid)
 
@@ -362,9 +363,9 @@ func TestSHAHashers(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, valid)
 
-	hex256, err := sha256Hasher.HashString(string(data))
+	hex256, err := sha256Hasher.HashHex(string(data))
 	require.NoError(t, err)
-	valid, err = sha256Hasher.VerifyString(string(data), hex256)
+	valid, err = sha256Hasher.VerifyHex(string(data), hex256)
 	require.NoError(t, err)
 	assert.True(t, valid)
 
@@ -394,9 +395,9 @@ func TestSHAHashers(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, valid)
 
-	hex512, err := sha512Hasher.HashString(string(data))
+	hex512, err := sha512Hasher.HashHex(string(data))
 	require.NoError(t, err)
-	valid, err = sha512Hasher.VerifyString(string(data), hex512)
+	valid, err = sha512Hasher.VerifyHex(string(data), hex512)
 	require.NoError(t, err)
 	assert.True(t, valid)
 
@@ -430,20 +431,20 @@ func TestSHAHashers(t *testing.T) {
 	assert.True(t, validB64)
 
 	// Package-level VerifyString accepts BOTH hex and base64
-	validFromHex, err := VerifyString(sha256Hasher, string(data), pkgHashHex)
+	validFromHex, err := VerifyStringAuto(sha256Hasher, string(data), pkgHashHex)
 	require.NoError(t, err)
 	assert.True(t, validFromHex, "VerifyString must verify hex-encoded hash")
 
-	validFromB64, err := VerifyString(sha256Hasher, string(data), pkgHashB64)
+	validFromB64, err := VerifyStringAuto(sha256Hasher, string(data), pkgHashB64)
 	require.NoError(t, err)
 	assert.True(t, validFromB64, "VerifyString must verify base64-encoded hash")
 
 	// Package-level HashString & VerifyString for PHC/Bcrypt formats (starting with $)
 	scryptHasher := NewScryptHasher()
-	scryptStr, err := HashString(scryptHasher, "my-pass")
+	scryptStr, err := HashStringAuto(scryptHasher, "my-pass")
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(scryptStr, "$scrypt$"))
-	scryptValid, err := VerifyString(scryptHasher, "my-pass", scryptStr)
+	scryptValid, err := VerifyStringAuto(scryptHasher, "my-pass", scryptStr)
 	require.NoError(t, err)
 	assert.True(t, scryptValid)
 
@@ -452,19 +453,19 @@ func TestSHAHashers(t *testing.T) {
 	assert.Error(t, err)
 	_, err = VerifyBase64(sha256Hasher, "data", "not-valid-base64???")
 	assert.Error(t, err)
-	_, err = VerifyString(sha256Hasher, "data", "")
+	_, err = VerifyStringAuto(sha256Hasher, "data", "")
 	assert.Error(t, err)
-	_, err = VerifyString(sha256Hasher, "data", "invalid-hash-content!@#$%^&*()")
+	_, err = VerifyStringAuto(sha256Hasher, "data", "invalid-hash-content!@#$%^&*()")
 	assert.Error(t, err)
 
 	// Nil checks
-	_, err = HashString(nil, "data")
+	_, err = HashStringAuto(nil, "data")
 	assert.Error(t, err)
 	_, err = HashHex(nil, "data")
 	assert.Error(t, err)
 	_, err = HashBase64(nil, "data")
 	assert.Error(t, err)
-	_, err = VerifyString(nil, "data", "hash")
+	_, err = VerifyStringAuto(nil, "data", "hash")
 	assert.Error(t, err)
 	_, err = VerifyHex(nil, "data", "hash")
 	assert.Error(t, err)
@@ -481,7 +482,7 @@ func TestFileEncryptor(t *testing.T) {
 	ctx := context.Background()
 	key := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
 
-	fe, err := NewFileEncryptor(key)
+	fe, err := NewAESFileEncryptor(key)
 	require.NoError(t, err)
 
 	tempDir := t.TempDir()
@@ -552,17 +553,6 @@ func TestFileEncryptor(t *testing.T) {
 	assert.Error(t, err)
 	assert.NoFileExists(t, filepath.Join(tempDir, "canceled.enc"), "Canceled encryption must not leave destination file behind")
 
-	// Target supports BlockProvider
-	gcmCipher, err := NewAESGCMCipher(key)
-	require.NoError(t, err)
-	feFromCipher, err := NewAESFileEncryptor(gcmCipher)
-	require.NoError(t, err)
-	require.NoError(t, feFromCipher.EncryptFile(ctx, srcPath, encPath))
-
-	// Invalid target for NewAESFileEncryptor
-	_, err = NewAESFileEncryptor(12345)
-	assert.Error(t, err)
-
 	// Stream decryption error handling
 	// Invalid magic
 	var badMagicBuf bytes.Buffer
@@ -606,7 +596,7 @@ func TestUtilsHardening(t *testing.T) {
 	assert.Error(t, err)
 
 	// Random string
-	s, err := GenerateRandomString(16)
+	s, err := GenerateRandomBase64(16)
 	require.NoError(t, err)
 	assert.NotEmpty(t, s)
 
@@ -754,7 +744,7 @@ func BenchmarkHMAC_Hash(b *testing.B) {
 
 func BenchmarkFileEncryptor_Stream(b *testing.B) {
 	key := []byte("0123456789abcdef0123456789abcdef")
-	fe, err := NewFileEncryptor(key)
+	fe, err := NewAESFileEncryptor(key)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -776,7 +766,7 @@ func BenchmarkFileEncryptor_Stream(b *testing.B) {
 
 func BenchmarkFileEncryptor_DecryptStream(b *testing.B) {
 	key := []byte("0123456789abcdef0123456789abcdef")
-	fe, err := NewFileEncryptor(key)
+	fe, err := NewAESFileEncryptor(key)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -838,7 +828,7 @@ func TestKeyManager_ByteMethods(t *testing.T) {
 
 func TestFileEncryptor_ConcurrentStreams(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
-	fe, err := NewFileEncryptor(key)
+	fe, err := NewAESFileEncryptor(key)
 	require.NoError(t, err)
 
 	ctx := context.Background()
@@ -867,7 +857,7 @@ func TestFileEncryptor_ConcurrentStreams(t *testing.T) {
 
 func TestFileEncryptor_PartialDataFlushBehavior(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
-	fe, err := NewFileEncryptor(key)
+	fe, err := NewAESFileEncryptor(key)
 	require.NoError(t, err)
 
 	ctx := context.Background()
@@ -882,8 +872,8 @@ func TestFileEncryptor_PartialDataFlushBehavior(t *testing.T) {
 
 	encBytes := encBuf.Bytes()
 	// Truncate right before the second chunk finishes, keeping only the first valid chunk
-	// Header (33B for V2) + Frame 1 (5B header + 64 KiB ciphertext + 16B tag)
-	firstChunkFrameLen := FileHeaderSizeV2 + 5 + FileChunkSize + 16
+	// Header (50B) + Frame 1 (5B header + 64 KiB ciphertext + 16B tag)
+	firstChunkFrameLen := FileHeaderSize + 5 + FileChunkSize + 16
 	truncated := encBytes[:firstChunkFrameLen+10] // Contains 1st full chunk + partial 2nd chunk
 
 	var decBuf bytes.Buffer
@@ -906,57 +896,12 @@ func TestFileEncryptor_PartialDataFlushBehavior(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr))
 }
 
-func TestFileEncryptor_V2AndV1BackwardCompatibility(t *testing.T) {
-	ctx := context.Background()
-	key, err := GenerateRandomBytes(32)
-	require.NoError(t, err)
-
-	fe, err := NewFileEncryptor(key)
-	require.NoError(t, err)
-
-	testData := []byte("Testing backward compatibility across V1 and V2 file streaming formats")
-
-	// 1. Encrypt with FileVersionV1
-	feV1, err := NewFileEncryptor(key)
-	require.NoError(t, err)
-	require.NoError(t, feV1.SetVersion(FileVersionV1))
-
-	var v1Buf bytes.Buffer
-	require.NoError(t, feV1.EncryptStream(ctx, bytes.NewReader(testData), &v1Buf))
-	v1Bytes := v1Buf.Bytes()
-
-	// Verify V1 header: 17 bytes, version 0x01
-	assert.Equal(t, FileMagic, string(v1Bytes[:4]))
-	assert.Equal(t, FileVersionV1, v1Bytes[4])
-	assert.True(t, len(v1Bytes) >= FileHeaderSizeV1)
-
-	// Decrypt V1 stream with default V2 encryptor (seamless backward compatibility)
-	var decV1Buf bytes.Buffer
-	require.NoError(t, fe.DecryptStream(ctx, bytes.NewReader(v1Bytes), &decV1Buf))
-	assert.Equal(t, testData, decV1Buf.Bytes())
-
-	// 2. Encrypt with FileVersionV2 (default)
-	var v2Buf bytes.Buffer
-	require.NoError(t, fe.EncryptStream(ctx, bytes.NewReader(testData), &v2Buf))
-	v2Bytes := v2Buf.Bytes()
-
-	// Verify V2 header: 33 bytes, version 0x02
-	assert.Equal(t, FileMagic, string(v2Bytes[:4]))
-	assert.Equal(t, FileVersionV2, v2Bytes[4])
-	assert.True(t, len(v2Bytes) >= FileHeaderSizeV2)
-
-	// Decrypt V2 stream
-	var decV2Buf bytes.Buffer
-	require.NoError(t, fe.DecryptStream(ctx, bytes.NewReader(v2Bytes), &decV2Buf))
-	assert.Equal(t, testData, decV2Buf.Bytes())
-}
-
 func TestFileEncryptor_SaltUniquenessAndKeyIsolation(t *testing.T) {
 	ctx := context.Background()
 	key, err := GenerateRandomBytes(32)
 	require.NoError(t, err)
 
-	fe, err := NewFileEncryptor(key)
+	fe, err := NewAESFileEncryptor(key)
 	require.NoError(t, err)
 
 	testData := []byte("Identical payload encrypted multiple times must have isolated keys and salts")
@@ -969,8 +914,8 @@ func TestFileEncryptor_SaltUniquenessAndKeyIsolation(t *testing.T) {
 		require.NoError(t, fe.EncryptStream(ctx, bytes.NewReader(testData), &buf))
 		cBytes := buf.Bytes()
 
-		require.True(t, len(cBytes) >= FileHeaderSizeV2)
-		salt := string(cBytes[5:21])
+		require.True(t, len(cBytes) >= FileHeaderSize)
+		salt := string(cBytes[fileHeaderSaltOffset : fileHeaderSaltOffset+FileSaltLen])
 		assert.False(t, salts[salt], "HKDF salt must be unique across all streams")
 		salts[salt] = true
 
@@ -980,12 +925,12 @@ func TestFileEncryptor_SaltUniquenessAndKeyIsolation(t *testing.T) {
 	}
 }
 
-func TestFileEncryptor_TamperAndDowngradeDetection(t *testing.T) {
+func TestFileEncryptor_HeaderTamperDetection(t *testing.T) {
 	ctx := context.Background()
 	key, err := GenerateRandomBytes(32)
 	require.NoError(t, err)
 
-	fe, err := NewFileEncryptor(key)
+	fe, err := NewAESFileEncryptor(key)
 	require.NoError(t, err)
 
 	testData := []byte("Tampering verification payload")
@@ -993,54 +938,79 @@ func TestFileEncryptor_TamperAndDowngradeDetection(t *testing.T) {
 	require.NoError(t, fe.EncryptStream(ctx, bytes.NewReader(testData), &encBuf))
 	encBytes := encBuf.Bytes()
 
-	// 1. Version downgrade attack: modify version 0x02 -> 0x01
-	downgrade := append([]byte(nil), encBytes...)
-	downgrade[4] = FileVersionV1
-	var decBuf bytes.Buffer
-	err = fe.DecryptStream(ctx, bytes.NewReader(downgrade), &decBuf)
-	assert.Error(t, err, "Downgrade attack from V2 to V1 must fail authentication")
+	// The whole header is authenticated as an AAD prefix on every chunk.
+	require.Equal(t, FileVersion, encBytes[4])
 
-	// 2. Unsupported version
+	// 1. Unknown version must be rejected as unsupported, before any key work.
 	unsupported := append([]byte(nil), encBytes...)
-	unsupported[4] = 0x03
+	unsupported[4] = 0x02
+	var decBuf bytes.Buffer
 	err = fe.DecryptStream(ctx, bytes.NewReader(unsupported), &decBuf)
-	assert.Error(t, err, "Unsupported version must return an error")
+	require.ErrorIs(t, err, ErrUnsupportedFormat, "unsupported version must report ErrUnsupportedFormat")
 
-	// 3. Corrupted salt in V2 header
+	// 2. Unknown header flags are rejected.
+	badFlags := append([]byte(nil), encBytes...)
+	badFlags[fileHeaderFlagsOffset] = 0x01
+	decBuf.Reset()
+	err = fe.DecryptStream(ctx, bytes.NewReader(badFlags), &decBuf)
+	require.ErrorIs(t, err, ErrInvalidCiphertext, "unknown header flags must be rejected")
+
+	// 3. Corrupted HKDF salt in the header.
 	corruptSalt := append([]byte(nil), encBytes...)
-	corruptSalt[10] ^= 0xFF
+	corruptSalt[fileHeaderSaltOffset+3] ^= 0xFF
+	decBuf.Reset()
 	err = fe.DecryptStream(ctx, bytes.NewReader(corruptSalt), &decBuf)
-	assert.Error(t, err, "Corrupted salt must fail HKDF subkey authentication")
+	require.ErrorIs(t, err, ErrInvalidCiphertext, "corrupted salt must fail authentication")
 
-	// 4. Corrupted base nonce in V2 header
+	// 4. Corrupted base nonce in the header.
 	corruptNonce := append([]byte(nil), encBytes...)
-	corruptNonce[25] ^= 0xFF
+	corruptNonce[fileHeaderNonceOffset+3] ^= 0xFF
+	decBuf.Reset()
 	err = fe.DecryptStream(ctx, bytes.NewReader(corruptNonce), &decBuf)
-	assert.Error(t, err, "Corrupted base nonce must fail AEAD authentication")
+	require.ErrorIs(t, err, ErrInvalidCiphertext, "corrupted base nonce must fail authentication")
+
+	// 5. Corrupted per-chunk payload.
+	tampered := append([]byte(nil), encBytes...)
+	tampered[len(tampered)-1] ^= 0xFF
+	decBuf.Reset()
+	err = fe.DecryptStream(ctx, bytes.NewReader(tampered), &decBuf)
+	require.ErrorIs(t, err, ErrInvalidCiphertext, "corrupted payload must fail authentication")
+
+	// 6. Key ID mismatch is reported before deriving the file subkey.
+	otherID := DeriveKeyID([]byte("a completely different master key"))
+	require.NoError(t, fe.SetExpectedKeyID(otherID))
+	decBuf.Reset()
+	err = fe.DecryptStream(ctx, bytes.NewReader(encBytes), &decBuf)
+	require.ErrorIs(t, err, ErrKeyIDMismatch, "key ID mismatch must report ErrKeyIDMismatch")
+	require.NoError(t, fe.SetExpectedKeyID(nil))
 }
 
-func TestFileEncryptor_ZeroAndSetVersion(t *testing.T) {
+func TestFileEncryptor_ZeroAndKeyID(t *testing.T) {
 	key, err := GenerateRandomBytes(32)
 	require.NoError(t, err)
 
-	fe, err := NewFileEncryptor(key)
+	fe, err := NewAESFileEncryptor(key)
 	require.NoError(t, err)
 
-	// Invalid version
-	assert.Error(t, fe.SetVersion(0x99))
+	// Key ID validation.
+	assert.ErrorIs(t, fe.SetKeyID(make([]byte, FileKeyIDLen-1)), ErrInvalidParameter)
+	assert.ErrorIs(t, fe.SetExpectedKeyID(make([]byte, FileKeyIDLen+1)), ErrInvalidParameter)
+	assert.Equal(t, DeriveKeyID(key), fe.KeyID(), "default key ID must be derived from the master key")
+	custom := bytes.Repeat([]byte{0x5A}, FileKeyIDLen)
+	require.NoError(t, fe.SetKeyID(custom))
+	assert.Equal(t, custom, fe.KeyID())
+	require.NoError(t, fe.SetKeyID(nil), "empty ID restores the derived default")
+	assert.Equal(t, DeriveKeyID(key), fe.KeyID())
 
-	// BlockProvider encryptor cannot use V2
-	gcmCipher, err := NewAESGCMCipher(key)
-	require.NoError(t, err)
-	feFromBlock, err := NewAESFileEncryptor(gcmCipher)
-	require.NoError(t, err)
-	assert.Error(t, feFromBlock.SetVersion(FileVersionV2))
-
-	// fe.Zero() wipes master key
+	// fe.Zero() wipes master key and stops both directions.
 	fe.Zero()
+	assert.Len(t, fe.KeyID(), FileKeyIDLen, "key ID is a public routing tag and survives Zero()")
 	var encBuf bytes.Buffer
 	err = fe.EncryptStream(context.Background(), bytes.NewReader([]byte("test")), &encBuf)
-	assert.Error(t, err, "Encrypting V2 stream after Zero() must return error")
+	require.ErrorIs(t, err, ErrInvalidKey, "encrypting after Zero() must report ErrInvalidKey")
+	var decBuf bytes.Buffer
+	err = fe.DecryptStream(context.Background(), bytes.NewReader(nil), &decBuf)
+	require.Error(t, err, "decrypting after Zero() must fail")
 }
 
 func TestKeyManager_Argon2id(t *testing.T) {
@@ -1176,24 +1146,24 @@ func TestVerifyString_AmbiguityAndStrict(t *testing.T) {
 	require.NoError(t, err)
 
 	// 1. VerifyString with hex digest
-	validHex, err := VerifyString(hasher, plaintext, hexDigest)
+	validHex, err := VerifyStringAuto(hasher, plaintext, hexDigest)
 	require.NoError(t, err)
 	assert.True(t, validHex)
 
 	// 2. VerifyString with wrong password on 64-char hex
 	// Must return false without falling through to base64 decoding error
-	invalidHex, err := VerifyString(hasher, "WrongPassword", hexDigest)
+	invalidHex, err := VerifyStringAuto(hasher, "WrongPassword", hexDigest)
 	require.NoError(t, err)
 	assert.False(t, invalidHex)
 
 	// 3. VerifyString with Base64 digest
-	validB64, err := VerifyString(hasher, plaintext, b64Digest)
+	validB64, err := VerifyStringAuto(hasher, plaintext, b64Digest)
 	require.NoError(t, err)
 	assert.True(t, validB64)
 
 	// 4. VerifyString with unpadded Base64
 	rawB64 := strings.TrimRight(b64Digest, "=")
-	validRawB64, err := VerifyString(hasher, plaintext, rawB64)
+	validRawB64, err := VerifyStringAuto(hasher, plaintext, rawB64)
 	require.NoError(t, err)
 	assert.True(t, validRawB64)
 
@@ -1208,21 +1178,21 @@ func TestVerifyString_AmbiguityAndStrict(t *testing.T) {
 
 	// 6. PHC strings (Argon2id and Scrypt)
 	argonHasher := NewArgon2idHasher()
-	phcHash, err := HashString(argonHasher, plaintext)
+	phcHash, err := HashStringAuto(argonHasher, plaintext)
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(phcHash, "$argon2id$"))
 
-	validPHC, err := VerifyString(argonHasher, plaintext, phcHash)
+	validPHC, err := VerifyStringAuto(argonHasher, plaintext, phcHash)
 	require.NoError(t, err)
 	assert.True(t, validPHC)
 
 	// 7. Error handling: nil hasher, empty string, invalid encoding
-	_, err = VerifyString(nil, plaintext, hexDigest)
+	_, err = VerifyStringAuto(nil, plaintext, hexDigest)
 	assert.Error(t, err)
 
-	_, err = VerifyString(hasher, plaintext, "   ")
+	_, err = VerifyStringAuto(hasher, plaintext, "   ")
 	assert.Error(t, err)
 
-	_, err = VerifyString(hasher, plaintext, "!!!not-valid-hex-or-base64???")
+	_, err = VerifyStringAuto(hasher, plaintext, "!!!not-valid-hex-or-base64???")
 	assert.Error(t, err)
 }

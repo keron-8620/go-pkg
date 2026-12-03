@@ -8,7 +8,6 @@ import (
 	"io"
 	"strings"
 
-	"emperror.dev/errors"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
@@ -27,25 +26,25 @@ import (
 //   - keyLen: length of output keying material (OKM) in bytes. Must satisfy 1 <= keyLen <= 255 * hash.Size().
 func HKDF(hashFunc func() hash.Hash, secret, salt, info []byte, keyLen int) ([]byte, error) {
 	if hashFunc == nil {
-		return nil, errors.New("hash function cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "hash function cannot be nil")
 	}
 	h := hashFunc()
 	if h == nil {
-		return nil, errors.New("hash constructor returned nil")
+		return nil, sentinelf(ErrInvalidParameter, "hash constructor returned nil")
 	}
 	if keyLen <= 0 {
-		return nil, errors.Errorf("key length must be greater than 0, got %d", keyLen)
+		return nil, sentinelf(ErrInvalidKeySize, "key length must be greater than 0, got %d", keyLen)
 	}
 
 	maxLen := 255 * h.Size()
 	if keyLen > maxLen {
-		return nil, errors.Errorf("requested key length %d exceeds HKDF maximum of %d bytes (255 * %d)", keyLen, maxLen, h.Size())
+		return nil, sentinelf(ErrInvalidKeySize, "requested key length %d exceeds HKDF maximum of %d bytes (255 * %d)", keyLen, maxLen, h.Size())
 	}
 
 	reader := hkdf.New(hashFunc, secret, salt, info)
 	out := make([]byte, keyLen)
 	if _, err := io.ReadFull(reader, out); err != nil {
-		return nil, errors.WrapIf(err, "failed to read HKDF stream")
+		return nil, wrapIf(err, "failed to read HKDF stream")
 	}
 
 	return out, nil
@@ -66,11 +65,11 @@ func HKDFSHA512(secret, salt, info []byte, keyLen int) ([]byte, error) {
 // If salt is nil or empty, RFC 5869 mandates using a string of hash.Size() zeros.
 func HKDFExtract(hashFunc func() hash.Hash, secret, salt []byte) ([]byte, error) {
 	if hashFunc == nil {
-		return nil, errors.New("hash function cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "hash function cannot be nil")
 	}
 	h := hashFunc()
 	if h == nil {
-		return nil, errors.New("hash constructor returned nil")
+		return nil, sentinelf(ErrInvalidParameter, "hash constructor returned nil")
 	}
 
 	prk := hkdf.Extract(hashFunc, secret, salt)
@@ -82,29 +81,29 @@ func HKDFExtract(hashFunc func() hash.Hash, secret, salt []byte) ([]byte, error)
 // output keying material (OKM).
 func HKDFExpand(hashFunc func() hash.Hash, prk, info []byte, keyLen int) ([]byte, error) {
 	if hashFunc == nil {
-		return nil, errors.New("hash function cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "hash function cannot be nil")
 	}
 	h := hashFunc()
 	if h == nil {
-		return nil, errors.New("hash constructor returned nil")
+		return nil, sentinelf(ErrInvalidParameter, "hash constructor returned nil")
 	}
 	if keyLen <= 0 {
-		return nil, errors.Errorf("key length must be greater than 0, got %d", keyLen)
+		return nil, sentinelf(ErrInvalidKeySize, "key length must be greater than 0, got %d", keyLen)
 	}
 
 	maxLen := 255 * h.Size()
 	if keyLen > maxLen {
-		return nil, errors.Errorf("requested key length %d exceeds HKDF maximum of %d bytes (255 * %d)", keyLen, maxLen, h.Size())
+		return nil, sentinelf(ErrInvalidKeySize, "requested key length %d exceeds HKDF maximum of %d bytes (255 * %d)", keyLen, maxLen, h.Size())
 	}
 
 	if len(prk) < h.Size() {
-		return nil, errors.Errorf("PRK length %d is less than hash size %d", len(prk), h.Size())
+		return nil, sentinelf(ErrInvalidKeySize, "PRK length %d is less than hash size %d", len(prk), h.Size())
 	}
 
 	reader := hkdf.Expand(hashFunc, prk, info)
 	out := make([]byte, keyLen)
 	if _, err := io.ReadFull(reader, out); err != nil {
-		return nil, errors.WrapIf(err, "failed to read HKDF expand stream")
+		return nil, wrapIf(err, "failed to read HKDF expand stream")
 	}
 
 	return out, nil
@@ -119,7 +118,7 @@ func HKDFExpandSHA256(prk, info []byte, keyLen int) ([]byte, error) {
 // If subkeyLen <= 0, 32 bytes (standard key size for AES-256 and XChaCha20-Poly1305) is derived by default.
 func DeriveSubkeyHKDF(masterKey, salt, info []byte, subkeyLen int) ([]byte, error) {
 	if len(masterKey) == 0 {
-		return nil, errors.New("master key cannot be empty")
+		return nil, sentinelf(ErrEmptyKey, "master key cannot be empty")
 	}
 	if subkeyLen <= 0 {
 		subkeyLen = 32
@@ -167,6 +166,8 @@ func NewKeyManager() *KeyManager {
 }
 
 // NewKeyManagerWithParams creates a KeyManager instance with custom scrypt parameters.
+// It cannot return a construction error; call Validate (or use
+// NewKeyManagerWithArgon2Params) before deriving key material.
 func NewKeyManagerWithParams(saltLen, n, r, p, keyLen int) *KeyManager {
 	return &KeyManager{
 		saltLen:       saltLen,
@@ -183,19 +184,19 @@ func NewKeyManagerWithParams(saltLen, n, r, p, keyLen int) *KeyManager {
 // NewKeyManagerWithArgon2Params creates a KeyManager instance with custom Argon2id parameters.
 func NewKeyManagerWithArgon2Params(saltLen int, memory, time uint32, threads uint8, keyLen int) (*KeyManager, error) {
 	if memory < MinArgon2Memory || memory > MaxArgon2Memory {
-		return nil, errors.Errorf("argon2 memory %d KiB out of acceptable range [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 memory %d KiB out of acceptable range [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
 	}
 	if time < MinArgon2Time || time > MaxArgon2Time {
-		return nil, errors.Errorf("argon2 iterations %d out of acceptable range [%d, %d]", time, MinArgon2Time, MaxArgon2Time)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 iterations %d out of acceptable range [%d, %d]", time, MinArgon2Time, MaxArgon2Time)
 	}
 	if threads < MinArgon2Threads || threads > MaxArgon2Threads {
-		return nil, errors.Errorf("argon2 threads %d out of acceptable range [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 threads %d out of acceptable range [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
 	}
 	if keyLen < 16 || keyLen > MaxArgon2MaterialLen {
-		return nil, errors.Errorf("key length %d out of acceptable range [16, %d]", keyLen, MaxArgon2MaterialLen)
+		return nil, sentinelf(ErrInvalidKeySize, "key length %d out of acceptable range [16, %d]", keyLen, MaxArgon2MaterialLen)
 	}
 	if saltLen < 8 || saltLen > MaxArgon2MaterialLen {
-		return nil, errors.Errorf("salt length %d out of acceptable range [8, %d]", saltLen, MaxArgon2MaterialLen)
+		return nil, sentinelf(ErrInvalidParameter, "salt length %d out of acceptable range [8, %d]", saltLen, MaxArgon2MaterialLen)
 	}
 
 	return &KeyManager{
@@ -210,13 +211,31 @@ func NewKeyManagerWithArgon2Params(saltLen int, memory, time uint32, threads uin
 	}, nil
 }
 
+// Validate reports whether the KeyManager's parameters are usable by the scrypt and
+// Argon2id derivation paths. NewKeyManagerWithParams cannot return an error at
+// construction time, so callers building custom scrypt parameters should call Validate
+// before deriving keys. A zero-value KeyManager validates successfully because every
+// derivation path maps zero values to the package defaults.
+func (km *KeyManager) Validate() error {
+	if km == nil {
+		return sentinelf(ErrInvalidParameter, "key manager cannot be nil")
+	}
+	if _, _, _, _, _, err := km.scryptParams(); err != nil {
+		return err
+	}
+	if _, _, _, _, _, err := km.argon2Params(); err != nil {
+		return err
+	}
+	return nil
+}
+
 // scryptParams resolves and validates the scrypt parameters.
 // A zero-value KeyManager (all fields unset) is mapped to the package defaults instead of
 // deriving an empty key, while partially initialized or out-of-range configurations return
 // an explicit error rather than panicking deep inside scrypt.
 func (km *KeyManager) scryptParams() (saltLen, n, r, p, keyLen int, err error) {
 	if km == nil {
-		return 0, 0, 0, 0, 0, errors.New("key manager cannot be nil")
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "key manager cannot be nil")
 	}
 	if km.saltLen == 0 && km.n == 0 && km.r == 0 && km.p == 0 && km.keyLen == 0 {
 		return defaultScryptSaltLen, defaultScryptN, defaultScryptR, defaultScryptP, defaultDerivedKeyLen, nil
@@ -224,22 +243,22 @@ func (km *KeyManager) scryptParams() (saltLen, n, r, p, keyLen int, err error) {
 
 	saltLen, n, r, p, keyLen = km.saltLen, km.n, km.r, km.p, km.keyLen
 	if saltLen < 8 || saltLen > MaxScryptMaterialLen {
-		return 0, 0, 0, 0, 0, errors.Errorf("scrypt salt length %d out of acceptable range [8, %d]", saltLen, MaxScryptMaterialLen)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "scrypt salt length %d out of acceptable range [8, %d]", saltLen, MaxScryptMaterialLen)
 	}
 	if n <= 1 || n&(n-1) != 0 || n > MaxScryptCostN {
-		return 0, 0, 0, 0, 0, errors.Errorf("scrypt cost N %d must be a power of two in [2, %d]", n, MaxScryptCostN)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "scrypt cost N %d must be a power of two in [2, %d]", n, MaxScryptCostN)
 	}
 	if r < 1 || r > MaxScryptR {
-		return 0, 0, 0, 0, 0, errors.Errorf("scrypt block size r %d out of acceptable range [1, %d]", r, MaxScryptR)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "scrypt block size r %d out of acceptable range [1, %d]", r, MaxScryptR)
 	}
 	if p < 1 || p > MaxScryptP {
-		return 0, 0, 0, 0, 0, errors.Errorf("scrypt parallelism p %d out of acceptable range [1, %d]", p, MaxScryptP)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "scrypt parallelism p %d out of acceptable range [1, %d]", p, MaxScryptP)
 	}
 	if keyLen < minDerivedKeyLen || keyLen > maxDerivedKeyLen {
-		return 0, 0, 0, 0, 0, errors.Errorf("derived key length %d out of acceptable range [%d, %d]", keyLen, minDerivedKeyLen, maxDerivedKeyLen)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "derived key length %d out of acceptable range [%d, %d]", keyLen, minDerivedKeyLen, maxDerivedKeyLen)
 	}
 	if mem := int64(128) * int64(n) * int64(r); mem > MaxScryptMemoryLimit {
-		return 0, 0, 0, 0, 0, errors.Errorf("scrypt memory requirement (%d bytes) exceeds safety limit (%d bytes)", mem, MaxScryptMemoryLimit)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "scrypt memory requirement (%d bytes) exceeds safety limit (%d bytes)", mem, MaxScryptMemoryLimit)
 	}
 
 	return saltLen, n, r, p, keyLen, nil
@@ -249,7 +268,7 @@ func (km *KeyManager) scryptParams() (saltLen, n, r, p, keyLen int, err error) {
 // KeyManager and rejecting out-of-range values with an error instead of panicking.
 func (km *KeyManager) argon2Params() (saltLen int, memory, timeCost uint32, threads uint8, keyLen int, err error) {
 	if km == nil {
-		return 0, 0, 0, 0, 0, errors.New("key manager cannot be nil")
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "key manager cannot be nil")
 	}
 	if km.saltLen == 0 && km.argon2Memory == 0 && km.argon2Time == 0 && km.argon2Threads == 0 && km.keyLen == 0 {
 		return DefaultArgon2SaltLen, DefaultArgon2Memory, DefaultArgon2Time, DefaultArgon2Threads, int(DefaultArgon2KeyLen), nil
@@ -257,19 +276,19 @@ func (km *KeyManager) argon2Params() (saltLen int, memory, timeCost uint32, thre
 
 	saltLen, memory, timeCost, threads, keyLen = km.saltLen, km.argon2Memory, km.argon2Time, km.argon2Threads, km.keyLen
 	if saltLen < 8 || saltLen > MaxArgon2MaterialLen {
-		return 0, 0, 0, 0, 0, errors.Errorf("argon2 salt length %d out of acceptable range [8, %d]", saltLen, MaxArgon2MaterialLen)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "argon2 salt length %d out of acceptable range [8, %d]", saltLen, MaxArgon2MaterialLen)
 	}
 	if memory < MinArgon2Memory || memory > MaxArgon2Memory {
-		return 0, 0, 0, 0, 0, errors.Errorf("argon2 memory %d KiB out of acceptable range [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "argon2 memory %d KiB out of acceptable range [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
 	}
 	if timeCost < MinArgon2Time || timeCost > MaxArgon2Time {
-		return 0, 0, 0, 0, 0, errors.Errorf("argon2 iterations %d out of acceptable range [%d, %d]", timeCost, MinArgon2Time, MaxArgon2Time)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "argon2 iterations %d out of acceptable range [%d, %d]", timeCost, MinArgon2Time, MaxArgon2Time)
 	}
 	if threads < MinArgon2Threads || threads > MaxArgon2Threads {
-		return 0, 0, 0, 0, 0, errors.Errorf("argon2 threads %d out of acceptable range [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "argon2 threads %d out of acceptable range [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
 	}
 	if keyLen < minDerivedKeyLen || keyLen > maxDerivedKeyLen {
-		return 0, 0, 0, 0, 0, errors.Errorf("derived key length %d out of acceptable range [%d, %d]", keyLen, minDerivedKeyLen, maxDerivedKeyLen)
+		return 0, 0, 0, 0, 0, sentinelf(ErrInvalidParameter, "derived key length %d out of acceptable range [%d, %d]", keyLen, minDerivedKeyLen, maxDerivedKeyLen)
 	}
 
 	return saltLen, memory, timeCost, threads, keyLen, nil
@@ -280,7 +299,7 @@ func (km *KeyManager) argon2Params() (saltLen int, memory, timeCost uint32, thre
 // Salt must be non-empty so the derived key can be reproduced.
 func (km *KeyManager) DeriveKeyFromBytes(password, salt []byte) ([]byte, error) {
 	if len(salt) == 0 {
-		return nil, errors.New("salt cannot be empty: salt must be retained to re-derive key")
+		return nil, sentinelf(ErrInvalidParameter, "salt cannot be empty: salt must be retained to re-derive key")
 	}
 
 	_, n, r, p, keyLen, err := km.scryptParams()
@@ -290,7 +309,7 @@ func (km *KeyManager) DeriveKeyFromBytes(password, salt []byte) ([]byte, error) 
 
 	key, err := scrypt.Key(password, salt, n, r, p, keyLen)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to derive key")
+		return nil, wrapIf(err, "failed to derive key")
 	}
 
 	return key, nil
@@ -307,12 +326,12 @@ func (km *KeyManager) DeriveKeyWithNewSaltFromBytes(password []byte) ([]byte, []
 
 	salt := make([]byte, saltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
-		return nil, nil, errors.WrapIf(err, "failed to generate random salt")
+		return nil, nil, wrapIf(err, "failed to generate random salt")
 	}
 
 	key, err := scrypt.Key(password, salt, n, r, p, keyLen)
 	if err != nil {
-		return nil, nil, errors.WrapIf(err, "failed to derive key")
+		return nil, nil, wrapIf(err, "failed to derive key")
 	}
 
 	return key, salt, nil
@@ -337,10 +356,10 @@ func (km *KeyManager) DeriveKeyWithNewSalt(password string) ([]byte, []byte, err
 // Callers can wipe the password byte slice with ZeroBytes after invocation.
 func (km *KeyManager) DeriveKeyArgon2idFromBytes(password, salt []byte) ([]byte, error) {
 	if len(salt) == 0 {
-		return nil, errors.New("salt cannot be empty: salt must be retained to re-derive key")
+		return nil, sentinelf(ErrInvalidParameter, "salt cannot be empty: salt must be retained to re-derive key")
 	}
 	if len(salt) < 8 || len(salt) > MaxArgon2MaterialLen {
-		return nil, errors.Errorf("argon2 salt length %d out of acceptable range [8, %d]", len(salt), MaxArgon2MaterialLen)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 salt length %d out of acceptable range [8, %d]", len(salt), MaxArgon2MaterialLen)
 	}
 
 	_, memory, timeCost, threads, keyLen, err := km.argon2Params()
@@ -348,6 +367,7 @@ func (km *KeyManager) DeriveKeyArgon2idFromBytes(password, salt []byte) ([]byte,
 		return nil, err
 	}
 
+	// #nosec G115 -- argon2Params bounds keyLen to [minDerivedKeyLen, maxDerivedKeyLen] ⊆ [16, 1024].
 	key := argon2.IDKey(password, salt, timeCost, memory, threads, uint32(keyLen))
 	return key, nil
 }
@@ -363,7 +383,7 @@ func (km *KeyManager) DeriveKeyArgon2idWithNewSaltFromBytes(password []byte) ([]
 
 	salt := make([]byte, saltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
-		return nil, nil, errors.WrapIf(err, "failed to generate random salt")
+		return nil, nil, wrapIf(err, "failed to generate random salt")
 	}
 
 	key, err := km.DeriveKeyArgon2idFromBytes(password, salt)
@@ -393,22 +413,22 @@ func (km *KeyManager) DeriveKeyArgon2idWithNewSalt(password string) ([]byte, []b
 // Parameters are validated against the same DoS bounds as NewKeyManagerWithArgon2Params.
 func DeriveKeyArgon2id(password, salt []byte, memory, time uint32, threads uint8, keyLen uint32) ([]byte, error) {
 	if len(salt) == 0 {
-		return nil, errors.New("salt cannot be empty")
+		return nil, sentinelf(ErrInvalidParameter, "salt cannot be empty")
 	}
 	if len(salt) < 8 || len(salt) > MaxArgon2MaterialLen {
-		return nil, errors.Errorf("argon2 salt length %d out of acceptable range [8, %d]", len(salt), MaxArgon2MaterialLen)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 salt length %d out of acceptable range [8, %d]", len(salt), MaxArgon2MaterialLen)
 	}
 	if memory < MinArgon2Memory || memory > MaxArgon2Memory {
-		return nil, errors.Errorf("argon2 memory %d KiB out of acceptable range [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 memory %d KiB out of acceptable range [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
 	}
 	if time < MinArgon2Time || time > MaxArgon2Time {
-		return nil, errors.Errorf("argon2 iterations %d out of acceptable range [%d, %d]", time, MinArgon2Time, MaxArgon2Time)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 iterations %d out of acceptable range [%d, %d]", time, MinArgon2Time, MaxArgon2Time)
 	}
 	if threads < MinArgon2Threads || threads > MaxArgon2Threads {
-		return nil, errors.Errorf("argon2 threads %d out of acceptable range [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 threads %d out of acceptable range [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
 	}
 	if keyLen < minDerivedKeyLen || keyLen > MaxArgon2MaterialLen {
-		return nil, errors.Errorf("derived key length %d out of acceptable range [%d, %d]", keyLen, minDerivedKeyLen, MaxArgon2MaterialLen)
+		return nil, sentinelf(ErrInvalidKeySize, "derived key length %d out of acceptable range [%d, %d]", keyLen, minDerivedKeyLen, MaxArgon2MaterialLen)
 	}
 	return argon2.IDKey(password, salt, time, memory, threads, keyLen), nil
 }
@@ -418,7 +438,7 @@ func DeriveKeyArgon2id(password, salt []byte, memory, time uint32, threads uint8
 // falls back to 32 bytes as well.
 func (km *KeyManager) DeriveSubkeyHKDF(masterKey, salt, info []byte, subkeyLen int) ([]byte, error) {
 	if len(masterKey) == 0 {
-		return nil, errors.New("master key cannot be empty")
+		return nil, sentinelf(ErrEmptyKey, "master key cannot be empty")
 	}
 	if subkeyLen <= 0 {
 		subkeyLen = defaultDerivedKeyLen
@@ -427,7 +447,7 @@ func (km *KeyManager) DeriveSubkeyHKDF(masterKey, salt, info []byte, subkeyLen i
 		}
 	}
 	if subkeyLen < minDerivedKeyLen || subkeyLen > maxDerivedKeyLen {
-		return nil, errors.Errorf("subkey length %d out of acceptable range [%d, %d]", subkeyLen, minDerivedKeyLen, maxDerivedKeyLen)
+		return nil, sentinelf(ErrInvalidKeySize, "subkey length %d out of acceptable range [%d, %d]", subkeyLen, minDerivedKeyLen, maxDerivedKeyLen)
 	}
 	return HKDFSHA256(masterKey, salt, info, subkeyLen)
 }
@@ -440,7 +460,7 @@ func (km *KeyManager) GenerateRandomKey() ([]byte, error) {
 		keyLen = km.keyLen
 	}
 	if keyLen < minDerivedKeyLen || keyLen > maxDerivedKeyLen {
-		return nil, errors.Errorf("key length %d out of acceptable range [%d, %d]", keyLen, minDerivedKeyLen, maxDerivedKeyLen)
+		return nil, sentinelf(ErrInvalidKeySize, "key length %d out of acceptable range [%d, %d]", keyLen, minDerivedKeyLen, maxDerivedKeyLen)
 	}
 	return GenerateRandomKeyWithSize(keyLen)
 }
@@ -478,37 +498,48 @@ func KeyFromHex(keyStr string) ([]byte, error) {
 // ValidateKeySize validates whether the key size is suitable for the specified algorithm.
 func ValidateKeySize(key []byte, algorithm string) error {
 	size := len(key)
-	switch strings.ToLower(algorithm) {
+	algo := strings.ToLower(algorithm)
+	switch algo {
+	case "aes", "aes-128", "aes-192", "aes-256",
+		"hmac", "hmac-sha256", "hmac-sha512",
+		"xchacha20-poly1305", "chacha20poly1305", "xchacha20":
+	default:
+		return sentinelf(ErrUnsupportedAlgorithm, "unsupported algorithm: %s", algorithm)
+	}
+	if size == 0 {
+		return sentinelf(ErrEmptyKey, "key material must not be empty (algorithm %s)", algorithm)
+	}
+	switch algo {
 	case "aes":
 		if size != 16 && size != 24 && size != 32 {
-			return errors.Errorf("AES key size must be 16, 24, or 32 bytes, got %d", size)
+			return sentinelf(ErrInvalidKeySize, "AES key size must be 16, 24, or 32 bytes, got %d", size)
 		}
 	case "aes-128":
 		if size != 16 {
-			return errors.Errorf("AES-128 key size must be exactly 16 bytes, got %d", size)
+			return sentinelf(ErrInvalidKeySize, "AES-128 key size must be exactly 16 bytes, got %d", size)
 		}
 	case "aes-192":
 		if size != 24 {
-			return errors.Errorf("AES-192 key size must be exactly 24 bytes, got %d", size)
+			return sentinelf(ErrInvalidKeySize, "AES-192 key size must be exactly 24 bytes, got %d", size)
 		}
 	case "aes-256":
 		if size != 32 {
-			return errors.Errorf("AES-256 key size must be exactly 32 bytes, got %d", size)
+			return sentinelf(ErrInvalidKeySize, "AES-256 key size must be exactly 32 bytes, got %d", size)
 		}
 	case "hmac", "hmac-sha256":
 		if size < 16 {
-			return errors.Errorf("HMAC key size too small: minimum 16 bytes recommended, got %d", size)
+			return sentinelf(ErrInvalidKeySize, "HMAC key size too small: minimum 16 bytes recommended, got %d", size)
 		}
 	case "hmac-sha512":
 		if size < 32 {
-			return errors.Errorf("HMAC-SHA512 key size too small: minimum 32 bytes recommended, got %d", size)
+			return sentinelf(ErrInvalidKeySize, "HMAC-SHA512 key size too small: minimum 32 bytes recommended, got %d", size)
 		}
 	case "xchacha20-poly1305", "chacha20poly1305", "xchacha20":
 		if size != chacha20poly1305.KeySize {
-			return errors.Errorf("XChaCha20-Poly1305 key size must be exactly %d bytes, got %d", chacha20poly1305.KeySize, size)
+			return sentinelf(ErrInvalidKeySize, "XChaCha20-Poly1305 key size must be exactly %d bytes, got %d", chacha20poly1305.KeySize, size)
 		}
 	default:
-		return errors.Errorf("unsupported algorithm: %s", algorithm)
+		return sentinelf(ErrUnsupportedAlgorithm, "unsupported algorithm: %s", algorithm)
 	}
 	return nil
 }

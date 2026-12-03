@@ -9,29 +9,31 @@ import (
 	"math/big"
 	"runtime"
 	"strings"
-
-	"emperror.dev/errors"
 )
 
 // GenerateRandomBytes generates cryptographically secure random bytes of the specified length.
 func GenerateRandomBytes(length int) ([]byte, error) {
 	if length < 0 {
-		return nil, errors.Errorf("length cannot be negative: %d", length)
+		return nil, sentinelf(ErrInvalidParameter, "length cannot be negative: %d", length)
 	}
 	b := make([]byte, length)
 	if _, err := io.ReadFull(rand.Reader, b); err != nil {
-		return nil, errors.WrapIf(err, "failed to generate random bytes")
+		return nil, wrapIf(err, "failed to generate random bytes")
 	}
 	return b, nil
 }
 
-// GenerateRandomString generates a URL-safe base64-encoded random string derived from length random bytes.
-func GenerateRandomString(length int) (string, error) {
-	b, err := GenerateRandomBytes(length)
+// GenerateRandomBase64 generates a URL-safe base64 string derived from byteLength random bytes.
+// The result is unpadded (RawURLEncoding) and contains no '=' characters, which makes it suitable
+// for tokens, identifiers, and URL path segments. Its length is ceil(4*byteLength/3) characters
+// (for example byteLength=16 yields a 22-character token); byteLength is the entropy input, not
+// the output length. Use GenerateRandomAlphanumeric for an exact output length.
+func GenerateRandomBase64(byteLength int) (string, error) {
+	b, err := GenerateRandomBytes(byteLength)
 	if err != nil {
 		return "", err
 	}
-	return base64.URLEncoding.EncodeToString(b), nil
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
 // GenerateRandomHex generates a hexadecimal random string derived from length random bytes (result length is 2*length).
@@ -50,7 +52,7 @@ const alphanumericCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY
 // to eliminate modulo bias and achieve zero per-character heap allocation.
 func GenerateRandomAlphanumeric(length int) (string, error) {
 	if length < 0 {
-		return "", errors.Errorf("length cannot be negative: %d", length)
+		return "", sentinelf(ErrInvalidParameter, "length cannot be negative: %d", length)
 	}
 	if length == 0 {
 		return "", nil
@@ -70,7 +72,7 @@ func GenerateRandomAlphanumeric(length int) (string, error) {
 	written := 0
 	for written < length {
 		if _, err := io.ReadFull(rand.Reader, buf); err != nil {
-			return "", errors.WrapIf(err, "failed to generate random bytes")
+			return "", wrapIf(err, "failed to generate random bytes")
 		}
 		for _, b := range buf {
 			if b < maxValid {
@@ -89,7 +91,7 @@ func GenerateRandomAlphanumeric(length int) (string, error) {
 // GenerateRandomInt generates a cryptographically secure random integer in the range [min, max].
 func GenerateRandomInt(min, max int64) (int64, error) {
 	if min > max {
-		return 0, errors.Errorf("min (%d) cannot be greater than max (%d)", min, max)
+		return 0, sentinelf(ErrInvalidParameter, "min (%d) cannot be greater than max (%d)", min, max)
 	}
 	if min == max {
 		return min, nil
@@ -103,7 +105,7 @@ func GenerateRandomInt(min, max int64) (int64, error) {
 
 	n, err := rand.Int(rand.Reader, rangeBig)
 	if err != nil {
-		return 0, errors.WrapIf(err, "failed to generate random integer")
+		return 0, wrapIf(err, "failed to generate random integer")
 	}
 
 	resBig := new(big.Int).Add(n, minBig)
@@ -115,11 +117,37 @@ func EncodeBase64(data []byte) string {
 	return base64.StdEncoding.EncodeToString(data)
 }
 
-// DecodeBase64 decodes a standard base64 string to byte data. Surrounding whitespace is ignored.
+// decodeBase64Any decodes standard or URL-safe base64, with or without padding.
+// Surrounding whitespace is ignored. It is the shared decoder behind DecodeBase64,
+// IsValidBase64, and the encoding-tolerant verification helpers.
+func decodeBase64Any(data string) ([]byte, error) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return nil, sentinelf(ErrInvalidParameter, "base64 input cannot be empty")
+	}
+	encodings := [...]*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	var lastErr error
+	for _, enc := range encodings {
+		decoded, err := enc.DecodeString(trimmed)
+		if err == nil {
+			return decoded, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// DecodeBase64 decodes a base64 string to byte data. Standard and URL-safe alphabets,
+// with or without padding, are accepted, and surrounding whitespace is ignored.
 func DecodeBase64(data string) ([]byte, error) {
-	res, err := base64.StdEncoding.DecodeString(strings.TrimSpace(data))
+	res, err := decodeBase64Any(data)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to decode base64")
+		return nil, wrapIf(err, "failed to decode base64")
 	}
 	return res, nil
 }
@@ -133,18 +161,20 @@ func EncodeHex(data []byte) string {
 func DecodeHex(data string) ([]byte, error) {
 	res, err := hex.DecodeString(strings.TrimSpace(data))
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to decode hex")
+		return nil, wrapIf(err, "failed to decode hex")
 	}
 	return res, nil
 }
 
-// IsValidBase64 checks whether the string is valid standard base64 encoded.
-// The empty string is not considered valid key material.
+// IsValidBase64 checks whether the string is valid base64 (standard or URL-safe,
+// padded or raw). Surrounding whitespace is ignored. The empty string is not
+// considered valid key material.
 func IsValidBase64(s string) bool {
-	if s == "" {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
 		return false
 	}
-	_, err := base64.StdEncoding.DecodeString(s)
+	_, err := decodeBase64Any(trimmed)
 	return err == nil
 }
 
@@ -206,6 +236,11 @@ func SafeEqualBytes(a, b []byte) bool {
 
 // ZeroBytes securely wipes a byte slice by overwriting all elements with zero.
 // A memory barrier via runtime.KeepAlive is applied to prevent dead-store elimination by the compiler.
+//
+// Wiping is best-effort, not a guarantee. It clears exactly the slice passed in; it cannot
+// reach copies already produced by string conversions, the garbage collector's relocation,
+// the OS, or expanded cipher key schedules (for example the AES round keys inside a
+// cipher.Block). Callers should still minimize the number of secret copies they create.
 //
 // Security Rationale:
 // Go strings are immutable byte slices managed by the garbage collector and cannot be zeroed in memory;

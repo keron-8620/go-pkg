@@ -3,7 +3,6 @@ package cryptoutil
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -87,7 +86,7 @@ func encodeFrame(isLast byte, chunkLen uint32, payload []byte) []byte {
 func TestUtils_ErrorPaths(t *testing.T) {
 	_, err := GenerateRandomBytes(-1)
 	require.Error(t, err)
-	_, err = GenerateRandomString(-1)
+	_, err = GenerateRandomBase64(-1)
 	require.Error(t, err)
 	_, err = GenerateRandomHex(-1)
 	require.Error(t, err)
@@ -137,7 +136,7 @@ func TestCrypto_ErrorPaths(t *testing.T) {
 	require.Error(t, err)
 
 	h := NewSHA256Hasher()
-	_, err = HashString(errorHasher{err: boom}, "x")
+	_, err = HashStringAuto(errorHasher{err: boom}, "x")
 	require.ErrorIs(t, err, boom)
 	_, err = HashHex(errorHasher{err: boom}, "x")
 	require.ErrorIs(t, err, boom)
@@ -146,7 +145,7 @@ func TestCrypto_ErrorPaths(t *testing.T) {
 
 	enc, err := h.HashBase64("data")
 	require.NoError(t, err)
-	ok, err := VerifyString(h, "other", enc)
+	ok, err := VerifyBase64(h, "other", enc)
 	require.NoError(t, err)
 	assert.False(t, ok)
 
@@ -251,8 +250,8 @@ func TestHMAC_ErrorPaths(t *testing.T) {
 	require.Error(t, err)
 	_, err = h.VerifyBase64("x", "!!!")
 	require.Error(t, err)
-	ok, err := h.VerifyString("x", "00")
-	require.NoError(t, err)
+	ok, err := h.VerifyHex("x", "00")
+	require.Error(t, err)
 	assert.False(t, ok)
 
 	_, err = GenerateHMAC("x", make([]byte, 32), "bad-type")
@@ -331,7 +330,9 @@ func TestScryptHasher_ErrorPaths(t *testing.T) {
 	_, err := nilHasher.Hash([]byte("data"))
 	require.Error(t, err)
 
-	h, err := NewScryptHasherWithParams(16, 16384, 8, 1, 32).HashString("data")
+	sh, err := NewScryptHasherWithParams(16, 16384, 8, 1, 32)
+	require.NoError(t, err)
+	h, err := sh.HashString("data")
 	require.NoError(t, err)
 	assert.NotEmpty(t, h)
 }
@@ -415,12 +416,14 @@ func TestFileEncryptor_MalformedStreams(t *testing.T) {
 	var enc bytes.Buffer
 	require.NoError(t, fe.EncryptStream(context.Background(), bytes.NewReader([]byte("hello world")), &enc))
 	valid := append([]byte(nil), enc.Bytes()...)
-	header := append([]byte(nil), valid[:FileHeaderSizeV2]...)
+	header := append([]byte(nil), valid[:FileHeaderSize]...)
 
+	withHeader := func(mut func([]byte)) []byte {
+		h := append([]byte(nil), header...)
+		mut(h)
+		return h
+	}
 	zeroFE := &AESFileEncryptor{}
-	v1Header := append([]byte(FileMagic), FileVersionV1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-	v2Header := append([]byte(FileMagic), FileVersionV2)
-	v2Header = append(v2Header, make([]byte, 28)...)
 
 	cases := []struct {
 		name   string
@@ -429,15 +432,15 @@ func TestFileEncryptor_MalformedStreams(t *testing.T) {
 		errMsg string
 	}{
 		{"empty", fe, nil, "failed to read stream header"},
-		{"bad magic", fe, []byte("XXXX\x02"), "invalid file header"},
-		{"unknown version", fe, []byte(FileMagic + "\x09"), "unsupported file version"},
-		{"v1 header truncated", fe, []byte(FileMagic + "\x01\x00\x00"), "failed to read stream header base nonce"},
-		{"v1 without aead", zeroFE, v1Header, "cannot decrypt v1 stream"},
-		{"v2 header truncated", fe, []byte(FileMagic + "\x02\x00\x00"), "failed to read stream header salt and nonce"},
-		{"v2 without master key", zeroFE, v2Header, "cannot decrypt v2 envelope stream"},
+		{"bad magic", fe, withHeader(func(h []byte) { copy(h[:4], "XXXX") }), "invalid file header"},
+		{"unknown version", fe, withHeader(func(h []byte) { h[4] = 0x09 }), "unsupported file version"},
+		{"truncated header", fe, header[:FileHeaderSize-1], "failed to read stream header"},
+		{"unknown flags", fe, withHeader(func(h []byte) { h[fileHeaderFlagsOffset] = 0x01 }), "unsupported header flags"},
+		{"zeroed decryptor", zeroFE, valid, "requires a master key"},
 		{"truncated before frame", fe, header, "stream ended prematurely"},
 		{"oversized frame", fe, append(append([]byte(nil), header...), encodeFrame(0, 65553, nil)...), "invalid frame length"},
-		{"truncated payload", fe, append(append([]byte(nil), header...), encodeFrame(0, 32, []byte{1, 2, 3})...), "failed to read encrypted frame payload"},
+		{"bad isLast flag", fe, append(append([]byte(nil), header...), encodeFrame(2, 0, nil)...), "invalid frame flags"},
+		{"truncated payload", fe, append(append([]byte(nil), header...), encodeFrame(1, 32, []byte{1, 2, 3})...), "failed to read encrypted frame payload"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -477,39 +480,36 @@ func TestEncryptStream_ErrorPaths(t *testing.T) {
 	err = fe.EncryptStream(context.Background(), bytes.NewReader([]byte("x")), failingWriter{err: errors.New("write boom")})
 	require.ErrorContains(t, err, "failed to write stream header")
 
-	failHeader := &failAfterWriter{allow: FileHeaderSizeV2, err: errors.New("write boom")}
+	failHeader := &failAfterWriter{allow: FileHeaderSize, err: errors.New("write boom")}
 	err = fe.EncryptStream(context.Background(), bytes.NewReader([]byte("x")), failHeader)
 	require.ErrorContains(t, err, "failed to write frame header")
 
-	failPayload := &failAfterWriter{allow: FileHeaderSizeV2 + 5, err: errors.New("write boom")}
+	failPayload := &failAfterWriter{allow: FileHeaderSize + 5, err: errors.New("write boom")}
 	err = fe.EncryptStream(context.Background(), bytes.NewReader([]byte("x")), failPayload)
 	require.ErrorContains(t, err, "failed to write encrypted frame")
 
-	noMaster := &AESFileEncryptor{version: FileVersionV2}
-	err = noMaster.EncryptStream(context.Background(), bytes.NewReader([]byte("x")), io.Discard)
-	require.ErrorContains(t, err, "master key required for file encryption version 2")
+	zeroed := &AESFileEncryptor{}
+	err = zeroed.EncryptStream(context.Background(), bytes.NewReader([]byte("x")), io.Discard)
+	require.ErrorIs(t, err, ErrInvalidKey)
 
-	noAEAD := &AESFileEncryptor{version: FileVersionV1}
-	err = noAEAD.EncryptStream(context.Background(), bytes.NewReader([]byte("x")), io.Discard)
-	require.ErrorContains(t, err, "master AEAD cipher required for file encryption version 1")
-
-	require.Error(t, fe.SetVersion(9))
-
-	block, err := aes.NewCipher(make([]byte, 32))
-	require.NoError(t, err)
-	v1Only, err := NewAESFileEncryptor(staticBlockProvider{block: block})
-	require.NoError(t, err)
-	require.Error(t, v1Only.SetVersion(FileVersionV2))
-	require.NoError(t, v1Only.SetVersion(FileVersionV1))
+	unknownVersion := make([]byte, FileHeaderSize)
+	copy(unknownVersion[:4], FileMagic)
+	unknownVersion[4] = FileVersion
+	err = zeroed.DecryptStream(context.Background(), bytes.NewReader(unknownVersion), io.Discard)
+	require.ErrorIs(t, err, ErrInvalidKey)
 }
 
-func TestNewAESFileEncryptor_InvalidTarget(t *testing.T) {
-	_, err := NewAESFileEncryptor(42)
-	require.Error(t, err)
+func TestNewAESFileEncryptor_InvalidKey(t *testing.T) {
+	_, err := NewAESFileEncryptor(nil)
+	require.ErrorIs(t, err, ErrEmptyKey)
 	_, err = NewAESFileEncryptor([]byte("short"))
-	require.Error(t, err)
-	_, err = NewAESFileEncryptor(nil)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrInvalidKeySize)
+	_, err = NewAESFileEncryptor(make([]byte, 20))
+	require.ErrorIs(t, err, ErrInvalidKeySize)
+
+	fe, err := NewAESFileEncryptor(make([]byte, 16))
+	require.NoError(t, err, "16-byte (AES-128) keys remain supported")
+	fe.Zero()
 }
 
 func TestFileHelpers_ErrorPaths(t *testing.T) {

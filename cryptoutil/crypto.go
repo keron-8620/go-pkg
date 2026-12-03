@@ -16,10 +16,13 @@
 //     cipher (AES-GCM or XChaCha20-Poly1305) for every new use case.
 //
 // 2. Stream and File Encryption:
-//   - ALWAYS use AESFileEncryptor (NewFileEncryptor) for files, blobs, and streams.
+//   - ALWAYS use AESFileEncryptor (NewAESFileEncryptor) for files, blobs, and streams.
 //     It chunks data in 64 KiB blocks using the Rogaway STREAM construction (chunk-index
 //     and termination flag embedded into AAD), completely preventing chunk reordering,
 //     block insertion, replay, and truncation attacks.
+//   - The on-disk format is a single v1: a 50-byte authenticated header carrying a
+//     16-byte key ID (DeriveKeyID, overridable with SetKeyID) plus HKDF salt and base
+//     nonce; see FORMAT.md for the byte layout and known-answer vectors.
 //   - Atomic temp-file swapping and strict 0600 file permissions are enforced by default in EncryptFile/DecryptFile.
 //   - DecryptStream writes plaintext incrementally chunk-by-chunk. If the stream fails authentication
 //     midway, dst retains partial plaintext. For files, always prefer DecryptFile for atomic rollback.
@@ -42,6 +45,9 @@
 //   - Go strings are immutable and cannot be zeroed in memory. For maximum security, handle passwords,
 //     keys, and decrypted plaintexts as []byte and wipe them immediately using ZeroBytes().
 //   - ZeroBytes() applies a compiler memory barrier (runtime.KeepAlive) to prevent dead-store elimination.
+//     Wiping is best-effort: it clears the slice it is given, but not copies already made by string
+//     conversions, the runtime, or expanded cipher key schedules. Password verification paths in this
+//     package keep the credential as []byte through the KDF instead of converting it to string.
 //   - All hash and MAC verifications in this package employ constant-time comparisons (crypto/subtle)
 //     to eliminate side-channel timing leaks.
 package cryptoutil
@@ -50,8 +56,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"strings"
-
-	"emperror.dev/errors"
 )
 
 // Cipher defines the core symmetric encryption and decryption interface for byte slices.
@@ -83,10 +87,23 @@ type Hasher interface {
 	Verify(data, hash []byte) (bool, error)
 }
 
+// FormattedHasher is an optional interface for hashers whose Hash output is already a
+// self-describing ASCII string (for example PHC or bcrypt) instead of a raw digest.
+//
+// HashStringAuto consults this interface instead of inspecting the first byte of the
+// output, so raw digests that happen to begin with '$' are never misclassified.
+type FormattedHasher interface {
+	Hasher
+
+	// HashIsFormatted reports whether Hash returns a formatted string that should be
+	// returned verbatim by HashStringAuto.
+	HashIsFormatted() bool
+}
+
 // EncryptString encrypts a plaintext string with the cipher and returns a base64-encoded ciphertext.
 func EncryptString(c Cipher, plaintext string) (string, error) {
 	if c == nil {
-		return "", errors.New("cipher cannot be nil")
+		return "", sentinelf(ErrInvalidParameter, "cipher cannot be nil")
 	}
 	cipherBytes, err := c.Encrypt([]byte(plaintext))
 	if err != nil {
@@ -98,11 +115,11 @@ func EncryptString(c Cipher, plaintext string) (string, error) {
 // DecryptString decodes a base64-encoded ciphertext string and decrypts it with the cipher.
 func DecryptString(c Cipher, ciphertext string) (string, error) {
 	if c == nil {
-		return "", errors.New("cipher cannot be nil")
+		return "", sentinelf(ErrInvalidParameter, "cipher cannot be nil")
 	}
 	cipherBytes, err := base64.StdEncoding.DecodeString(ciphertext)
 	if err != nil {
-		return "", errors.WrapIf(err, "failed to decode base64 ciphertext")
+		return "", wrapIf(err, "failed to decode base64 ciphertext")
 	}
 	plainBytes, err := c.Decrypt(cipherBytes)
 	if err != nil {
@@ -111,18 +128,28 @@ func DecryptString(c Cipher, ciphertext string) (string, error) {
 	return string(plainBytes), nil
 }
 
-// HashString computes the hash of a string using hasher.
-// If the hash is already in standard ASCII/PHC format (such as $scrypt$ or $2a$), it returns it as a string;
-// otherwise, it returns a base64-encoded representation.
-func HashString(h Hasher, data string) (string, error) {
+// HashStringAuto computes the hash of a string using hasher and returns it in the
+// hasher's natural string form.
+//
+// Hashers implementing FormattedHasher with HashIsFormatted() == true (bcrypt, scrypt,
+// and Argon2id) return their self-describing PHC/bcrypt string directly. All other
+// hashers (SHA-256, SHA-512, HMAC, and custom implementations) return standard base64.
+//
+// For raw-digest hashers, use HashHex or HashBase64 when the encoding is known in
+// advance: those are unambiguous and cheaper to verify. HashStringAuto is the only
+// package-level helper that adapts its encoding to the hasher type.
+//
+// This never infers the format from the first byte of the digest, so a raw SHA-256 or
+// HMAC digest that happens to begin with '$' (0x24) is still encoded as base64.
+func HashStringAuto(h Hasher, data string) (string, error) {
 	if h == nil {
-		return "", errors.New("hasher cannot be nil")
+		return "", sentinelf(ErrInvalidParameter, "hasher cannot be nil")
 	}
 	hashBytes, err := h.Hash([]byte(data))
 	if err != nil {
 		return "", err
 	}
-	if len(hashBytes) > 0 && hashBytes[0] == '$' {
+	if fh, ok := h.(FormattedHasher); ok && fh.HashIsFormatted() {
 		return string(hashBytes), nil
 	}
 	return base64.StdEncoding.EncodeToString(hashBytes), nil
@@ -131,7 +158,7 @@ func HashString(h Hasher, data string) (string, error) {
 // HashHex computes the hash of a string and returns a lowercase hexadecimal encoded string.
 func HashHex(h Hasher, data string) (string, error) {
 	if h == nil {
-		return "", errors.New("hasher cannot be nil")
+		return "", sentinelf(ErrInvalidParameter, "hasher cannot be nil")
 	}
 	hashBytes, err := h.Hash([]byte(data))
 	if err != nil {
@@ -143,7 +170,7 @@ func HashHex(h Hasher, data string) (string, error) {
 // HashBase64 computes the hash of a string and returns a standard base64 encoded string.
 func HashBase64(h Hasher, data string) (string, error) {
 	if h == nil {
-		return "", errors.New("hasher cannot be nil")
+		return "", sentinelf(ErrInvalidParameter, "hasher cannot be nil")
 	}
 	hashBytes, err := h.Hash([]byte(data))
 	if err != nil {
@@ -167,22 +194,42 @@ func isPureHex(s string) bool {
 	return true
 }
 
-// VerifyString checks whether data matches the expected hash using heuristic encoding detection.
-// It flexibly accepts PHC/Bcrypt formatted strings ($...$), hexadecimal digests, or Base64 strings.
+// decodeIfPureHex decodes s when it is a non-empty, even-length hexadecimal string.
+func decodeIfPureHex(s string) ([]byte, bool) {
+	if !isPureHex(s) {
+		return nil, false
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) == 0 {
+		return nil, false
+	}
+	return b, true
+}
+
+// VerifyStringAuto checks whether data matches the expected hash using best-effort
+// encoding detection. It flexibly accepts PHC/Bcrypt formatted strings ($...$),
+// hexadecimal digests, or Base64 strings (standard or URL-safe, padded or raw).
+//
+// Candidate encodings are decoded first and then compared against the hasher output
+// length. That disambiguates strings which are valid in more than one alphabet, such
+// as a Base64 digest consisting only of hexadecimal characters, without guessing.
 //
 // Best Practice & Strict Verification Notice:
-// VerifyString is designed as a convenience helper for heterogeneous or user-supplied configuration
-// inputs where the digest encoding is not known in advance. In strict, high-assurance production pipelines
-// where the encoding format is predetermined by protocol, callers should ALWAYS PREFER calling
-// VerifyHex or VerifyBase64 directly. This eliminates decoding ambiguity, prevents false-positive fallbacks,
-// and reduces CPU overhead.
-func VerifyString(h Hasher, data, hash string) (bool, error) {
+// VerifyStringAuto is designed as a convenience helper for heterogeneous or user-supplied
+// configuration inputs where the digest encoding is not known in advance. In strict,
+// high-assurance production pipelines where the encoding format is predetermined by
+// protocol, callers should ALWAYS PREFER calling VerifyHex or VerifyBase64 directly. This
+// eliminates decoding ambiguity, prevents false-positive fallbacks, and reduces CPU overhead.
+//
+// Detection of formatted passwords is safe because neither hex nor base64 output can
+// begin with '$'.
+func VerifyStringAuto(h Hasher, data, hash string) (bool, error) {
 	if h == nil {
-		return false, errors.New("hasher cannot be nil")
+		return false, sentinelf(ErrInvalidParameter, "hasher cannot be nil")
 	}
 	trimmed := strings.TrimSpace(hash)
 	if len(trimmed) == 0 {
-		return false, errors.New("hash cannot be empty")
+		return false, sentinelf(ErrInvalidHashFormat, "hash cannot be empty")
 	}
 
 	// 1. Direct formatted string (e.g. $scrypt$... or $2a$...)
@@ -190,70 +237,87 @@ func VerifyString(h Hasher, data, hash string) (bool, error) {
 		return h.Verify([]byte(data), []byte(trimmed))
 	}
 
-	// 2. Strict hex decoding. Standard-length hex digests must not silently fall
-	// through to base64 decoding, which would hide caller encoding mistakes.
-	if isPureHex(trimmed) {
-		hexBytes, errHex := hex.DecodeString(trimmed)
-		if errHex == nil && len(hexBytes) > 0 {
-			valid, err := h.Verify([]byte(data), hexBytes)
-			if err == nil && valid {
-				return true, nil
-			}
-			// If it's a standard hex digest (>= 32 hex chars / 16 bytes), stop here.
-			if len(trimmed) >= 32 {
-				return false, nil
-			}
+	// 2. Decode both candidate encodings. Only the candidate whose decoded length
+	// equals the hasher output length is verified; this avoids misclassifying a
+	// Base64 digest that happens to contain only hexadecimal characters.
+	hexBytes, hexOK := decodeIfPureHex(trimmed)
+	b64Bytes, b64Err := decodeBase64Any(trimmed)
+	b64OK := b64Err == nil && len(b64Bytes) > 0
+	if !hexOK && !b64OK {
+		return false, sentinelf(ErrInvalidHashFormat, "hash is neither valid hexadecimal nor valid base64")
+	}
+
+	// 3. Prefer the hasher's declared digest size: it avoids computing a digest
+	// that is thrown away, which matters for expensive custom hashers.
+	if digestLen, ok := hasherDigestSize(h); ok {
+		if hexOK && len(hexBytes) == digestLen {
+			return h.Verify([]byte(data), hexBytes)
 		}
-	}
-
-	// 3. Try Base64 decoding (standard or raw/unpadded)
-	tried := false
-	b64Bytes, errB64 := base64.StdEncoding.DecodeString(trimmed)
-	if errB64 != nil {
-		b64Bytes, errB64 = base64.RawStdEncoding.DecodeString(trimmed)
-	}
-
-	if errB64 == nil && len(b64Bytes) > 0 {
-		tried = true
-		valid, err := h.Verify([]byte(data), b64Bytes)
-		if err == nil && valid {
-			return true, nil
+		if b64OK && len(b64Bytes) == digestLen {
+			return h.Verify([]byte(data), b64Bytes)
 		}
+		return false, nil
 	}
 
-	// A digest that decoded as neither hex nor base64 is a caller-side encoding error.
-	// (A short pure-hex digest may still have been decoded as base64 above, in which case
-	// we report a clean "no match" rather than an error.)
-	if !tried {
-		return false, errors.New("hash is neither valid hexadecimal nor valid base64")
+	// 4. Fallback for hashers that cannot report their output size: compute one
+	// digest to learn the length. Built-in SHA-2/HMAC hashers implement
+	// DigestSizer, so this path only applies to custom implementations.
+	digest, err := h.Hash([]byte(data))
+	if err != nil {
+		return false, err
+	}
+	digestLen := len(digest)
+
+	if hexOK && len(hexBytes) == digestLen {
+		return h.Verify([]byte(data), hexBytes)
+	}
+	if b64OK && len(b64Bytes) == digestLen {
+		return h.Verify([]byte(data), b64Bytes)
 	}
 
+	// Decoded successfully, but neither candidate matches the hasher output
+	// length: report a clean mismatch instead of guessing.
 	return false, nil
+}
+
+// digestSizer is implemented by hashers that can report their output length in
+// bytes without computing a digest. VerifyStringAuto uses it to avoid hashing
+// the input twice (once for the length probe, once for verification).
+type digestSizer interface {
+	DigestSize() int
+}
+
+// hasherDigestSize reports the hasher's digest size when it declares a positive one.
+func hasherDigestSize(h Hasher) (int, bool) {
+	ds, ok := h.(digestSizer)
+	if !ok {
+		return 0, false
+	}
+	n := ds.DigestSize()
+	return n, n > 0
 }
 
 // VerifyHex checks whether data matches a hex-encoded expected hash using hasher.
 func VerifyHex(h Hasher, data, expectedHex string) (bool, error) {
 	if h == nil {
-		return false, errors.New("hasher cannot be nil")
+		return false, sentinelf(ErrInvalidParameter, "hasher cannot be nil")
 	}
 	hashBytes, err := hex.DecodeString(strings.TrimSpace(expectedHex))
 	if err != nil {
-		return false, errors.WrapIf(err, "failed to decode hex hash")
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "failed to decode hex hash")
 	}
 	return h.Verify([]byte(data), hashBytes)
 }
 
 // VerifyBase64 checks whether data matches a base64-encoded expected hash using hasher.
+// Standard and URL-safe alphabets, with or without padding, are accepted.
 func VerifyBase64(h Hasher, data, expectedBase64 string) (bool, error) {
 	if h == nil {
-		return false, errors.New("hasher cannot be nil")
+		return false, sentinelf(ErrInvalidParameter, "hasher cannot be nil")
 	}
-	hashBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(expectedBase64))
+	hashBytes, err := decodeBase64Any(expectedBase64)
 	if err != nil {
-		hashBytes, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(expectedBase64))
-		if err != nil {
-			return false, errors.WrapIf(err, "failed to decode base64 hash")
-		}
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "failed to decode base64 hash")
 	}
 	return h.Verify([]byte(data), hashBytes)
 }

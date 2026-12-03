@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -11,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 
-	"emperror.dev/errors"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/crypto/scrypt"
@@ -33,7 +33,7 @@ const (
 // (or reuse) an initial credential.
 func GeneratePassword(length int) (string, error) {
 	if length < minGeneratedPassword {
-		return "", errors.Errorf("generated password length must be at least %d, got %d", minGeneratedPassword, length)
+		return "", sentinelf(ErrInvalidParameter, "generated password length must be at least %d, got %d", minGeneratedPassword, length)
 	}
 
 	// Guarantee one character of each class, then fill the remainder from the
@@ -61,11 +61,11 @@ func GeneratePassword(length int) (string, error) {
 
 func randomChar(alphabet string) (byte, error) {
 	if alphabet == "" {
-		return 0, errors.New("empty alphabet")
+		return 0, sentinelf(ErrInvalidParameter, "empty alphabet")
 	}
 	n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
 	if err != nil {
-		return 0, errors.WrapIf(err, "generate random character")
+		return 0, wrapIf(err, "generate random character")
 	}
 	return alphabet[n.Int64()], nil
 }
@@ -74,7 +74,7 @@ func shuffleBytes(buf []byte) error {
 	for i := len(buf) - 1; i > 0; i-- {
 		n, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
 		if err != nil {
-			return errors.WrapIf(err, "shuffle password")
+			return wrapIf(err, "shuffle password")
 		}
 		j := int(n.Int64())
 		buf[i], buf[j] = buf[j], buf[i]
@@ -82,23 +82,69 @@ func shuffleBytes(buf []byte) error {
 	return nil
 }
 
+// MaxBcryptCost is the default highest bcrypt cost accepted for hashing and verification.
+// It can be raised for verification only with NewBcryptHasherWithMaxCost (migration path).
+//
+// bcrypt itself permits costs up to 31, and every increment doubles the number of
+// Blowfish key-expansion rounds. Accepting an attacker-supplied cost-31 hash would
+// therefore keep a verifier busy for roughly 2^31 rounds (hours of CPU), turning a
+// stored hash into a denial-of-service vector. Capping at 14 bounds a single
+// verification to well under a second on typical hardware while remaining above
+// bcrypt.DefaultCost (10). Raise this deliberately only when a legacy store really
+// requires higher cost values.
+const MaxBcryptCost = 14
+
 // BcryptHasher implements password hashing using bcrypt.
+//
+// Cost policy: hashes are generated with costs in [bcrypt.MinCost, MaxBcryptCost]
+// and verification rejects hashes outside that window before running the key
+// expansion, so a malicious hash cannot pin a CPU core for hours. Applications that
+// must verify a legacy store with higher costs can raise the verification ceiling
+// with NewBcryptHasherWithMaxCost and re-hash on successful login.
 //
 // Memory Sanitization Note:
 // Go strings are immutable and cannot be safely wiped from memory. For sensitive credentials,
 // prefer using Hash([]byte) and Verify([]byte, []byte), wiping the password byte slice with
-// ZeroBytes() immediately after use.
+// ZeroBytes() immediately after use. Verify never converts the password to a string.
 type BcryptHasher struct {
-	cost int
+	cost    int
+	maxCost int
 }
 
 // NewBcryptHasher creates a BcryptHasher instance with the specified cost (defaults to bcrypt.DefaultCost if 0).
-// Costs outside [bcrypt.MinCost, bcrypt.MaxCost] are rejected at Hash time with an error.
+// Costs outside [bcrypt.MinCost, MaxBcryptCost] are rejected at Hash time with an error.
 func NewBcryptHasher(cost int) *BcryptHasher {
 	if cost == 0 {
 		cost = bcrypt.DefaultCost
 	}
-	return &BcryptHasher{cost: cost}
+	return &BcryptHasher{cost: cost, maxCost: MaxBcryptCost}
+}
+
+// NewBcryptHasherWithMaxCost creates a BcryptHasher that hashes with cost and accepts
+// verification of existing hashes up to maxCost. Use this only to migrate a legacy
+// password store whose hashes were generated with a cost above MaxBcryptCost: every
+// verification at such a cost performs 2^cost key-expansion rounds, so keep the window
+// as small as the store allows and re-hash on successful login.
+// cost and maxCost must be within [bcrypt.MinCost, bcrypt.MaxCost]; cost must not
+// exceed maxCost; a zero cost selects bcrypt.DefaultCost and a zero maxCost selects
+// MaxBcryptCost.
+func NewBcryptHasherWithMaxCost(cost, maxCost int) (*BcryptHasher, error) {
+	if cost == 0 {
+		cost = bcrypt.DefaultCost
+	}
+	if maxCost == 0 {
+		maxCost = MaxBcryptCost
+	}
+	if cost < bcrypt.MinCost || cost > bcrypt.MaxCost {
+		return nil, sentinelf(ErrInvalidParameter, "invalid bcrypt cost %d: must be within [%d, %d]", cost, bcrypt.MinCost, bcrypt.MaxCost)
+	}
+	if maxCost < bcrypt.MinCost || maxCost > bcrypt.MaxCost {
+		return nil, sentinelf(ErrInvalidParameter, "invalid bcrypt maximum cost %d: must be within [%d, %d]", maxCost, bcrypt.MinCost, bcrypt.MaxCost)
+	}
+	if cost > maxCost {
+		return nil, sentinelf(ErrInvalidParameter, "bcrypt cost %d exceeds maximum accepted cost %d", cost, maxCost)
+	}
+	return &BcryptHasher{cost: cost, maxCost: maxCost}, nil
 }
 
 // Hash hashes the input byte slice using bcrypt.
@@ -106,24 +152,44 @@ func (h *BcryptHasher) Hash(data []byte) ([]byte, error) {
 	if h == nil {
 		return nil, errors.New("nil BcryptHasher")
 	}
-	if h.cost < bcrypt.MinCost || h.cost > bcrypt.MaxCost {
-		return nil, errors.Errorf("invalid bcrypt cost %d: must be within [%d, %d]", h.cost, bcrypt.MinCost, bcrypt.MaxCost)
+	limit := h.maxCost
+	if limit == 0 {
+		limit = MaxBcryptCost
+	}
+	if h.cost < bcrypt.MinCost || h.cost > limit {
+		return nil, sentinelf(ErrInvalidParameter, "invalid bcrypt cost %d: must be within [%d, %d]", h.cost, bcrypt.MinCost, limit)
 	}
 	hashed, err := bcrypt.GenerateFromPassword(data, h.cost)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to generate bcrypt hash")
+		return nil, wrapIf(err, "failed to generate bcrypt hash")
 	}
 	return hashed, nil
 }
 
 // Verify checks whether data matches the bcrypt hash.
+// The cost encoded in the hash is validated against MaxBcryptCost before any key
+// expansion is performed; an over-priced hash is rejected with ErrInvalidParameter.
 func (h *BcryptHasher) Verify(data, hash []byte) (bool, error) {
-	err := bcrypt.CompareHashAndPassword(hash, data)
+	if h == nil {
+		return false, errors.New("nil BcryptHasher")
+	}
+	cost, err := bcrypt.Cost(hash)
+	if err != nil {
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid bcrypt hash format")
+	}
+	limit := h.maxCost
+	if limit == 0 {
+		limit = MaxBcryptCost
+	}
+	if cost > limit {
+		return false, sentinelf(ErrInvalidParameter, "bcrypt cost %d exceeds maximum allowed %d", cost, limit)
+	}
+	err = bcrypt.CompareHashAndPassword(hash, data)
 	if err != nil {
 		if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
 			return false, nil
 		}
-		return false, errors.WrapIf(err, "invalid bcrypt hash format")
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid bcrypt hash format")
 	}
 	return true, nil
 }
@@ -141,6 +207,9 @@ func (h *BcryptHasher) HashString(password string) (string, error) {
 func (h *BcryptHasher) VerifyString(password, hash string) (bool, error) {
 	return h.Verify([]byte(password), []byte(hash))
 }
+
+// HashIsFormatted reports that Hash returns a self-describing bcrypt string.
+func (h *BcryptHasher) HashIsFormatted() bool { return true }
 
 const (
 	// MaxScryptCostN defines the maximum allowable N parameter (2^20) for scrypt verification to prevent DoS.
@@ -178,14 +247,44 @@ func NewScryptHasher() *ScryptHasher {
 }
 
 // NewScryptHasherWithParams creates a ScryptHasher with custom parameters.
-func NewScryptHasherWithParams(saltLen, n, r, p, keyLen int) *ScryptHasher {
+// Parameters are validated against the same safety bounds used during hashing
+// and verification, so invalid values are rejected up front instead of failing
+// (or panicking) at use time.
+func NewScryptHasherWithParams(saltLen, n, r, p, keyLen int) (*ScryptHasher, error) {
+	if err := validateScryptParams(saltLen, n, r, p, keyLen); err != nil {
+		return nil, err
+	}
 	return &ScryptHasher{
 		saltLen: saltLen,
 		n:       n,
 		r:       r,
 		p:       p,
 		keyLen:  keyLen,
+	}, nil
+}
+
+// validateScryptParams checks scrypt parameters against the same safe bounds used
+// for hashing and verification, preventing accidental over-allocation or hangs.
+func validateScryptParams(saltLen, n, r, p, keyLen int) error {
+	if saltLen < 8 || saltLen > MaxScryptMaterialLen {
+		return sentinelf(ErrInvalidParameter, "scrypt salt length %d out of acceptable range [8, %d]", saltLen, MaxScryptMaterialLen)
 	}
+	if n < 2 || n > MaxScryptCostN || n&(n-1) != 0 {
+		return sentinelf(ErrInvalidParameter, "scrypt N %d must be a power of two within [2, %d]", n, MaxScryptCostN)
+	}
+	if r < 1 || r > MaxScryptR {
+		return sentinelf(ErrInvalidParameter, "scrypt r %d out of acceptable range [1, %d]", r, MaxScryptR)
+	}
+	if p < 1 || p > MaxScryptP {
+		return sentinelf(ErrInvalidParameter, "scrypt p %d out of acceptable range [1, %d]", p, MaxScryptP)
+	}
+	if keyLen < 16 || keyLen > MaxScryptMaterialLen {
+		return sentinelf(ErrInvalidParameter, "scrypt key length %d out of acceptable range [16, %d]", keyLen, MaxScryptMaterialLen)
+	}
+	if int64(128)*int64(n)*int64(r) > MaxScryptMemoryLimit {
+		return sentinelf(ErrInvalidParameter, "scrypt parameters exceed memory limit (128*N*r > %d bytes)", MaxScryptMemoryLimit)
+	}
+	return nil
 }
 
 // validateParams checks hasher parameters against the same safe bounds used for verification,
@@ -194,25 +293,7 @@ func (h *ScryptHasher) validateParams() error {
 	if h == nil {
 		return errors.New("nil ScryptHasher")
 	}
-	if h.saltLen < 8 || h.saltLen > MaxScryptMaterialLen {
-		return errors.Errorf("scrypt salt length %d out of acceptable range [8, %d]", h.saltLen, MaxScryptMaterialLen)
-	}
-	if h.n < 2 || h.n > MaxScryptCostN || h.n&(h.n-1) != 0 {
-		return errors.Errorf("scrypt N %d must be a power of two within [2, %d]", h.n, MaxScryptCostN)
-	}
-	if h.r < 1 || h.r > MaxScryptR {
-		return errors.Errorf("scrypt r %d out of acceptable range [1, %d]", h.r, MaxScryptR)
-	}
-	if h.p < 1 || h.p > MaxScryptP {
-		return errors.Errorf("scrypt p %d out of acceptable range [1, %d]", h.p, MaxScryptP)
-	}
-	if h.keyLen < 16 || h.keyLen > MaxScryptMaterialLen {
-		return errors.Errorf("scrypt key length %d out of acceptable range [16, %d]", h.keyLen, MaxScryptMaterialLen)
-	}
-	if int64(128)*int64(h.n)*int64(h.r) > MaxScryptMemoryLimit {
-		return errors.Errorf("scrypt parameters exceed memory limit (128*N*r > %d bytes)", MaxScryptMemoryLimit)
-	}
-	return nil
+	return validateScryptParams(h.saltLen, h.n, h.r, h.p, h.keyLen)
 }
 
 // Hash hashes the input byte slice using scrypt and returns the PHC-formatted hash bytes.
@@ -223,12 +304,12 @@ func (h *ScryptHasher) Hash(data []byte) ([]byte, error) {
 	}
 	salt := make([]byte, h.saltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
-		return nil, errors.WrapIf(err, "failed to generate salt")
+		return nil, wrapIf(err, "failed to generate salt")
 	}
 
 	hash, err := scrypt.Key(data, salt, h.n, h.r, h.p, h.keyLen)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to derive scrypt key")
+		return nil, wrapIf(err, "failed to derive scrypt key")
 	}
 
 	ln := int(math.Round(math.Log2(float64(h.n))))
@@ -240,7 +321,8 @@ func (h *ScryptHasher) Hash(data []byte) ([]byte, error) {
 }
 
 // Verify verifies whether byte-slice data matches the PHC-formatted hash bytes.
-// Callers can pass byte slices directly and sanitize them with ZeroBytes() after use.
+// The password is passed to scrypt.Key as a []byte (never copied into an immutable
+// string), so callers can sanitize their buffer with ZeroBytes() afterwards.
 func (h *ScryptHasher) Verify(data, hash []byte) (bool, error) {
 	return h.VerifyBytes(data, hash)
 }
@@ -257,13 +339,24 @@ func (h *ScryptHasher) HashString(password string) (string, error) {
 }
 
 // VerifyBytes verifies whether byte-slice data matches the formatted scrypt hash bytes.
+// The password bytes are not converted into an immutable string.
 func (h *ScryptHasher) VerifyBytes(data, hashBytes []byte) (bool, error) {
-	return h.VerifyString(string(data), string(hashBytes))
+	return h.verifyBytes(data, string(hashBytes))
 }
+
+// HashIsFormatted reports that Hash returns a self-describing PHC scrypt string.
+func (h *ScryptHasher) HashIsFormatted() bool { return true }
 
 // VerifyString checks whether a password matches the formatted scrypt hash.
 // It parses n, r, p, and salt from the hash itself, allowing parameter upgrades over time.
 func (h *ScryptHasher) VerifyString(password, hashStr string) (bool, error) {
+	return h.verifyBytes([]byte(password), hashStr)
+}
+
+// verifyBytes implements scrypt verification over password bytes. hashStr is public
+// material (a PHC string or a legacy base64 blob); the password remains a []byte all
+// the way to scrypt.Key so callers keep control over wiping it.
+func (h *ScryptHasher) verifyBytes(data []byte, hashStr string) (bool, error) {
 	hashStr = strings.TrimSpace(hashStr)
 
 	// Check for standard PHC format: $scrypt$ln=<ln>,r=<r>,p=<p>$<salt>$<hash>
@@ -271,42 +364,67 @@ func (h *ScryptHasher) VerifyString(password, hashStr string) (bool, error) {
 		parts := strings.Split(hashStr, "$")
 		// parts: ["", "scrypt", "ln=..,r=..,p=..", "<salt>", "<hash>"]
 		if len(parts) != 5 {
-			return false, errors.New("invalid scrypt PHC format")
+			return false, sentinelf(ErrInvalidHashFormat, "invalid scrypt PHC format")
 		}
 
 		params := strings.Split(parts[2], ",")
 		var n, r, p int
+		var seenLn, seenN, seenR, seenP bool
 		for _, param := range params {
 			kv := strings.SplitN(param, "=", 2)
-			if len(kv) != 2 {
-				return false, errors.Errorf("malformed scrypt parameter: %s", param)
+			if len(kv) != 2 || kv[0] == "" {
+				return false, sentinelf(ErrInvalidHashFormat, "malformed scrypt parameter: %s", param)
 			}
 			val, err := strconv.Atoi(kv[1])
 			if err != nil {
-				return false, errors.WrapIf(err, "invalid parameter integer value")
+				return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid parameter integer value")
 			}
 			switch kv[0] {
 			case "ln":
+				if seenLn || seenN {
+					return false, sentinelf(ErrInvalidHashFormat, "duplicate scrypt cost parameter")
+				}
+				seenLn = true
 				if val < 1 || val > 20 {
-					return false, errors.New("scrypt ln must be between 1 and 20")
+					return false, sentinelf(ErrInvalidHashFormat, "scrypt ln must be between 1 and 20")
 				}
 				n = 1 << uint(val)
 			case "n":
+				if seenLn || seenN {
+					return false, sentinelf(ErrInvalidHashFormat, "duplicate scrypt cost parameter")
+				}
+				seenN = true
 				n = val
 			case "r":
+				if seenR {
+					return false, sentinelf(ErrInvalidHashFormat, "duplicate scrypt r parameter")
+				}
+				seenR = true
 				r = val
 			case "p":
+				if seenP {
+					return false, sentinelf(ErrInvalidHashFormat, "duplicate scrypt p parameter")
+				}
+				seenP = true
 				p = val
+			default:
+				return false, sentinelf(ErrInvalidHashFormat, "unknown scrypt parameter: %s", kv[0])
 			}
+		}
+		if !seenLn && !seenN {
+			return false, sentinelf(ErrInvalidHashFormat, "scrypt PHC hash is missing the ln/n cost parameter")
+		}
+		if !seenR || !seenP {
+			return false, sentinelf(ErrInvalidHashFormat, "scrypt PHC hash is missing the r or p parameter")
 		}
 
 		if n <= 1 || (n&(n-1)) != 0 || n > MaxScryptCostN || r <= 0 || r > MaxScryptR || p <= 0 || p > MaxScryptP {
-			return false, errors.New("scrypt parameters exceed acceptable safety limits or are invalid")
+			return false, sentinelf(ErrInvalidParameter, "scrypt parameters exceed acceptable safety limits or are invalid")
 		}
 
 		mem := int64(128) * int64(n) * int64(r)
 		if mem > MaxScryptMemoryLimit {
-			return false, errors.Errorf("scrypt memory requirement (%d bytes) exceeds safety limit (%d bytes)", mem, MaxScryptMemoryLimit)
+			return false, sentinelf(ErrInvalidParameter, "scrypt memory requirement (%d bytes) exceeds safety limit (%d bytes)", mem, MaxScryptMemoryLimit)
 		}
 
 		salt, err := base64.RawStdEncoding.DecodeString(parts[3])
@@ -314,7 +432,7 @@ func (h *ScryptHasher) VerifyString(password, hashStr string) (bool, error) {
 			// Fallback to standard base64 if padded
 			salt, err = base64.StdEncoding.DecodeString(parts[3])
 			if err != nil {
-				return false, errors.WrapIf(err, "failed to decode scrypt salt")
+				return false, wrapSentinel(err, ErrInvalidHashFormat, "failed to decode scrypt salt")
 			}
 		}
 
@@ -322,38 +440,46 @@ func (h *ScryptHasher) VerifyString(password, hashStr string) (bool, error) {
 		if err != nil {
 			expectedHash, err = base64.StdEncoding.DecodeString(parts[4])
 			if err != nil {
-				return false, errors.WrapIf(err, "failed to decode scrypt hash")
+				return false, wrapSentinel(err, ErrInvalidHashFormat, "failed to decode scrypt hash")
 			}
 		}
 
+		// Verification intentionally accepts salts as short as one byte for
+		// interoperability with externally produced PHC hashes; generation always uses
+		// at least 8 bytes.
 		if len(salt) == 0 || len(salt) > MaxScryptMaterialLen || len(expectedHash) == 0 || len(expectedHash) > MaxScryptMaterialLen {
-			return false, errors.New("scrypt salt or hash length is invalid or exceeds safety limits")
+			return false, sentinelf(ErrInvalidHashFormat, "scrypt salt or hash length is invalid or exceeds safety limits")
 		}
 
-		derived, err := scrypt.Key([]byte(password), salt, n, r, p, len(expectedHash))
+		derived, err := scrypt.Key(data, salt, n, r, p, len(expectedHash))
 		if err != nil {
-			return false, errors.WrapIf(err, "failed to derive scrypt key during verification")
+			return false, wrapIf(err, "failed to derive scrypt key during verification")
 		}
 
 		return subtle.ConstantTimeCompare(derived, expectedHash) == 1, nil
 	}
 
-	// Legacy format fallback: base64(salt || hash)
+	// Legacy format fallback: base64(salt || hash). The hasher's own parameters
+	// are used here, so validate them first: an unchecked hasher would otherwise
+	// slice with a negative saltLen and panic.
+	if err := h.validateParams(); err != nil {
+		return false, err
+	}
 	hashBytes, err := base64.StdEncoding.DecodeString(hashStr)
 	if err != nil {
-		return false, errors.WrapIf(err, "failed to decode hash")
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "failed to decode hash")
 	}
 
 	if len(hashBytes) <= h.saltLen || len(hashBytes) > MaxScryptMaterialLen*2 {
-		return false, errors.New("invalid hash length for legacy format")
+		return false, sentinelf(ErrInvalidHashFormat, "invalid hash length for legacy format")
 	}
 
 	salt := hashBytes[:h.saltLen]
 	expectedHash := hashBytes[h.saltLen:]
 
-	computed, err := scrypt.Key([]byte(password), salt, h.n, h.r, h.p, len(expectedHash))
+	computed, err := scrypt.Key(data, salt, h.n, h.r, h.p, len(expectedHash))
 	if err != nil {
-		return false, errors.WrapIf(err, "failed to derive scrypt key")
+		return false, wrapIf(err, "failed to derive scrypt key")
 	}
 
 	return subtle.ConstantTimeCompare(computed, expectedHash) == 1, nil
@@ -421,19 +547,19 @@ func NewArgon2idHasher() *Argon2idHasher {
 // NewArgon2idHasherWithParams creates an Argon2idHasher with custom parameters, validating DoS boundaries.
 func NewArgon2idHasherWithParams(memory, time uint32, threads uint8, keyLen uint32, saltLen int) (*Argon2idHasher, error) {
 	if memory < MinArgon2Memory || memory > MaxArgon2Memory {
-		return nil, errors.Errorf("argon2 memory %d KiB out of acceptable range [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 memory %d KiB out of acceptable range [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
 	}
 	if time < MinArgon2Time || time > MaxArgon2Time {
-		return nil, errors.Errorf("argon2 iterations %d out of acceptable range [%d, %d]", time, MinArgon2Time, MaxArgon2Time)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 iterations %d out of acceptable range [%d, %d]", time, MinArgon2Time, MaxArgon2Time)
 	}
 	if threads < MinArgon2Threads || threads > MaxArgon2Threads {
-		return nil, errors.Errorf("argon2 threads %d out of acceptable range [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 threads %d out of acceptable range [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
 	}
 	if keyLen < 16 || keyLen > MaxArgon2MaterialLen {
-		return nil, errors.Errorf("argon2 key length %d out of acceptable range [16, %d]", keyLen, MaxArgon2MaterialLen)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 key length %d out of acceptable range [16, %d]", keyLen, MaxArgon2MaterialLen)
 	}
 	if saltLen < 8 || saltLen > MaxArgon2MaterialLen {
-		return nil, errors.Errorf("argon2 salt length %d out of acceptable range [8, %d]", saltLen, MaxArgon2MaterialLen)
+		return nil, sentinelf(ErrInvalidParameter, "argon2 salt length %d out of acceptable range [8, %d]", saltLen, MaxArgon2MaterialLen)
 	}
 
 	return &Argon2idHasher{
@@ -445,11 +571,39 @@ func NewArgon2idHasherWithParams(memory, time uint32, threads uint8, keyLen uint
 	}, nil
 }
 
+// validateParams checks hasher parameters against the same safe bounds used by
+// NewArgon2idHasherWithParams and verification. This makes a zero-value or hand-built
+// hasher fail with an error instead of panicking inside argon2.IDKey.
+func (h *Argon2idHasher) validateParams() error {
+	if h == nil {
+		return errors.New("nil Argon2idHasher")
+	}
+	if h.memory < MinArgon2Memory || h.memory > MaxArgon2Memory {
+		return sentinelf(ErrInvalidParameter, "argon2 memory %d KiB out of acceptable range [%d, %d]", h.memory, MinArgon2Memory, MaxArgon2Memory)
+	}
+	if h.time < MinArgon2Time || h.time > MaxArgon2Time {
+		return sentinelf(ErrInvalidParameter, "argon2 iterations %d out of acceptable range [%d, %d]", h.time, MinArgon2Time, MaxArgon2Time)
+	}
+	if h.threads < MinArgon2Threads || h.threads > MaxArgon2Threads {
+		return sentinelf(ErrInvalidParameter, "argon2 threads %d out of acceptable range [%d, %d]", h.threads, MinArgon2Threads, MaxArgon2Threads)
+	}
+	if h.keyLen < 16 || h.keyLen > MaxArgon2MaterialLen {
+		return sentinelf(ErrInvalidParameter, "argon2 key length %d out of acceptable range [16, %d]", h.keyLen, MaxArgon2MaterialLen)
+	}
+	if h.saltLen < 8 || h.saltLen > MaxArgon2MaterialLen {
+		return sentinelf(ErrInvalidParameter, "argon2 salt length %d out of acceptable range [8, %d]", h.saltLen, MaxArgon2MaterialLen)
+	}
+	return nil
+}
+
 // Hash hashes the input byte slice using Argon2id and returns the PHC-formatted hash bytes.
 func (h *Argon2idHasher) Hash(data []byte) ([]byte, error) {
+	if err := h.validateParams(); err != nil {
+		return nil, err
+	}
 	salt := make([]byte, h.saltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
-		return nil, errors.WrapIf(err, "failed to generate random salt for argon2id")
+		return nil, wrapIf(err, "failed to generate random salt for argon2id")
 	}
 
 	hash := argon2.IDKey(data, salt, h.time, h.memory, h.threads, h.keyLen)
@@ -465,8 +619,10 @@ func (h *Argon2idHasher) Hash(data []byte) ([]byte, error) {
 
 // Verify checks whether data matches the PHC-formatted Argon2id hash bytes.
 // It auto-parses parameters from the hash itself, allowing parameter upgrades over time.
+// The password remains a []byte all the way to argon2.IDKey; only the public hash
+// material is converted to a string for parsing.
 func (h *Argon2idHasher) Verify(data, hash []byte) (bool, error) {
-	return h.VerifyString(string(data), string(hash))
+	return h.verify(data, string(hash))
 }
 
 // HashString hashes a password string using Argon2id and returns a self-describing PHC string.
@@ -480,10 +636,16 @@ func (h *Argon2idHasher) HashString(password string) (string, error) {
 
 // VerifyString checks whether a password matches the formatted Argon2id hash string.
 func (h *Argon2idHasher) VerifyString(password, hashStr string) (bool, error) {
+	return h.verify([]byte(password), hashStr)
+}
+
+// verify implements Argon2id verification over password bytes; hashStr is the public
+// PHC string parsed for parameters, salt, and the expected tag.
+func (h *Argon2idHasher) verify(data []byte, hashStr string) (bool, error) {
 	hashStr = strings.TrimSpace(hashStr)
 
 	if !strings.HasPrefix(hashStr, "$argon2id$") {
-		return false, errors.New("invalid argon2id PHC format: missing $argon2id$ prefix")
+		return false, sentinelf(ErrInvalidHashFormat, "invalid argon2id PHC format: missing $argon2id$ prefix")
 	}
 
 	parts := strings.Split(hashStr, "$")
@@ -496,13 +658,14 @@ func (h *Argon2idHasher) VerifyString(password, hashStr string) (bool, error) {
 
 	switch len(parts) {
 	case 6:
-		if strings.HasPrefix(parts[2], "v=") {
-			vVal, err := strconv.ParseUint(strings.TrimPrefix(parts[2], "v="), 10, 32)
-			if err != nil {
-				return false, errors.WrapIf(err, "invalid argon2 version parameter")
-			}
-			version = uint32(vVal)
+		if !strings.HasPrefix(parts[2], "v=") {
+			return false, sentinelf(ErrInvalidHashFormat, "invalid argon2 PHC version segment: %s", parts[2])
 		}
+		vVal, err := strconv.ParseUint(strings.TrimPrefix(parts[2], "v="), 10, 32)
+		if err != nil {
+			return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid argon2 version parameter")
+		}
+		version = uint32(vVal)
 		paramPart = parts[3]
 		saltPart = parts[4]
 		hashPart = parts[5]
@@ -511,50 +674,67 @@ func (h *Argon2idHasher) VerifyString(password, hashStr string) (bool, error) {
 		saltPart = parts[3]
 		hashPart = parts[4]
 	default:
-		return false, errors.New("invalid argon2id PHC segment count")
+		return false, sentinelf(ErrInvalidHashFormat, "invalid argon2id PHC segment count")
 	}
 
 	if version != argon2.Version {
-		return false, errors.Errorf("unsupported argon2 version: %d (expected %d)", version, argon2.Version)
+		return false, sentinelf(ErrUnsupportedFormat, "unsupported argon2 version: %d (expected %d)", version, argon2.Version)
 	}
 
 	// Parse parameters: m=...,t=...,p=...
 	params := strings.Split(paramPart, ",")
 	var memory, time uint32
 	var threads uint8
+	var seenM, seenT, seenP bool
 
 	for _, param := range params {
 		kv := strings.SplitN(param, "=", 2)
-		if len(kv) != 2 {
-			return false, errors.Errorf("malformed argon2 parameter: %s", param)
+		if len(kv) != 2 || kv[0] == "" {
+			return false, sentinelf(ErrInvalidHashFormat, "malformed argon2 parameter: %s", param)
 		}
 		val, err := strconv.ParseUint(kv[1], 10, 32)
 		if err != nil {
-			return false, errors.WrapIf(err, "invalid parameter integer value")
+			return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid parameter integer value")
 		}
 		switch kv[0] {
 		case "m":
+			if seenM {
+				return false, sentinelf(ErrInvalidHashFormat, "duplicate argon2 memory parameter")
+			}
+			seenM = true
 			memory = uint32(val)
 		case "t":
+			if seenT {
+				return false, sentinelf(ErrInvalidHashFormat, "duplicate argon2 time parameter")
+			}
+			seenT = true
 			time = uint32(val)
 		case "p":
+			if seenP {
+				return false, sentinelf(ErrInvalidHashFormat, "duplicate argon2 threads parameter")
+			}
+			seenP = true
 			if val > math.MaxUint8 {
-				return false, errors.Errorf("threads value %d overflow uint8", val)
+				return false, sentinelf(ErrInvalidHashFormat, "threads value %d overflow uint8", val)
 			}
 			threads = uint8(val)
-
+		default:
+			return false, sentinelf(ErrInvalidHashFormat, "unknown argon2 parameter: %s", kv[0])
 		}
+	}
+	if !seenM || !seenT || !seenP {
+		return false, sentinelf(ErrInvalidHashFormat, "argon2 PHC hash is missing one of m, t, p")
 	}
 
 	// Enforce DoS bounds
 	if memory < MinArgon2Memory || memory > MaxArgon2Memory {
-		return false, errors.Errorf("argon2 memory %d KiB out of acceptable safety bounds [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
+		return false, sentinelf(ErrInvalidParameter, "argon2 memory %d KiB out of acceptable safety bounds [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)
 	}
 	if time < MinArgon2Time || time > MaxArgon2Time {
-		return false, errors.Errorf("argon2 iterations %d out of acceptable safety bounds [%d, %d]", time, MinArgon2Time, MaxArgon2Time)
+		return false, sentinelf(ErrInvalidParameter, "argon2 iterations %d out of acceptable safety bounds [%d, %d]", time, MinArgon2Time, MaxArgon2Time)
 	}
 	if threads < MinArgon2Threads || threads > MaxArgon2Threads {
-		return false, errors.Errorf("argon2 threads %d out of acceptable safety bounds [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
+		return false, sentinelf(ErrInvalidParameter, "argon2 threads %d out of acceptable safety bounds [%d, %d]", threads, MinArgon2Threads, MaxArgon2Threads)
 	}
 
 	// Decode Salt
@@ -562,7 +742,7 @@ func (h *Argon2idHasher) VerifyString(password, hashStr string) (bool, error) {
 	if err != nil {
 		salt, err = base64.StdEncoding.DecodeString(saltPart)
 		if err != nil {
-			return false, errors.WrapIf(err, "failed to decode argon2 salt")
+			return false, wrapSentinel(err, ErrInvalidHashFormat, "failed to decode argon2 salt")
 		}
 	}
 
@@ -571,19 +751,23 @@ func (h *Argon2idHasher) VerifyString(password, hashStr string) (bool, error) {
 	if err != nil {
 		expectedHash, err = base64.StdEncoding.DecodeString(hashPart)
 		if err != nil {
-			return false, errors.WrapIf(err, "failed to decode argon2 expected hash")
+			return false, wrapSentinel(err, ErrInvalidHashFormat, "failed to decode argon2 expected hash")
 		}
 	}
 
 	if len(salt) == 0 || len(salt) > MaxArgon2MaterialLen || len(expectedHash) == 0 || len(expectedHash) > MaxArgon2MaterialLen {
-		return false, errors.New("argon2 salt or hash length is invalid or exceeds safety limits")
+		// Verification intentionally accepts salts as short as one byte for
+		// interoperability with externally produced PHC hashes; generation always uses
+		// at least 8 bytes.
+		return false, sentinelf(ErrInvalidHashFormat, "argon2 salt or hash length is invalid or exceeds safety limits")
 	}
 
 	l := len(expectedHash)
-	if uint64(l) > math.MaxUint32 {
-		return false, errors.New("expectedHash too long")
-	}
-	derived := argon2.IDKey([]byte(password), salt, time, memory, threads, uint32(l))
+	// #nosec G115 -- l <= MaxArgon2MaterialLen (1024) is enforced above.
+	derived := argon2.IDKey(data, salt, time, memory, threads, uint32(l))
 
 	return subtle.ConstantTimeCompare(derived, expectedHash) == 1, nil
 }
+
+// HashIsFormatted reports that Hash returns a self-describing PHC Argon2id string.
+func (h *Argon2idHasher) HashIsFormatted() bool { return true }

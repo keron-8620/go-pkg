@@ -10,42 +10,61 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
+	"io"
 	"os"
 	"strings"
-
-	"emperror.dev/errors"
 )
 
 // MinRSABits is the minimum recommended RSA key length (2048 bits for NIST SP 800-57 compliance).
 const MinRSABits = 2048
 
+// MaxRSABits is the upper bound accepted by GenerateRSAKeyPair (16384 bits). Larger
+// requests are almost always a configuration error and can consume excessive CPU and memory.
+const MaxRSABits = 16384
+
 // GenerateRSAKeyPair generates an RSA private and public key pair of the specified bit length.
-// If bits <= 0, it defaults to 2048 bits. A minimum of 2048 bits is enforced.
+// If bits <= 0, it defaults to 2048 bits. Keys below MinRSABits are rejected; keys above
+// MaxRSABits are rejected to avoid accidental resource exhaustion.
 func GenerateRSAKeyPair(bits int) (*rsa.PrivateKey, *rsa.PublicKey, error) {
 	if bits <= 0 {
 		bits = MinRSABits
 	}
 	if bits < MinRSABits {
-		return nil, nil, errors.Errorf("RSA key size %d bits is too weak: minimum is %d bits", bits, MinRSABits)
+		return nil, nil, sentinelf(ErrInvalidKeySize, "RSA key size %d bits is too weak: minimum is %d bits", bits, MinRSABits)
+	}
+	if bits > MaxRSABits {
+		return nil, nil, sentinelf(ErrInvalidParameter, "RSA key size %d bits is too large: maximum is %d bits", bits, MaxRSABits)
 	}
 
 	priv, err := rsa.GenerateKey(rand.Reader, bits)
 	if err != nil {
-		return nil, nil, errors.WrapIf(err, "failed to generate RSA key pair")
+		return nil, nil, wrapIf(err, "failed to generate RSA key pair")
 	}
 	return priv, &priv.PublicKey, nil
 }
 
 // GenerateECDSAKeyPair generates an ECDSA key pair using the specified elliptic curve.
-// If curve is nil, elliptic.P256() is used by default.
+// If curve is nil, elliptic.P256() is used by default. Only P-256, P-384, and P-521 are
+// accepted; P-224 and custom curves are rejected.
 func GenerateECDSAKeyPair(curve elliptic.Curve) (*ecdsa.PrivateKey, *ecdsa.PublicKey, error) {
 	if curve == nil {
 		curve = elliptic.P256()
 	}
 
+	params := curve.Params()
+	if params == nil {
+		return nil, nil, sentinelf(ErrInvalidParameter, "ECDSA curve has no parameters")
+	}
+	switch params.Name {
+	case elliptic.P256().Params().Name, elliptic.P384().Params().Name, elliptic.P521().Params().Name:
+	default:
+		return nil, nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported ECDSA curve %q: use P-256, P-384, or P-521", params.Name)
+	}
+
 	priv, err := ecdsa.GenerateKey(curve, rand.Reader)
 	if err != nil {
-		return nil, nil, errors.WrapIf(err, "failed to generate ECDSA key pair")
+		return nil, nil, wrapIf(err, "failed to generate ECDSA key pair")
 	}
 	return priv, &priv.PublicKey, nil
 }
@@ -54,36 +73,23 @@ func GenerateECDSAKeyPair(curve elliptic.Curve) (*ecdsa.PrivateKey, *ecdsa.Publi
 func GenerateEd25519KeyPair() (ed25519.PrivateKey, ed25519.PublicKey, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, nil, errors.WrapIf(err, "failed to generate Ed25519 key pair")
+		return nil, nil, wrapIf(err, "failed to generate Ed25519 key pair")
 	}
 	return priv, pub, nil
 }
 
 // ExtractPublicKey extracts the public key from a supported private key (RSA, ECDSA, or Ed25519).
+// Standard-library private keys (and any crypto.Signer) are handled through the Signer interface;
+// types that do not implement crypto.Signer are rejected.
 func ExtractPublicKey(key crypto.PrivateKey) (crypto.PublicKey, error) {
 	if key == nil {
-		return nil, errors.New("private key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "private key cannot be nil")
 	}
-
-	if signer, ok := key.(crypto.Signer); ok {
-		return signer.Public(), nil
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported private key type for public key extraction: %T", key)
 	}
-
-	switch k := key.(type) {
-	case *rsa.PrivateKey:
-		return &k.PublicKey, nil
-	case *ecdsa.PrivateKey:
-		return &k.PublicKey, nil
-	case ed25519.PrivateKey:
-		return k.Public(), nil
-	default:
-		return nil, errors.Errorf("unsupported private key type for public key extraction: %T", key)
-	}
-}
-
-// PublicFromPrivate is an alias to ExtractPublicKey for compatibility.
-func PublicFromPrivate(key crypto.PrivateKey) (crypto.PublicKey, error) {
-	return ExtractPublicKey(key)
+	return signer.Public(), nil
 }
 
 // EncodePEM wraps DER-encoded bytes in a standard PEM block.
@@ -98,7 +104,7 @@ func EncodePEM(blockType string, derBytes []byte) []byte {
 func DecodePEM(pemBytes []byte) (*pem.Block, error) {
 	block, _ := pem.Decode(pemBytes)
 	if block == nil {
-		return nil, errors.New("data is not valid PEM format")
+		return nil, sentinelf(ErrInvalidParameter, "data is not valid PEM format")
 	}
 	return block, nil
 }
@@ -106,13 +112,15 @@ func DecodePEM(pemBytes []byte) (*pem.Block, error) {
 // MarshalPrivateKeyPKCS8PEM serializes an RSA, ECDSA, or Ed25519 private key into standard PKCS#8 PEM format ("PRIVATE KEY").
 func MarshalPrivateKeyPKCS8PEM(key crypto.PrivateKey) ([]byte, error) {
 	if key == nil {
-		return nil, errors.New("private key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "private key cannot be nil")
 	}
 
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to marshal private key to PKCS#8 DER")
+		return nil, wrapIf(err, "failed to marshal private key to PKCS#8 DER")
 	}
+	// EncodePEM copies the DER into a new PEM buffer; wipe the temporary DER afterward.
+	defer ZeroBytes(der)
 	return EncodePEM("PRIVATE KEY", der), nil
 }
 
@@ -128,23 +136,23 @@ func ParsePrivateKeyPEM(pemBytes []byte) (crypto.PrivateKey, error) {
 	case "PRIVATE KEY":
 		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 		if err != nil {
-			return nil, errors.WrapIf(err, "failed to parse PKCS#8 private key")
+			return nil, wrapIf(err, "failed to parse PKCS#8 private key")
 		}
 		return key, nil
 	case "RSA PRIVATE KEY":
 		key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
 		if err != nil {
-			return nil, errors.WrapIf(err, "failed to parse PKCS#1 RSA private key")
+			return nil, wrapIf(err, "failed to parse PKCS#1 RSA private key")
 		}
 		return key, nil
 	case "EC PRIVATE KEY":
 		key, err := x509.ParseECPrivateKey(block.Bytes)
 		if err != nil {
-			return nil, errors.WrapIf(err, "failed to parse SEC1 EC private key")
+			return nil, wrapIf(err, "failed to parse SEC1 EC private key")
 		}
 		return key, nil
 	case "ENCRYPTED PRIVATE KEY":
-		return nil, errors.New("encrypted PEM private keys are not supported: decrypt the key before loading")
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "encrypted PEM private keys are not supported: decrypt the key before loading")
 	default:
 		// Attempt fallback parsing for keys whose PEM type label is non-standard or missing.
 		if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
@@ -156,19 +164,19 @@ func ParsePrivateKeyPEM(pemBytes []byte) (crypto.PrivateKey, error) {
 		if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
 			return key, nil
 		}
-		return nil, errors.Errorf("unsupported private key PEM type %q: expected PRIVATE KEY, RSA PRIVATE KEY, or EC PRIVATE KEY", block.Type)
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported private key PEM type %q: expected PRIVATE KEY, RSA PRIVATE KEY, or EC PRIVATE KEY", block.Type)
 	}
 }
 
 // MarshalPublicKeyPKIXPEM serializes a public key into standard PKIX PEM format ("PUBLIC KEY").
 func MarshalPublicKeyPKIXPEM(pub crypto.PublicKey) ([]byte, error) {
 	if pub == nil {
-		return nil, errors.New("public key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "public key cannot be nil")
 	}
 
 	der, err := x509.MarshalPKIXPublicKey(pub)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to marshal public key to PKIX DER")
+		return nil, wrapIf(err, "failed to marshal public key to PKIX DER")
 	}
 	return EncodePEM("PUBLIC KEY", der), nil
 }
@@ -185,13 +193,13 @@ func ParsePublicKeyPEM(pemBytes []byte) (crypto.PublicKey, error) {
 	case "PUBLIC KEY":
 		pub, err := x509.ParsePKIXPublicKey(block.Bytes)
 		if err != nil {
-			return nil, errors.WrapIf(err, "failed to parse PKIX public key")
+			return nil, wrapIf(err, "failed to parse PKIX public key")
 		}
 		return pub, nil
 	case "RSA PUBLIC KEY":
 		pub, err := x509.ParsePKCS1PublicKey(block.Bytes)
 		if err != nil {
-			return nil, errors.WrapIf(err, "failed to parse PKCS#1 RSA public key")
+			return nil, wrapIf(err, "failed to parse PKCS#1 RSA public key")
 		}
 		return pub, nil
 	default:
@@ -202,7 +210,7 @@ func ParsePublicKeyPEM(pemBytes []byte) (crypto.PublicKey, error) {
 		if pub, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
 			return pub, nil
 		}
-		return nil, errors.Errorf("unsupported public key PEM type %q: expected PUBLIC KEY or RSA PUBLIC KEY", block.Type)
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported public key PEM type %q: expected PUBLIC KEY or RSA PUBLIC KEY", block.Type)
 	}
 }
 
@@ -216,7 +224,7 @@ const maxKeyMaterialBytes = 1 << 20 // 1 MiB
 func ResolveKeyBytes(material string) ([]byte, error) {
 	trimmed := strings.TrimSpace(material)
 	if trimmed == "" {
-		return nil, errors.New("key material cannot be empty")
+		return nil, sentinelf(ErrEmptyKey, "key material cannot be empty")
 	}
 	if strings.Contains(trimmed, "-----BEGIN") {
 		return []byte(trimmed), nil
@@ -225,28 +233,63 @@ func ResolveKeyBytes(material string) ([]byte, error) {
 }
 
 // ResolveKeyFile reads key material from an explicit file path (at most maxKeyMaterialBytes).
+// The path must resolve to a regular file; directories, FIFOs, devices, and sockets are rejected.
 func ResolveKeyFile(path string) ([]byte, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
-		return nil, errors.New("key file path cannot be empty")
+		return nil, sentinelf(ErrInvalidParameter, "key file path cannot be empty")
 	}
 	return readKeyFile(trimmed)
 }
 
 func readKeyFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+	// Lstat first so FIFOs, sockets, and devices are rejected before Open. A symlink
+	// is resolved with Stat (key files are commonly mounted through symlinks), but the
+	// path can still be swapped between Stat and Open. openKeyFile uses a non-blocking
+	// open on Unix so even a FIFO swap cannot hang, and the opened descriptor is
+	// re-validated below.
+	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to stat key file")
+		return nil, wrapIf(err, "failed to stat key file")
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(path)
+		if err != nil {
+			return nil, wrapIf(err, "failed to stat key file target")
+		}
 	}
 	if info.IsDir() {
-		return nil, errors.Errorf("key file path is a directory: %s", path)
+		return nil, sentinelf(ErrInvalidParameter, "key file path is a directory: %s", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, sentinelf(ErrInvalidParameter, "key file is not a regular file: %s", path)
 	}
 	if info.Size() > maxKeyMaterialBytes {
-		return nil, errors.Errorf("key file too large: %d bytes (max %d)", info.Size(), maxKeyMaterialBytes)
+		return nil, sentinelf(ErrInvalidParameter, "key file too large: %d bytes (max %d)", info.Size(), maxKeyMaterialBytes)
 	}
-	data, err := os.ReadFile(path) // #nosec G304 -- path is caller-supplied by design; size-capped above.
+
+	f, err := openKeyFile(path) // #nosec G304 -- path is caller-supplied by design.
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to read key file")
+		return nil, wrapIf(err, "failed to open key file")
+	}
+	defer func() { _ = f.Close() }()
+
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, wrapIf(err, "failed to stat opened key file")
+	}
+	if !opened.Mode().IsRegular() {
+		return nil, sentinelf(ErrInvalidParameter, "key file is not a regular file: %s", path)
+	}
+
+	// Read at most maxKeyMaterialBytes+1 bytes so a file that grows after Stat cannot
+	// exhaust memory; the extra byte detects the overflow without an unbounded read.
+	data, err := io.ReadAll(io.LimitReader(f, maxKeyMaterialBytes+1))
+	if err != nil {
+		return nil, wrapIf(err, "failed to read key file")
+	}
+	if len(data) > maxKeyMaterialBytes {
+		return nil, sentinelf(ErrInvalidParameter, "key file too large: exceeds max %d bytes", maxKeyMaterialBytes)
 	}
 	return data, nil
 }
@@ -269,50 +312,140 @@ func LoadPublicKey(material string) (crypto.PublicKey, error) {
 	return ParsePublicKeyPEM(data)
 }
 
+// ValidateRSAKeySize rejects nil or weaker-than-MinRSABits RSA public keys. All RSA
+// signing, verification, and OAEP helpers apply this check, so keys parsed or loaded
+// from disk cannot silently bypass the generation-time minimum.
+func ValidateRSAKeySize(pub *rsa.PublicKey) error {
+	if pub == nil || pub.N == nil {
+		return sentinelf(ErrInvalidParameter, "RSA public key cannot be nil")
+	}
+	if bits := pub.N.BitLen(); bits < MinRSABits {
+		return sentinelf(ErrInvalidKeySize, "RSA key size %d bits is too weak: minimum is %d bits", bits, MinRSABits)
+	}
+	return nil
+}
+
+// ValidateSignatureHash rejects weak or unavailable hash algorithms for digital
+// signatures. MD5, SHA-1, and RIPEMD-160 are rejected; SHA-224 and the SHA-2 family
+// (SHA-256/384/512 and their truncated variants) are accepted. This mirrors the
+// policy already enforced for RSA-OAEP, so asymmetric operations do not silently
+// accept weaker hashes than the rest of the module.
+func ValidateSignatureHash(id crypto.Hash) error {
+	switch id {
+	case crypto.SHA224, crypto.SHA256, crypto.SHA384, crypto.SHA512, crypto.SHA512_224, crypto.SHA512_256:
+		if !id.Available() {
+			return sentinelf(ErrUnsupportedAlgorithm, "requested signature hash %s is not available", id)
+		}
+		return nil
+	default:
+		return sentinelf(ErrUnsupportedAlgorithm, "weak or unsupported signature hash %s: use SHA-224 or stronger", id)
+	}
+}
+
+// isSupportedECDSACurve reports whether curve is one of the standard library
+// P-256, P-384, or P-521 implementations. The check is by curve identity rather
+// than Params().Name: a custom elliptic.Curve that merely reports a standard
+// name is not the reviewed arithmetic implementation, so it is not accepted.
+func isSupportedECDSACurve(curve elliptic.Curve) bool {
+	switch curve {
+	case elliptic.P256(), elliptic.P384(), elliptic.P521():
+		return true
+	default:
+		return false
+	}
+}
+
+// rejectRSAOptions rejects RSA-only options supplied for a non-RSA key, so a
+// caller cannot believe a scheme constraint was applied when it was ignored.
+func rejectRSAOptions(opts *RSASignatureOptions) error {
+	if opts != nil {
+		return sentinelf(ErrInvalidParameter, "RSA signature options are only valid for RSA keys")
+	}
+	return nil
+}
+
 // SignPKCS1v15 signs a pre-hashed digest using RSA PKCS#1 v1.5.
+// Weak hash selectors (MD5, SHA-1, RIPEMD-160) are rejected by ValidateSignatureHash;
+// use SHA-224 or stronger.
 func SignPKCS1v15(priv *rsa.PrivateKey, hash crypto.Hash, digest []byte) ([]byte, error) {
 	if priv == nil {
-		return nil, errors.New("RSA private key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "RSA private key cannot be nil")
+	}
+	if err := ValidateRSAKeySize(&priv.PublicKey); err != nil {
+		return nil, err
+	}
+	if err := ValidateSignatureHash(hash); err != nil {
+		return nil, err
 	}
 	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, hash, digest)
 	if err != nil {
-		return nil, errors.WrapIf(err, "RSA PKCS#1 v1.5 signing failed")
+		return nil, wrapIf(err, "RSA PKCS#1 v1.5 signing failed")
 	}
 	return sig, nil
 }
 
 // VerifyPKCS1v15 verifies an RSA PKCS#1 v1.5 signature over a pre-hashed digest.
+// A mismatched signature returns (false, nil); configuration errors (for example an
+// unavailable hash or a key that is too small) are returned to the caller.
 func VerifyPKCS1v15(pub *rsa.PublicKey, hash crypto.Hash, digest, sig []byte) (bool, error) {
 	if pub == nil {
-		return false, errors.New("RSA public key cannot be nil")
+		return false, sentinelf(ErrInvalidParameter, "RSA public key cannot be nil")
+	}
+	if err := ValidateRSAKeySize(pub); err != nil {
+		return false, err
+	}
+	if err := ValidateSignatureHash(hash); err != nil {
+		return false, err
 	}
 	err := rsa.VerifyPKCS1v15(pub, hash, digest, sig)
 	if err != nil {
-		return false, nil
+		if errors.Is(err, rsa.ErrVerification) {
+			return false, nil
+		}
+		return false, wrapIf(err, "RSA PKCS#1 v1.5 verification failed")
 	}
 	return true, nil
 }
 
 // SignPSS signs a pre-hashed digest using RSA-PSS.
+// Weak hash selectors (MD5, SHA-1, RIPEMD-160) are rejected by ValidateSignatureHash;
+// use SHA-224 or stronger.
 func SignPSS(priv *rsa.PrivateKey, hash crypto.Hash, digest []byte, opts *rsa.PSSOptions) ([]byte, error) {
 	if priv == nil {
-		return nil, errors.New("RSA private key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "RSA private key cannot be nil")
+	}
+	if err := ValidateRSAKeySize(&priv.PublicKey); err != nil {
+		return nil, err
+	}
+	if err := ValidateSignatureHash(hash); err != nil {
+		return nil, err
 	}
 	sig, err := rsa.SignPSS(rand.Reader, priv, hash, digest, opts)
 	if err != nil {
-		return nil, errors.WrapIf(err, "RSA-PSS signing failed")
+		return nil, wrapIf(err, "RSA-PSS signing failed")
 	}
 	return sig, nil
 }
 
 // VerifyPSS verifies an RSA-PSS signature over a pre-hashed digest.
+// A mismatched signature returns (false, nil); configuration errors (for example an
+// unavailable hash or a key that is too small) are returned to the caller.
 func VerifyPSS(pub *rsa.PublicKey, hash crypto.Hash, digest, sig []byte, opts *rsa.PSSOptions) (bool, error) {
 	if pub == nil {
-		return false, errors.New("RSA public key cannot be nil")
+		return false, sentinelf(ErrInvalidParameter, "RSA public key cannot be nil")
+	}
+	if err := ValidateRSAKeySize(pub); err != nil {
+		return false, err
+	}
+	if err := ValidateSignatureHash(hash); err != nil {
+		return false, err
 	}
 	err := rsa.VerifyPSS(pub, hash, digest, sig, opts)
 	if err != nil {
-		return false, nil
+		if errors.Is(err, rsa.ErrVerification) {
+			return false, nil
+		}
+		return false, wrapIf(err, "RSA-PSS verification failed")
 	}
 	return true, nil
 }
@@ -320,11 +453,17 @@ func VerifyPSS(pub *rsa.PublicKey, hash crypto.Hash, digest, sig []byte, opts *r
 // SignECDSA signs a pre-hashed digest using ECDSA, returning an ASN.1 DER-encoded signature.
 func SignECDSA(priv *ecdsa.PrivateKey, digest []byte) ([]byte, error) {
 	if priv == nil {
-		return nil, errors.New("ECDSA private key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "ECDSA private key cannot be nil")
+	}
+	if !isSupportedECDSACurve(priv.Curve) {
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported ECDSA curve: use P-256, P-384, or P-521")
+	}
+	if len(digest) == 0 {
+		return nil, sentinelf(ErrInvalidParameter, "ECDSA digest must not be empty")
 	}
 	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest)
 	if err != nil {
-		return nil, errors.WrapIf(err, "ECDSA ASN.1 signing failed")
+		return nil, wrapIf(err, "ECDSA ASN.1 signing failed")
 	}
 	return sig, nil
 }
@@ -332,23 +471,33 @@ func SignECDSA(priv *ecdsa.PrivateKey, digest []byte) ([]byte, error) {
 // VerifyECDSA verifies an ASN.1 DER-encoded ECDSA signature over a pre-hashed digest.
 func VerifyECDSA(pub *ecdsa.PublicKey, digest, sig []byte) (bool, error) {
 	if pub == nil {
-		return false, errors.New("ECDSA public key cannot be nil")
+		return false, sentinelf(ErrInvalidParameter, "ECDSA public key cannot be nil")
+	}
+	if !isSupportedECDSACurve(pub.Curve) {
+		return false, sentinelf(ErrUnsupportedAlgorithm, "unsupported ECDSA curve: use P-256, P-384, or P-521")
+	}
+	if len(digest) == 0 {
+		return false, sentinelf(ErrInvalidParameter, "ECDSA digest must not be empty")
 	}
 	return ecdsa.VerifyASN1(pub, digest, sig), nil
 }
 
 // SignEd25519 signs a message using Ed25519 (Ed25519 signs the raw message directly).
-// It panics if priv is not ed25519.PrivateKeySize bytes long; use Sign, which validates
-// the key length and returns an error instead.
-func SignEd25519(priv ed25519.PrivateKey, message []byte) []byte {
-	return ed25519.Sign(priv, message)
+// It returns an error if priv is not ed25519.PrivateKeySize bytes long.
+func SignEd25519(priv ed25519.PrivateKey, message []byte) ([]byte, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return nil, sentinelf(ErrInvalidKeySize, "invalid Ed25519 private key length: %d bytes (expected %d)", len(priv), ed25519.PrivateKeySize)
+	}
+	return ed25519.Sign(priv, message), nil
 }
 
 // VerifyEd25519 verifies an Ed25519 signature over a message.
-// It panics if pub is not ed25519.PublicKeySize bytes long; use VerifySignature, which
-// validates the key length and returns an error instead.
-func VerifyEd25519(pub ed25519.PublicKey, message, sig []byte) bool {
-	return ed25519.Verify(pub, message, sig)
+// It returns an error if pub is not ed25519.PublicKeySize bytes long.
+func VerifyEd25519(pub ed25519.PublicKey, message, sig []byte) (bool, error) {
+	if len(pub) != ed25519.PublicKeySize {
+		return false, sentinelf(ErrInvalidKeySize, "invalid Ed25519 public key length: %d bytes (expected %d)", len(pub), ed25519.PublicKeySize)
+	}
+	return ed25519.Verify(pub, message, sig), nil
 }
 
 // RSAScheme represents the RSA signature scheme.
@@ -369,8 +518,11 @@ const DefaultRSASaltLength = rsa.PSSSaltLengthEqualsHash
 type RSASignatureOptions struct {
 	// Scheme specifies whether to use PSS or PKCS#1 v1.5. If empty, defaults to RSASchemePSS for signing.
 	Scheme RSAScheme
-	// SaltLength controls the PSS salt length. Defaults to rsa.PSSSaltLengthEqualsHash.
-	// Can also be set to rsa.PSSSaltLengthAuto or a custom positive integer.
+	// SaltLength controls the PSS salt length when signing. The zero value means
+	// DefaultRSASaltLength (salt length equals hash length). A positive value selects an
+	// explicit salt length. rsa.PSSSaltLengthAuto (0) cannot be requested here because 0
+	// is reserved for the default; call rsa.SignPSS directly for automatic salt length.
+	// Verification uses rsa.PSSSaltLengthAuto unless SaltLength is non-zero.
 	SaltLength int
 }
 
@@ -386,67 +538,100 @@ func DefaultRSASignatureOptions() *RSASignatureOptions {
 // and any key implementing crypto.Signer (e.g. cloud KMS, Vault, or hardware HSM).
 // For RSA and ECDSA, digest should be the pre-computed hash. For Ed25519, digest represents the message content.
 // Optional RSASignatureOptions can be supplied to select RSASchemePKCS1v15 or custom PSS salt lengths.
-func Sign(priv crypto.PrivateKey, hash crypto.Hash, digest []byte, opts ...*RSASignatureOptions) ([]byte, error) {
+// The hash selector is validated with ValidateSignatureHash unless priv is Ed25519, which signs the
+// message directly and ignores the selector.
+func Sign(priv crypto.PrivateKey, hash crypto.Hash, digest []byte, opts *RSASignatureOptions) ([]byte, error) {
 	if priv == nil {
-		return nil, errors.New("private key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "private key cannot be nil")
+	}
+	// Ed25519 signs the message itself and has no hash parameter; every other
+	// algorithm must use SHA-224 or stronger.
+	if !isEd25519Key(priv) {
+		if err := ValidateSignatureHash(hash); err != nil {
+			return nil, err
+		}
 	}
 
 	switch k := priv.(type) {
 	case *rsa.PrivateKey:
-		if len(opts) > 0 && opts[0] != nil && opts[0].Scheme == RSASchemePKCS1v15 {
+		if opts != nil && opts.Scheme == RSASchemePKCS1v15 {
 			return SignPKCS1v15(k, hash, digest)
 		}
 		saltLen := DefaultRSASaltLength
-		if len(opts) > 0 && opts[0] != nil && opts[0].SaltLength != 0 {
-			saltLen = opts[0].SaltLength
+		if opts != nil && opts.SaltLength != 0 {
+			saltLen = opts.SaltLength
 		}
 		return SignPSS(k, hash, digest, &rsa.PSSOptions{SaltLength: saltLen, Hash: hash})
 	case *ecdsa.PrivateKey:
+		if err := rejectRSAOptions(opts); err != nil {
+			return nil, err
+		}
+		if len(digest) != hash.Size() {
+			return nil, sentinelf(ErrInvalidParameter, "ECDSA digest length %d does not match %s size %d", len(digest), hash, hash.Size())
+		}
 		return SignECDSA(k, digest)
 	case ed25519.PrivateKey:
-		if len(k) != ed25519.PrivateKeySize {
-			return nil, errors.Errorf("invalid Ed25519 private key length: %d bytes (expected %d)", len(k), ed25519.PrivateKeySize)
+		if err := rejectRSAOptions(opts); err != nil {
+			return nil, err
 		}
-		return SignEd25519(k, digest), nil
+		return SignEd25519(k, digest)
 	default:
 		if signer, ok := priv.(crypto.Signer); ok {
 			pub := signer.Public()
-			switch pub.(type) {
+			switch rpub := pub.(type) {
 			case *rsa.PublicKey:
+				if err := ValidateRSAKeySize(rpub); err != nil {
+					return nil, err
+				}
 				var signerOpts crypto.SignerOpts = hash
-				if len(opts) == 0 || opts[0] == nil || opts[0].Scheme != RSASchemePKCS1v15 {
+				if opts == nil || opts.Scheme != RSASchemePKCS1v15 {
 					saltLen := DefaultRSASaltLength
-					if len(opts) > 0 && opts[0] != nil && opts[0].SaltLength != 0 {
-						saltLen = opts[0].SaltLength
+					if opts != nil && opts.SaltLength != 0 {
+						saltLen = opts.SaltLength
 					}
 					signerOpts = &rsa.PSSOptions{SaltLength: saltLen, Hash: hash}
 				}
 				sig, err := signer.Sign(rand.Reader, digest, signerOpts)
 				if err != nil {
-					return nil, errors.WrapIf(err, "crypto.Signer RSA signing failed")
+					return nil, wrapIf(err, "crypto.Signer RSA signing failed")
 				}
 				return sig, nil
 			case *ecdsa.PublicKey:
+				if err := rejectRSAOptions(opts); err != nil {
+					return nil, err
+				}
+				if !isSupportedECDSACurve(rpub.Curve) {
+					return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported ECDSA curve: use P-256, P-384, or P-521")
+				}
+				if len(digest) != hash.Size() {
+					return nil, sentinelf(ErrInvalidParameter, "ECDSA digest length %d does not match %s size %d", len(digest), hash, hash.Size())
+				}
 				sig, err := signer.Sign(rand.Reader, digest, hash)
 				if err != nil {
-					return nil, errors.WrapIf(err, "crypto.Signer ECDSA signing failed")
+					return nil, wrapIf(err, "crypto.Signer ECDSA signing failed")
 				}
 				return sig, nil
 			case ed25519.PublicKey:
+				if err := rejectRSAOptions(opts); err != nil {
+					return nil, err
+				}
 				sig, err := signer.Sign(rand.Reader, digest, crypto.Hash(0))
 				if err != nil {
-					return nil, errors.WrapIf(err, "crypto.Signer Ed25519 signing failed")
+					return nil, wrapIf(err, "crypto.Signer Ed25519 signing failed")
 				}
 				return sig, nil
 			default:
+				if err := rejectRSAOptions(opts); err != nil {
+					return nil, err
+				}
 				sig, err := signer.Sign(rand.Reader, digest, hash)
 				if err != nil {
-					return nil, errors.WrapIf(err, "crypto.Signer signing failed")
+					return nil, wrapIf(err, "crypto.Signer signing failed")
 				}
 				return sig, nil
 			}
 		}
-		return nil, errors.Errorf("unsupported private key type for signing: %T", priv)
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported private key type for signing: %T", priv)
 	}
 }
 
@@ -464,25 +649,26 @@ func isEd25519Key(priv crypto.PrivateKey) bool {
 }
 
 // SignMessage hashes the message using hash and computes a digital signature with priv.
-// For Ed25519, the message is signed directly without pre-hashing.
+// For Ed25519, the message is signed directly without pre-hashing and the hash selector is ignored;
+// otherwise hash must satisfy ValidateSignatureHash (SHA-224 or stronger).
 // Optional RSASignatureOptions can be supplied for RSA private keys.
-func SignMessage(priv crypto.PrivateKey, hash crypto.Hash, message []byte, opts ...*RSASignatureOptions) ([]byte, error) {
+func SignMessage(priv crypto.PrivateKey, hash crypto.Hash, message []byte, opts *RSASignatureOptions) ([]byte, error) {
 	if priv == nil {
-		return nil, errors.New("private key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "private key cannot be nil")
 	}
 
 	if isEd25519Key(priv) {
-		return Sign(priv, crypto.Hash(0), message, opts...)
+		return Sign(priv, crypto.Hash(0), message, opts)
 	}
 
-	if !hash.Available() {
-		return nil, errors.Errorf("requested hash algorithm %s is not available", hash.String())
+	if err := ValidateSignatureHash(hash); err != nil {
+		return nil, err
 	}
 	h := hash.New()
 	h.Write(message)
 	digest := h.Sum(nil)
 
-	return Sign(priv, hash, digest, opts...)
+	return Sign(priv, hash, digest, opts)
 }
 
 // VerifySignature is a high-level digital signature verification function supporting RSA, ECDSA, and Ed25519.
@@ -493,68 +679,93 @@ func SignMessage(priv crypto.PrivateKey, hash crypto.Hash, message []byte, opts 
 // Security Notice: the implicit PSS→PKCS#1 v1.5 fallback accepts two signature schemes for the same
 // RSA key. New protocols should pass RSASignatureOptions{Scheme: RSASchemePSS} explicitly; only use the
 // default fallback when verifying heterogeneous or legacy data where the scheme is genuinely unknown.
-func VerifySignature(pub crypto.PublicKey, hash crypto.Hash, digest, sig []byte, opts ...*RSASignatureOptions) (bool, error) {
+// The hash selector is validated with ValidateSignatureHash except for Ed25519 public keys.
+func VerifySignature(pub crypto.PublicKey, hash crypto.Hash, digest, sig []byte, opts *RSASignatureOptions) (bool, error) {
 	if pub == nil {
-		return false, errors.New("public key cannot be nil")
+		return false, sentinelf(ErrInvalidParameter, "public key cannot be nil")
+	}
+	if _, isEd := pub.(ed25519.PublicKey); !isEd {
+		if err := ValidateSignatureHash(hash); err != nil {
+			return false, err
+		}
 	}
 
 	switch k := pub.(type) {
 	case *rsa.PublicKey:
-		if len(opts) > 0 && opts[0] != nil {
-			if opts[0].Scheme == RSASchemePKCS1v15 {
+		if opts != nil {
+			switch opts.Scheme {
+			case RSASchemePKCS1v15:
 				return VerifyPKCS1v15(k, hash, digest, sig)
-			}
-			if opts[0].Scheme == RSASchemePSS {
+			case RSASchemePSS:
 				saltLen := rsa.PSSSaltLengthAuto
-				if opts[0].SaltLength != 0 {
-					saltLen = opts[0].SaltLength
+				if opts.SaltLength != 0 {
+					saltLen = opts.SaltLength
 				}
 				return VerifyPSS(k, hash, digest, sig, &rsa.PSSOptions{SaltLength: saltLen, Hash: hash})
+			default:
+				// An explicitly supplied options value must not silently fall back to
+				// dual verification: callers pass options to pin a scheme. Requiring a
+				// non-empty Scheme keeps &RSASignatureOptions{} from weakening policy.
+				return false, sentinelf(ErrInvalidParameter, "explicit RSA signature options require scheme %q or %q", RSASchemePSS, RSASchemePKCS1v15)
 			}
 		}
-		// Dual verification: attempt PSS first, fallback to PKCS#1 v1.5
+		// Dual verification: attempt PSS first, fall back to PKCS#1 v1.5 only on a
+		// clean signature mismatch. Configuration errors (weak key, unavailable hash)
+		// must not be silently converted into a scheme fallback.
 		valid, err := VerifyPSS(k, hash, digest, sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: hash})
-		if err == nil && valid {
+		if err != nil {
+			return false, err
+		}
+		if valid {
 			return true, nil
 		}
 		return VerifyPKCS1v15(k, hash, digest, sig)
 	case *ecdsa.PublicKey:
+		if err := rejectRSAOptions(opts); err != nil {
+			return false, err
+		}
+		if len(digest) != hash.Size() {
+			return false, sentinelf(ErrInvalidParameter, "ECDSA digest length %d does not match %s size %d", len(digest), hash, hash.Size())
+		}
 		return VerifyECDSA(k, digest, sig)
 	case ed25519.PublicKey:
-		if len(k) != ed25519.PublicKeySize {
-			return false, errors.Errorf("invalid Ed25519 public key length: %d bytes (expected %d)", len(k), ed25519.PublicKeySize)
+		if err := rejectRSAOptions(opts); err != nil {
+			return false, err
 		}
-		return VerifyEd25519(k, digest, sig), nil
+		return VerifyEd25519(k, digest, sig)
 	default:
-		return false, errors.Errorf("unsupported public key type for verification: %T", pub)
+		if err := rejectRSAOptions(opts); err != nil {
+			return false, err
+		}
+		return false, sentinelf(ErrUnsupportedAlgorithm, "unsupported public key type for verification: %T", pub)
 	}
 }
 
 // VerifyMessageSignature hashes the message and verifies the digital signature against pub.
 // Optional RSASignatureOptions can be supplied for RSA public keys.
-func VerifyMessageSignature(pub crypto.PublicKey, hash crypto.Hash, message, sig []byte, opts ...*RSASignatureOptions) (bool, error) {
+func VerifyMessageSignature(pub crypto.PublicKey, hash crypto.Hash, message, sig []byte, opts *RSASignatureOptions) (bool, error) {
 	if pub == nil {
-		return false, errors.New("public key cannot be nil")
+		return false, sentinelf(ErrInvalidParameter, "public key cannot be nil")
 	}
 
 	if _, ok := pub.(ed25519.PublicKey); ok {
-		return VerifySignature(pub, crypto.Hash(0), message, sig, opts...)
+		return VerifySignature(pub, crypto.Hash(0), message, sig, opts)
 	}
 
-	if !hash.Available() {
-		return false, errors.Errorf("requested hash algorithm %s is not available", hash.String())
+	if err := ValidateSignatureHash(hash); err != nil {
+		return false, err
 	}
 	h := hash.New()
 	h.Write(message)
 	digest := h.Sum(nil)
 
-	return VerifySignature(pub, hash, digest, sig, opts...)
+	return VerifySignature(pub, hash, digest, sig, opts)
 }
 
 // SignString computes a digital signature over a data string and returns a base64-encoded signature.
 // Optional RSASignatureOptions can be supplied for RSA private keys.
-func SignString(priv crypto.PrivateKey, hash crypto.Hash, data string, opts ...*RSASignatureOptions) (string, error) {
-	sig, err := SignMessage(priv, hash, []byte(data), opts...)
+func SignString(priv crypto.PrivateKey, hash crypto.Hash, data string, opts *RSASignatureOptions) (string, error) {
+	sig, err := SignMessage(priv, hash, []byte(data), opts)
 	if err != nil {
 		return "", err
 	}
@@ -563,15 +774,12 @@ func SignString(priv crypto.PrivateKey, hash crypto.Hash, data string, opts ...*
 
 // VerifyStringSignature verifies a base64-encoded digital signature over a data string.
 // Optional RSASignatureOptions can be supplied for RSA public keys.
-func VerifyStringSignature(pub crypto.PublicKey, hash crypto.Hash, data string, sigBase64 string, opts ...*RSASignatureOptions) (bool, error) {
-	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sigBase64))
+func VerifyStringSignature(pub crypto.PublicKey, hash crypto.Hash, data string, sigBase64 string, opts *RSASignatureOptions) (bool, error) {
+	sigBytes, err := DecodeBase64(sigBase64)
 	if err != nil {
-		sigBytes, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(sigBase64))
-		if err != nil {
-			return false, errors.WrapIf(err, "failed to decode base64 signature")
-		}
+		return false, wrapIf(err, "failed to decode base64 signature")
 	}
-	return VerifyMessageSignature(pub, hash, []byte(data), sigBytes, opts...)
+	return VerifyMessageSignature(pub, hash, []byte(data), sigBytes, opts)
 }
 
 // validateOAEPHashID rejects weak or unsupported RSA-OAEP hashes.
@@ -581,11 +789,11 @@ func validateOAEPHashID(id crypto.Hash) error {
 	switch id {
 	case crypto.SHA224, crypto.SHA256, crypto.SHA384, crypto.SHA512, crypto.SHA512_224, crypto.SHA512_256:
 		if !id.Available() {
-			return errors.Errorf("RSA-OAEP hash %s is not available", id)
+			return sentinelf(ErrUnsupportedAlgorithm, "RSA-OAEP hash %s is not available", id)
 		}
 		return nil
 	default:
-		return errors.Errorf("weak or unsupported RSA-OAEP hash %s: use SHA-224 or stronger", id)
+		return sentinelf(ErrUnsupportedAlgorithm, "weak or unsupported RSA-OAEP hash %s: use SHA-224 or stronger", id)
 	}
 }
 
@@ -595,7 +803,10 @@ func validateOAEPHashID(id crypto.Hash) error {
 // Only SHA-224 or stronger hashes are accepted.
 func EncryptOAEPWithHash(pub *rsa.PublicKey, hashID crypto.Hash, plaintext, label []byte) ([]byte, error) {
 	if pub == nil {
-		return nil, errors.New("RSA public key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "RSA public key cannot be nil")
+	}
+	if err := ValidateRSAKeySize(pub); err != nil {
+		return nil, err
 	}
 	if err := validateOAEPHashID(hashID); err != nil {
 		return nil, err
@@ -603,12 +814,12 @@ func EncryptOAEPWithHash(pub *rsa.PublicKey, hashID crypto.Hash, plaintext, labe
 	h := hashID.New()
 	maxPlaintext := pub.Size() - 2*h.Size() - 2
 	if len(plaintext) > maxPlaintext {
-		return nil, errors.Errorf("plaintext size %d exceeds RSA-OAEP maximum allowable %d bytes for key size %d bits and hash size %d bytes",
+		return nil, sentinelf(ErrInvalidParameter, "plaintext size %d exceeds RSA-OAEP maximum allowable %d bytes for key size %d bits and hash size %d bytes",
 			len(plaintext), maxPlaintext, pub.N.BitLen(), h.Size())
 	}
 	ciphertext, err := rsa.EncryptOAEP(h, rand.Reader, pub, plaintext, label)
 	if err != nil {
-		return nil, errors.WrapIf(err, "RSA-OAEP encryption failed")
+		return nil, wrapIf(err, "RSA-OAEP encryption failed")
 	}
 	return ciphertext, nil
 }
@@ -616,45 +827,51 @@ func EncryptOAEPWithHash(pub *rsa.PublicKey, hashID crypto.Hash, plaintext, labe
 // DecryptOAEPWithHash decrypts ciphertext using RSA-OAEP (RFC 8017 / PKCS#1 v2.2) with an explicit
 // crypto.Hash and label. priv can be *rsa.PrivateKey or any crypto.Decrypter (e.g. cloud KMS, HSM,
 // or Vault); for crypto.Decrypter the hash is forwarded via *rsa.OAEPOptions, never inferred.
-// Only SHA-224 or stronger hashes are accepted.
+// The minimum RSA key size is enforced for *rsa.PrivateKey and for any crypto.Decrypter whose
+// Public() returns an *rsa.PublicKey; other remote-key implementations must enforce the key size
+// in their KMS policy. Only SHA-224 or stronger hashes are accepted.
 func DecryptOAEPWithHash(priv crypto.PrivateKey, hashID crypto.Hash, ciphertext, label []byte) ([]byte, error) {
 	if priv == nil {
-		return nil, errors.New("private key cannot be nil")
+		return nil, sentinelf(ErrInvalidParameter, "private key cannot be nil")
 	}
 	if err := validateOAEPHashID(hashID); err != nil {
 		return nil, err
 	}
 	switch k := priv.(type) {
 	case *rsa.PrivateKey:
+		if err := ValidateRSAKeySize(&k.PublicKey); err != nil {
+			return nil, err
+		}
 		plaintext, err := rsa.DecryptOAEP(hashID.New(), rand.Reader, k, ciphertext, label)
 		if err != nil {
-			return nil, errors.WrapIf(err, "RSA-OAEP decryption failed")
+			return nil, wrapIf(err, "RSA-OAEP decryption failed")
 		}
 		return plaintext, nil
 	default:
 		if decrypter, ok := priv.(crypto.Decrypter); ok {
+			if rsaPublic, ok := decrypter.Public().(*rsa.PublicKey); ok {
+				if err := ValidateRSAKeySize(rsaPublic); err != nil {
+					return nil, err
+				}
+			}
 			opts := &rsa.OAEPOptions{
 				Hash:  hashID,
 				Label: label,
 			}
 			plaintext, err := decrypter.Decrypt(rand.Reader, ciphertext, opts)
 			if err != nil {
-				return nil, errors.WrapIf(err, "crypto.Decrypter RSA-OAEP decryption failed")
+				return nil, wrapIf(err, "crypto.Decrypter RSA-OAEP decryption failed")
 			}
 			return plaintext, nil
 		}
-		return nil, errors.Errorf("unsupported private key type for RSA-OAEP decryption: %T", priv)
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported private key type for RSA-OAEP decryption: %T", priv)
 	}
 }
 
 // EncryptOAEPString encrypts a plaintext string using RSA-OAEP (SHA-256) and returns standard Base64-encoded ciphertext.
 // An optional label can be provided.
-func EncryptOAEPString(pub *rsa.PublicKey, plaintext string, label ...[]byte) (string, error) {
-	var l []byte
-	if len(label) > 0 {
-		l = label[0]
-	}
-	ciphertext, err := EncryptOAEPWithHash(pub, crypto.SHA256, []byte(plaintext), l)
+func EncryptOAEPString(pub *rsa.PublicKey, plaintext string, label []byte) (string, error) {
+	ciphertext, err := EncryptOAEPWithHash(pub, crypto.SHA256, []byte(plaintext), label)
 	if err != nil {
 		return "", err
 	}
@@ -663,19 +880,12 @@ func EncryptOAEPString(pub *rsa.PublicKey, plaintext string, label ...[]byte) (s
 
 // DecryptOAEPString decodes a Base64-encoded ciphertext and decrypts it using RSA-OAEP (SHA-256).
 // priv can be *rsa.PrivateKey or any crypto.Decrypter. An optional label can be provided.
-func DecryptOAEPString(priv crypto.PrivateKey, ciphertextBase64 string, label ...[]byte) (string, error) {
-	var l []byte
-	if len(label) > 0 {
-		l = label[0]
-	}
-	rawCiphertext, err := base64.StdEncoding.DecodeString(strings.TrimSpace(ciphertextBase64))
+func DecryptOAEPString(priv crypto.PrivateKey, ciphertextBase64 string, label []byte) (string, error) {
+	rawCiphertext, err := DecodeBase64(ciphertextBase64)
 	if err != nil {
-		rawCiphertext, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(ciphertextBase64))
-		if err != nil {
-			return "", errors.WrapIf(err, "failed to decode base64 ciphertext")
-		}
+		return "", wrapIf(err, "failed to decode base64 ciphertext")
 	}
-	plaintext, err := DecryptOAEPWithHash(priv, crypto.SHA256, rawCiphertext, l)
+	plaintext, err := DecryptOAEPWithHash(priv, crypto.SHA256, rawCiphertext, label)
 	if err != nil {
 		return "", err
 	}

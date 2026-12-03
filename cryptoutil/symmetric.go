@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"io"
 
-	"emperror.dev/errors"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -50,12 +49,12 @@ func NewAESGCMCipher(key []byte) (*AESGCMCipher, error) {
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to create AES cipher")
+		return nil, wrapIf(err, "failed to create AES cipher")
 	}
 
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to create GCM AEAD")
+		return nil, wrapIf(err, "failed to create GCM AEAD")
 	}
 
 	return &AESGCMCipher{
@@ -74,7 +73,7 @@ func (a *AESGCMCipher) Encrypt(plaintext []byte) ([]byte, error) {
 func (a *AESGCMCipher) EncryptWithAAD(plaintext, aad []byte) ([]byte, error) {
 	nonce := make([]byte, a.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, errors.WrapIf(err, "failed to generate random nonce")
+		return nil, wrapIf(err, "failed to generate random nonce")
 	}
 	return a.aead.Seal(nonce, nonce, plaintext, aad), nil
 }
@@ -89,7 +88,7 @@ func (a *AESGCMCipher) DecryptWithAAD(ciphertext, aad []byte) ([]byte, error) {
 	nonceSize := a.aead.NonceSize()
 	minLen := nonceSize + a.aead.Overhead()
 	if len(ciphertext) < minLen {
-		return nil, errors.Errorf("ciphertext too short for AES-GCM: got %d bytes, minimum is %d", len(ciphertext), minLen)
+		return nil, sentinelf(ErrInvalidCiphertext, "ciphertext too short for AES-GCM: got %d bytes, minimum is %d", len(ciphertext), minLen)
 	}
 
 	nonce := ciphertext[:nonceSize]
@@ -97,7 +96,7 @@ func (a *AESGCMCipher) DecryptWithAAD(ciphertext, aad []byte) ([]byte, error) {
 
 	plainBytes, err := a.aead.Open(nil, nonce, encryptedData, aad)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to decrypt or authenticate GCM")
+		return nil, wrapIf(err, "failed to decrypt or authenticate GCM")
 	}
 
 	return plainBytes, nil
@@ -116,7 +115,7 @@ func (a *AESGCMCipher) EncryptString(plaintext string) (string, error) {
 func (a *AESGCMCipher) DecryptString(ciphertext string) (string, error) {
 	cipherBytes, err := base64.StdEncoding.DecodeString(ciphertext)
 	if err != nil {
-		return "", errors.WrapIf(err, "failed to decode base64 for AES-GCM decryption")
+		return "", wrapIf(err, "failed to decode base64 for AES-GCM decryption")
 	}
 	plainBytes, err := a.Decrypt(cipherBytes)
 	if err != nil {
@@ -135,8 +134,10 @@ func (a *AESGCMCipher) DecryptString(ciphertext string) (string, error) {
 //     Standard AES-GCM and ChaCha20 employ 96-bit (12-byte) nonces. Under random generation,
 //     birthday-bound collisions become non-negligible around 2^32 invocations, demanding strict
 //     message caps or stateful counters (NIST SP 800-38D).
-//     In contrast, XChaCha20-Poly1305's 192-bit nonce allows truly stateless, random nonce generation
-//     with negligible collision probability (~2^-96 even after 2^64 encryptions under the same key).
+//     In contrast, XChaCha20-Poly1305's 192-bit nonce allows stateless, random nonce generation
+//     with negligible collision probability: the first collision becomes likely around 2^96
+//     invocations (birthday bound q^2 / 2^193), so at 2^64 encryptions under one key the risk is
+//     about 2^-65, not 2^-96.
 //  2. Constant-Time by Construction:
 //     ChaCha20 uses simple Add-Rotate-XOR (ARX) operations that execute in constant time across
 //     all CPU architectures, making it inherently immune to software AES cache-timing side-channel attacks.
@@ -158,7 +159,7 @@ func NewXChaCha20Poly1305Cipher(key []byte) (*XChaCha20Poly1305Cipher, error) {
 
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to create XChaCha20-Poly1305 cipher")
+		return nil, wrapIf(err, "failed to create XChaCha20-Poly1305 cipher")
 	}
 
 	return &XChaCha20Poly1305Cipher{
@@ -182,7 +183,7 @@ func (c *XChaCha20Poly1305Cipher) Encrypt(plaintext []byte) ([]byte, error) {
 func (c *XChaCha20Poly1305Cipher) EncryptWithAAD(plaintext, aad []byte) ([]byte, error) {
 	nonce := make([]byte, c.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, errors.WrapIf(err, "failed to generate random nonce")
+		return nil, wrapIf(err, "failed to generate random nonce")
 	}
 	return c.aead.Seal(nonce, nonce, plaintext, aad), nil
 }
@@ -197,7 +198,7 @@ func (c *XChaCha20Poly1305Cipher) DecryptWithAAD(ciphertext, aad []byte) ([]byte
 	nonceSize := c.aead.NonceSize()
 	minLen := nonceSize + c.aead.Overhead()
 	if len(ciphertext) < minLen {
-		return nil, errors.Errorf("ciphertext too short for XChaCha20-Poly1305: got %d bytes, minimum is %d", len(ciphertext), minLen)
+		return nil, sentinelf(ErrInvalidCiphertext, "ciphertext too short for XChaCha20-Poly1305: got %d bytes, minimum is %d", len(ciphertext), minLen)
 	}
 
 	nonce := ciphertext[:nonceSize]
@@ -205,7 +206,7 @@ func (c *XChaCha20Poly1305Cipher) DecryptWithAAD(ciphertext, aad []byte) ([]byte
 
 	plainBytes, err := c.aead.Open(nil, nonce, encryptedData, aad)
 	if err != nil {
-		return nil, errors.WrapIf(err, "failed to decrypt or authenticate XChaCha20-Poly1305")
+		return nil, wrapIf(err, "failed to decrypt or authenticate XChaCha20-Poly1305")
 	}
 
 	return plainBytes, nil
@@ -224,7 +225,7 @@ func (c *XChaCha20Poly1305Cipher) EncryptString(plaintext string) (string, error
 func (c *XChaCha20Poly1305Cipher) DecryptString(ciphertext string) (string, error) {
 	cipherBytes, err := base64.StdEncoding.DecodeString(ciphertext)
 	if err != nil {
-		return "", errors.WrapIf(err, "failed to decode base64 for XChaCha20-Poly1305 decryption")
+		return "", wrapIf(err, "failed to decode base64 for XChaCha20-Poly1305 decryption")
 	}
 	plainBytes, err := c.Decrypt(cipherBytes)
 	if err != nil {

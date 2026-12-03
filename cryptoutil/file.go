@@ -1,51 +1,51 @@
 package cryptoutil
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
-
-	"emperror.dev/errors"
+	"runtime"
+	"sync"
 )
 
 const (
-	// FileChunkSize defines the chunk size (64 KiB) for streaming file encryption.
+	// FileChunkSize defines the plaintext chunk size (64 KiB) for streaming file encryption.
 	FileChunkSize = 64 * 1024
 	// FileMagic represents the 4-byte header identifier for Grain encrypted files.
 	FileMagic = "GRNC"
-	// FileVersionV1 represents legacy single-key AES-GCM streaming format (17-byte header).
-	FileVersionV1 byte = 0x01
-	// FileVersionV2 represents HKDF-SHA256 derived per-file ephemeral subkey format (33-byte header).
-	FileVersionV2 byte = 0x02
-	// FileVersion represents the current default format version byte (FileVersionV2).
-	FileVersion byte = FileVersionV2
+	// FileVersion is the only supported on-disk format version byte. The file format is
+	// versioned explicitly so future revisions can reject or migrate unknown layouts.
+	FileVersion byte = 0x01
 
 	// FileSaltLen is the salt length (16 bytes / 128 bits) used for per-file HKDF key derivation.
 	FileSaltLen = 16
 	// FileBaseNonceLen is the base nonce length (12 bytes / 96 bits) used for stream chunk nonces.
 	FileBaseNonceLen = 12
+	// FileKeyIDLen is the fixed key-identifier length stored in every stream header.
+	FileKeyIDLen = 16
 
-	// FileHeaderSizeV1 is the header length for V1 streams (4B Magic + 1B Version + 12B Nonce).
-	FileHeaderSizeV1 = 17
-	// FileHeaderSizeV2 is the header length for V2 streams (4B Magic + 1B Version + 16B Salt + 12B Nonce).
-	FileHeaderSizeV2 = 33
-	// FileHeaderSize is the default header size for newly created streams.
-	FileHeaderSize = FileHeaderSizeV2
+	// FileHeaderSize is the total stream header length:
+	// Magic (4B) | Version (1B) | Flags (1B) | KeyID (16B) | HKDF salt (16B) | Base nonce (12B).
+	FileHeaderSize = 4 + 1 + 1 + FileKeyIDLen + FileSaltLen + FileBaseNonceLen
 
-	// fileEncryptionV2Info is the HKDF info context string for deriving V2 file keys.
-	fileEncryptionV2Info = "grain-file-encryption-v2"
+	// fileEncryptionInfo is the HKDF info string used to derive the per-file subkey.
+	fileEncryptionInfo = "grain-file-encryption-v1"
+	// fileKeyIDInfo domain-separates key identifiers from other uses of the same key material.
+	fileKeyIDInfo = "grain-file-key-id-v1"
+
+	fileHeaderFlagsOffset = 5
+	fileHeaderKeyIDOffset = 6
+	fileHeaderSaltOffset  = fileHeaderKeyIDOffset + FileKeyIDLen
+	fileHeaderNonceOffset = fileHeaderSaltOffset + FileSaltLen
 )
-
-// BlockProvider provides access to an underlying AES block cipher.
-type BlockProvider interface {
-	Block() cipher.Block
-}
 
 // StreamEncryptor defines streaming encryption across io.Reader and io.Writer.
 type StreamEncryptor interface {
@@ -58,7 +58,7 @@ type StreamEncryptor interface {
 	// If the stream is truncated, tampered with midway, or aborted via context cancellation, all chunks
 	// verified up to that point WILL remain written in dst. Callers writing to non-rollback destinations
 	// (such as external network sockets or existing files) must be prepared to handle partial plaintext
-	// or use a transactional wrapper. For file operations, always prefer FileEncryptor.DecryptFile,
+	// or use a transactional wrapper. For file operations, always prefer AESFileEncryptor.DecryptFile,
 	// which guarantees atomic rollback on any failure.
 	DecryptStream(ctx context.Context, src io.Reader, dst io.Writer) error
 }
@@ -70,88 +70,136 @@ type FileEncryptor interface {
 }
 
 // AESFileEncryptor implements authenticated streaming encryption for files using AES-GCM chunking.
-// In FileVersionV2 (default), it generates a unique salt per file/stream and derives an isolated 256-bit
-// subkey via HKDF-SHA256, eliminating AES-GCM multi-file nonce collision risks under a single master key.
+//
+// Every stream gets a fresh 16-byte salt, derives an isolated 256-bit file key via HKDF-SHA256 from the
+// master key, and authenticates the complete 50-byte stream header (magic, version, flags, key ID, salt,
+// base nonce) as the AAD prefix of every chunk. That authenticates the header against substitution and
+// downgrade, and binds each chunk to its position (big-endian chunk index) and to the final-chunk flag.
+// Chunks are additionally bound to optional caller-supplied associated data via EncryptStreamWithAAD /
+// EncryptFileWithAAD.
+//
+// Key IDs & Rotation:
+// A stream header carries a fixed 16-byte key identifier. Use SetKeyID to write one (for example
+// DeriveKeyID(masterKey)) and SetExpectedKeyID to make decryption reject streams written under a
+// different key or key version with ErrKeyIDMismatch. Key IDs are opaque equality tags, not secrets;
+// they enable multi-key keyrings and staged rotation without trial decryption.
 //
 // Concurrency & Copying Notice:
-// An AESFileEncryptor holds mutable state (master key, AEAD, configured version). It must not be copied
-// after first use, and SetVersion/Zero must not be called concurrently with EncryptStream/DecryptStream.
-// Create one encryptor per goroutine, or construct it before sharing read-only access.
+// An AESFileEncryptor holds mutable state (master key, key IDs). It must not be copied after first use.
+// SetKeyID, SetExpectedKeyID, and Zero synchronize with EncryptStream/DecryptStream through mu: Zero
+// waits for in-flight streams to return before clearing key material. Streaming methods take RLock, so
+// multiple streams may run concurrently on the same encryptor.
 //
 // AES-GCM Usage Limit:
-// NIST SP 800-38D limits the plaintext processed under a single AES-GCM key. Version V2 derives a fresh
-// file key for every stream, so each file must stay below ~64 GiB. Version V1 reuses the caller-supplied
-// AEAD key across all streams; keep any such key's cumulative processed data within that limit.
+// A fresh file key is derived for every stream, so each file's chunk count must stay below 2^32
+// (about 256 TiB at 64 KiB per chunk) to respect the 2^32-invocation limit that NIST SP 800-38D
+// sets for 96-bit nonces under a single key. The per-stream key also isolates files from one
+// another; rotate the master key according to its own volume/retention policy.
 type AESFileEncryptor struct {
+	mu sync.RWMutex
+
 	masterKey []byte
-	aead      cipher.AEAD
-	version   byte
+
+	// keyID is written into streams created by this encryptor. It defaults to DeriveKeyID(masterKey).
+	keyID [FileKeyIDLen]byte
+
+	// checkKeyID requires decrypted streams to carry expectedKeyID.
+	checkKeyID    bool
+	expectedKeyID [FileKeyIDLen]byte
 }
 
-// NewAESFileEncryptor creates an AESFileEncryptor.
-// target may be a []byte key (16, 24, or 32 bytes) or a cipher implementing BlockProvider.
-func NewAESFileEncryptor(target any) (*AESFileEncryptor, error) {
-	switch v := target.(type) {
-	case []byte:
-		if err := ValidateKeySize(v, "aes"); err != nil {
-			return nil, err
-		}
-		block, err := aes.NewCipher(v)
-		if err != nil {
-			return nil, errors.WrapIf(err, "failed to create AES cipher from key")
-		}
-		aead, err := cipher.NewGCM(block)
-		if err != nil {
-			return nil, errors.WrapIf(err, "failed to create GCM AEAD")
-		}
-		masterKey := append([]byte(nil), v...)
-		return &AESFileEncryptor{
-			masterKey: masterKey,
-			aead:      aead,
-			version:   FileVersionV2,
-		}, nil
-	case BlockProvider:
-		aead, err := cipher.NewGCM(v.Block())
-		if err != nil {
-			return nil, errors.WrapIf(err, "failed to create GCM AEAD from block cipher")
-		}
-		return &AESFileEncryptor{
-			aead:    aead,
-			version: FileVersionV1, // BlockProvider does not expose raw key material, so fall back to V1
-		}, nil
-	default:
-		return nil, errors.New("target must be a []byte key or a cipher supporting BlockProvider")
+// Compile-time checks that AESFileEncryptor satisfies the exported interfaces.
+var (
+	_ StreamEncryptor = (*AESFileEncryptor)(nil)
+	_ FileEncryptor   = (*AESFileEncryptor)(nil)
+)
+
+// NewAESFileEncryptor creates an AESFileEncryptor from a raw AES key.
+// key must be 16, 24, or 32 bytes; 32-byte keys (AES-256) are recommended.
+// The key is copied, so the caller may wipe its buffer with ZeroBytes immediately.
+func NewAESFileEncryptor(key []byte) (*AESFileEncryptor, error) {
+	if err := ValidateKeySize(key, "aes"); err != nil {
+		return nil, err
 	}
+	fe := &AESFileEncryptor{masterKey: append([]byte(nil), key...)}
+	copy(fe.keyID[:], DeriveKeyID(fe.masterKey))
+	return fe, nil
 }
 
-// NewFileEncryptor creates an AESFileEncryptor with a raw key.
-func NewFileEncryptor(key []byte) (*AESFileEncryptor, error) {
-	return NewAESFileEncryptor(key)
+// DeriveKeyID returns a stable 16-byte key identifier for key material, suitable for SetKeyID and
+// SetExpectedKeyID. It is the truncated SHA-256 of a domain-separated representation of keyMaterial,
+// so equal keys yield equal IDs and the ID reveals no information about the key beyond that equality.
+// The returned slice is always FileKeyIDLen bytes (all zero for empty input).
+func DeriveKeyID(keyMaterial []byte) []byte {
+	id := make([]byte, FileKeyIDLen)
+	if len(keyMaterial) == 0 {
+		return id
+	}
+	h := sha256.New()
+	h.Write([]byte(fileKeyIDInfo))
+	h.Write([]byte{0})
+	h.Write(keyMaterial)
+	sum := h.Sum(nil)
+	return append(id[:0], sum[:FileKeyIDLen]...)
 }
 
-// SetVersion configures the format version for subsequent stream encryptions (FileVersionV1 or FileVersionV2).
-// It must be called before the first EncryptStream call and must not run concurrently with encrypt/decrypt.
-func (fe *AESFileEncryptor) SetVersion(v byte) error {
-	if v != FileVersionV1 && v != FileVersionV2 {
-		return errors.Errorf("unsupported file version: %d", v)
+// SetKeyID configures the key identifier written into new streams. id must be empty (clear the key ID)
+// or exactly FileKeyIDLen bytes. The identifier is stored in the header and authenticated, so it cannot
+// be altered without failing chunk authentication.
+func (fe *AESFileEncryptor) SetKeyID(id []byte) error {
+	if len(id) != 0 && len(id) != FileKeyIDLen {
+		return sentinelf(ErrInvalidParameter, "file key ID must be empty or %d bytes, got %d", FileKeyIDLen, len(id))
 	}
-	if v == FileVersionV2 && len(fe.masterKey) == 0 {
-		return errors.New("cannot set version 2: master key not available")
+	fe.mu.Lock()
+	defer fe.mu.Unlock()
+	fe.keyID = [FileKeyIDLen]byte{}
+	if len(id) == 0 {
+		if len(fe.masterKey) > 0 {
+			copy(fe.keyID[:], DeriveKeyID(fe.masterKey))
+		}
+		return nil
 	}
-	fe.version = v
+	copy(fe.keyID[:], id)
 	return nil
 }
 
-// Zero sanitizes the stored master key and V1 AEAD memory with ZeroBytes.
-// After Zero the encryptor cannot encrypt or decrypt anything, including V1 streams:
-// clearing the AEAD is what makes Zero meaningful for BlockProvider-based (V1) encryptors,
-// which hold no raw key material of their own.
+// SetExpectedKeyID configures the key identifier that decryption requires. id must be empty (accept any
+// key ID) or exactly FileKeyIDLen bytes. When set, DecryptStream/DecryptFile reject streams whose header
+// key ID differs with ErrKeyIDMismatch, before deriving a file key.
+func (fe *AESFileEncryptor) SetExpectedKeyID(id []byte) error {
+	if len(id) != 0 && len(id) != FileKeyIDLen {
+		return sentinelf(ErrInvalidParameter, "expected file key ID must be empty or %d bytes, got %d", FileKeyIDLen, len(id))
+	}
+	fe.mu.Lock()
+	defer fe.mu.Unlock()
+	fe.checkKeyID = len(id) != 0
+	fe.expectedKeyID = [FileKeyIDLen]byte{}
+	copy(fe.expectedKeyID[:], id)
+	return nil
+}
+
+// KeyID returns a copy of the key identifier written into new streams (all zero when unset).
+func (fe *AESFileEncryptor) KeyID() []byte {
+	fe.mu.RLock()
+	defer fe.mu.RUnlock()
+	return append([]byte(nil), fe.keyID[:]...)
+}
+
+// Zero sanitizes the stored master key and makes the encryptor unusable for encryption and decryption.
+// Zero waits for all in-flight EncryptStream/DecryptStream calls to complete. Configured key IDs are
+// retained: they are public routing tags, not key material.
+//
+// Wiping is best-effort: it clears the []byte buffers this value owns, but cannot reach AES key
+// schedules already expanded inside cipher.AEAD, intermediate copies made by callers, or immutable
+// strings. Keep secrets in []byte and wipe them as soon as the operation completes.
 func (fe *AESFileEncryptor) Zero() {
+	fe.mu.Lock()
+	defer fe.mu.Unlock()
+
 	if fe.masterKey != nil {
 		ZeroBytes(fe.masterKey)
 		fe.masterKey = nil
 	}
-	fe.aead = nil
 }
 
 // computeChunkNonceInto populates dst (minimum 12 bytes) with the derived nonce for chunkIndex.
@@ -164,105 +212,125 @@ func computeChunkNonceInto(dst, baseNonce []byte, chunkIndex uint64) {
 	}
 }
 
-// computeChunkAADInto populates dst (minimum 9 bytes) with the STREAM AAD for chunkIndex and isLast flag.
-func computeChunkAADInto(dst []byte, chunkIndex uint64, isLast byte) {
-	binary.BigEndian.PutUint64(dst[:8], chunkIndex)
-	dst[8] = isLast
+// computeChunkAADInto populates dst (minimum len(headerPrefix)+len(contextAAD)+9 bytes) with the STREAM
+// AAD: the authenticated stream header, caller-supplied contextAAD (may be nil), the big-endian chunk
+// index, and the final-chunk flag. Binding the header prevents version, key ID, salt, or base-nonce
+// substitution; the optional context binds the stream to application data.
+func computeChunkAADInto(dst, headerPrefix, contextAAD []byte, chunkIndex uint64, isLast byte) {
+	n := copy(dst, headerPrefix)
+	n += copy(dst[n:], contextAAD)
+	binary.BigEndian.PutUint64(dst[n:n+8], chunkIndex)
+	dst[n+8] = isLast
+}
+
+// writeFull writes p unless the writer accepts fewer than len(p) bytes, in which case it reports
+// io.ErrShortWrite. io.Writer implementations are allowed to return a short count with a nil error;
+// every framing write must treat that as a failure or the stream would be silently truncated.
+func writeFull(w io.Writer, p []byte) error {
+	n, err := w.Write(p)
+	if err != nil {
+		return err
+	}
+	if n != len(p) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 // EncryptStream streams and encrypts data from src to dst in authenticated 64 KiB chunks.
-// In FileVersionV2 (default), it derives an ephemeral 256-bit subkey via HKDF-SHA256 from a fresh 16-byte random salt.
-// It uses pre-allocated buffers inside the stream context to achieve zero per-chunk heap allocations.
+// It generates a fresh salt and base nonce, derives an ephemeral 256-bit file key via HKDF-SHA256, and
+// authenticates the stream header together with every chunk. It uses pre-allocated buffers inside the
+// stream context to achieve zero per-chunk heap allocations.
 func (fe *AESFileEncryptor) EncryptStream(ctx context.Context, src io.Reader, dst io.Writer) error {
+	return fe.EncryptStreamWithAAD(ctx, src, dst, nil)
+}
+
+// EncryptStreamWithAAD is EncryptStream with caller-supplied associated data. contextAAD is authenticated
+// as part of every chunk's AAD but is not stored in the stream: the same bytes must be supplied to
+// DecryptStreamWithAAD. Bind a stream to application context (destination path, file ID, record version)
+// so that whole-file substitution and rollback under one shared master key fail authentication. Pass nil
+// to produce a stream identical to EncryptStream (the zero per-chunk allocation fast path).
+func (fe *AESFileEncryptor) EncryptStreamWithAAD(ctx context.Context, src io.Reader, dst io.Writer, contextAAD []byte) error {
+	return fe.encryptStream(ctx, src, dst, contextAAD, rand.Reader)
+}
+
+// encryptStream implements EncryptStreamWithAAD with an injectable random source, which is used by the
+// known-answer tests to produce deterministic headers. Production callers always pass crypto/rand.Reader.
+func (fe *AESFileEncryptor) encryptStream(ctx context.Context, src io.Reader, dst io.Writer, contextAAD []byte, random io.Reader) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 
-	targetVersion := fe.version
-	if targetVersion == 0 {
-		if len(fe.masterKey) > 0 {
-			targetVersion = FileVersionV2
-		} else {
-			targetVersion = FileVersionV1
-		}
+	fe.mu.RLock()
+	defer fe.mu.RUnlock()
+
+	if len(fe.masterKey) == 0 {
+		return sentinelf(ErrInvalidKey, "file encryption requires a master key (encryptor has been zeroed)")
 	}
 
-	var (
-		activeAEAD cipher.AEAD
-		baseNonce  = make([]byte, FileBaseNonceLen)
-		header     []byte
-	)
-
-	if _, err := io.ReadFull(rand.Reader, baseNonce); err != nil {
-		return errors.WrapIf(err, "failed to generate base nonce")
+	salt := make([]byte, FileSaltLen)
+	if _, err := io.ReadFull(random, salt); err != nil {
+		return wrapIf(err, "failed to generate HKDF salt")
+	}
+	baseNonce := make([]byte, FileBaseNonceLen)
+	if _, err := io.ReadFull(random, baseNonce); err != nil {
+		return wrapIf(err, "failed to generate base nonce")
 	}
 
-	if targetVersion == FileVersionV2 {
-		if len(fe.masterKey) == 0 {
-			return errors.New("master key required for file encryption version 2")
-		}
-
-		salt := make([]byte, FileSaltLen)
-		if _, err := io.ReadFull(rand.Reader, salt); err != nil {
-			return errors.WrapIf(err, "failed to generate HKDF salt")
-		}
-
-		// Derive 32B fileKey via HKDF-SHA256
-		fileKey, err := HKDFSHA256(fe.masterKey, salt, []byte(fileEncryptionV2Info), 32)
-		if err != nil {
-			return errors.WrapIf(err, "failed to derive file subkey via HKDF")
-		}
-
-		block, err := aes.NewCipher(fileKey)
-		ZeroBytes(fileKey) // Zero derived fileKey immediately after initializing block cipher
-		if err != nil {
-			return errors.WrapIf(err, "failed to create AES cipher from derived file key")
-		}
-
-		derivedAEAD, err := cipher.NewGCM(block)
-		if err != nil {
-			return errors.WrapIf(err, "failed to create GCM AEAD from derived file key")
-		}
-		activeAEAD = derivedAEAD
-
-		// Header V2: Magic (4B) + Version (1B) + Salt (16B) + BaseNonce (12B) = 33B
-		header = make([]byte, FileHeaderSizeV2)
-		copy(header[:4], FileMagic)
-		header[4] = FileVersionV2
-		copy(header[5:21], salt)
-		copy(header[21:33], baseNonce)
-	} else {
-		// Header V1: Magic (4B) + Version (1B) + BaseNonce (12B) = 17B
-		if fe.aead == nil {
-			return errors.New("master AEAD cipher required for file encryption version 1")
-		}
-		activeAEAD = fe.aead
-		header = make([]byte, FileHeaderSizeV1)
-		copy(header[:4], FileMagic)
-		header[4] = FileVersionV1
-		copy(header[5:17], baseNonce)
+	fileKey, err := HKDFSHA256(fe.masterKey, salt, []byte(fileEncryptionInfo), 32)
+	if err != nil {
+		return wrapIf(err, "failed to derive file subkey via HKDF")
+	}
+	block, err := aes.NewCipher(fileKey)
+	ZeroBytes(fileKey) // Zero derived fileKey immediately after initializing the block cipher
+	if err != nil {
+		return wrapIf(err, "failed to create AES cipher from derived file key")
+	}
+	activeAEAD, err := cipher.NewGCM(block)
+	if err != nil {
+		return wrapIf(err, "failed to create GCM AEAD from derived file key")
 	}
 
-	if _, err := dst.Write(header); err != nil {
-		return errors.WrapIf(err, "failed to write stream header")
+	header := make([]byte, FileHeaderSize)
+	copy(header[:4], FileMagic)
+	header[4] = FileVersion
+	// header[fileHeaderFlagsOffset] stays zero (reserved flags).
+	copy(header[fileHeaderKeyIDOffset:fileHeaderSaltOffset], fe.keyID[:])
+	copy(header[fileHeaderSaltOffset:fileHeaderNonceOffset], salt)
+	copy(header[fileHeaderNonceOffset:], baseNonce)
+
+	if err := writeFull(dst, header); err != nil {
+		return wrapIf(err, "failed to write stream header")
 	}
 
 	bufA := make([]byte, FileChunkSize)
 	bufB := make([]byte, FileChunkSize)
+	// The encryption buffers briefly hold plaintext; wipe them when the stream ends (success or error).
+	defer ZeroBytes(bufA)
+	defer ZeroBytes(bufB)
 
 	nA, errA := io.ReadFull(src, bufA)
 	if errA != nil && errA != io.EOF && errA != io.ErrUnexpectedEOF {
-		return errors.WrapIf(errA, "failed to read source stream")
+		return wrapIf(errA, "failed to read source stream")
 	}
 
-	// Reusable stack buffers to avoid per-chunk heap allocations
+	// The header is the AAD prefix of every chunk; contextAAD, when supplied, follows it.
+	aadLen := FileHeaderSize + 9 + len(contextAAD)
+
+	// Reusable stack buffers to avoid per-chunk heap allocations. The stack AAD buffer covers the
+	// nil-context fast path; caller-provided AAD needs a heap slice sized for its own length.
 	var (
 		nonceBuf       [12]byte
-		aadBuf         [9]byte
+		aadBuf         [FileHeaderSize + 9]byte
 		frameHeaderBuf [5]byte
 	)
 	nonce := nonceBuf[:]
-	aad := aadBuf[:]
+	var aad []byte
+	if len(contextAAD) == 0 {
+		aad = aadBuf[:aadLen]
+	} else {
+		aad = make([]byte, aadLen)
+	}
 	frameHeader := frameHeaderBuf[:]
 	encBuf := make([]byte, 0, FileChunkSize+activeAEAD.Overhead())
 
@@ -274,7 +342,7 @@ func (fe *AESFileEncryptor) EncryptStream(ctx context.Context, src io.Reader, ds
 
 		nB, errB := io.ReadFull(src, bufB)
 		if errB != nil && errB != io.EOF && errB != io.ErrUnexpectedEOF {
-			return errors.WrapIf(errB, "failed to read source stream")
+			return wrapIf(errB, "failed to read source stream")
 		}
 
 		isLast := byte(0x00)
@@ -283,7 +351,7 @@ func (fe *AESFileEncryptor) EncryptStream(ctx context.Context, src io.Reader, ds
 		}
 
 		computeChunkNonceInto(nonce, baseNonce, chunkIndex)
-		computeChunkAADInto(aad, chunkIndex, isLast)
+		computeChunkAADInto(aad, header, contextAAD, chunkIndex, isLast)
 
 		// #nosec G407 -- nonce derived from random baseNonce + chunkIndex counter, unique per chunk
 		encryptedChunk := activeAEAD.Seal(encBuf[:0], nonce, bufA[:nA], aad)
@@ -292,16 +360,17 @@ func (fe *AESFileEncryptor) EncryptStream(ctx context.Context, src io.Reader, ds
 		frameHeader[0] = isLast
 
 		l := len(encryptedChunk)
-		if uint64(l) > math.MaxUint32 {
-			return errors.New("encrypted chunk too large")
+		if l > FileChunkSize+activeAEAD.Overhead() {
+			return sentinelf(ErrInvalidParameter, "encrypted chunk too large: %d bytes", l)
 		}
+		// #nosec G115 -- l is bounded by FileChunkSize+AEAD overhead (checked above).
 		binary.BigEndian.PutUint32(frameHeader[1:], uint32(l))
 
-		if _, err := dst.Write(frameHeader); err != nil {
-			return errors.WrapIf(err, "failed to write frame header")
+		if err := writeFull(dst, frameHeader); err != nil {
+			return wrapIf(err, "failed to write frame header")
 		}
-		if _, err := dst.Write(encryptedChunk); err != nil {
-			return errors.WrapIf(err, "failed to write encrypted frame")
+		if err := writeFull(dst, encryptedChunk); err != nil {
+			return wrapIf(err, "failed to write encrypted frame")
 		}
 
 		if isLast == 0x01 {
@@ -317,13 +386,14 @@ func (fe *AESFileEncryptor) EncryptStream(ctx context.Context, src io.Reader, ds
 }
 
 // DecryptStream reads and verifies an authenticated encrypted stream from src and writes plaintext to dst.
-// It automatically detects and supports both FileVersionV1 (legacy master AEAD) and FileVersionV2 (HKDF envelope encryption).
 //
 // Strict Stream Termination:
 // A well-formed stream ends immediately after the final authenticated chunk. DecryptStream requires src
 // to report io.EOF at that point and returns an error if any trailing bytes remain. Callers streaming over
 // long-lived connections must ensure the reader signals EOF after the final chunk (e.g. by framing the
-// ciphertext or closing the connection).
+// ciphertext or closing the connection). Frame headers are validated before authentication: isLast must be
+// 0 or 1, and every non-final chunk must carry exactly FileChunkSize bytes of plaintext (FileChunkSize plus
+// the AEAD overhead on the wire).
 //
 // Security & Partial Data Flush Notice:
 // DecryptStream operates incrementally: as each 64 KiB block passes AEAD authentication, it is immediately
@@ -332,80 +402,76 @@ func (fe *AESFileEncryptor) EncryptStream(ctx context.Context, src io.Reader, ds
 // destinations should buffer plaintext or ensure transactional guarantees.
 // For files, DecryptFile is strongly recommended as it writes to an atomic temporary file and cleans up on failure.
 func (fe *AESFileEncryptor) DecryptStream(ctx context.Context, src io.Reader, dst io.Writer) error {
+	return fe.DecryptStreamWithAAD(ctx, src, dst, nil)
+}
+
+// DecryptStreamWithAAD is DecryptStream with caller-supplied associated data. contextAAD must be exactly
+// the bytes supplied to EncryptStreamWithAAD: it is not stored in the stream, and a mismatch fails
+// authentication on the first chunk. Pass nil for streams produced by EncryptStream.
+func (fe *AESFileEncryptor) DecryptStreamWithAAD(ctx context.Context, src io.Reader, dst io.Writer, contextAAD []byte) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 
-	// 1. Read first 5 bytes (Magic 4B + Version 1B)
-	magicVer := make([]byte, 5)
-	if _, err := io.ReadFull(src, magicVer); err != nil {
-		return errors.WrapIf(err, "failed to read stream header")
+	fe.mu.RLock()
+	defer fe.mu.RUnlock()
+
+	header := make([]byte, FileHeaderSize)
+	if _, err := io.ReadFull(src, header); err != nil {
+		return wrapSentinel(err, ErrInvalidCiphertext, "failed to read stream header")
 	}
 
-	if string(magicVer[:4]) != FileMagic {
-		return errors.New("invalid file header: not a valid encrypted file")
+	if string(header[:4]) != FileMagic {
+		return sentinelf(ErrInvalidCiphertext, "invalid file header: not a valid encrypted file")
+	}
+	if header[4] != FileVersion {
+		return sentinelf(ErrUnsupportedFormat, "unsupported file version: %d", header[4])
+	}
+	if header[fileHeaderFlagsOffset] != 0 {
+		return sentinelf(ErrInvalidCiphertext, "unsupported header flags: 0x%02x", header[fileHeaderFlagsOffset])
 	}
 
-	version := magicVer[4]
-	var (
-		activeAEAD cipher.AEAD
-		baseNonce  []byte
-	)
-
-	switch version {
-	case FileVersionV1:
-		// Read 12-byte base nonce
-		baseNonce = make([]byte, FileBaseNonceLen)
-		if _, err := io.ReadFull(src, baseNonce); err != nil {
-			return errors.WrapIf(err, "failed to read stream header base nonce")
-		}
-		if fe.aead == nil {
-			return errors.New("cannot decrypt v1 stream: master AEAD not available")
-		}
-		activeAEAD = fe.aead
-
-	case FileVersionV2:
-		// Read 16-byte salt + 12-byte base nonce (28 bytes)
-		saltAndNonce := make([]byte, FileSaltLen+FileBaseNonceLen)
-		if _, err := io.ReadFull(src, saltAndNonce); err != nil {
-			return errors.WrapIf(err, "failed to read stream header salt and nonce")
-		}
-		salt := saltAndNonce[:FileSaltLen]
-		baseNonce = saltAndNonce[FileSaltLen:]
-
-		if len(fe.masterKey) == 0 {
-			return errors.New("cannot decrypt v2 envelope stream: master key not available")
-		}
-
-		fileKey, err := HKDFSHA256(fe.masterKey, salt, []byte(fileEncryptionV2Info), 32)
-		if err != nil {
-			return errors.WrapIf(err, "failed to derive file subkey via HKDF")
-		}
-
-		block, err := aes.NewCipher(fileKey)
-		ZeroBytes(fileKey) // Zero immediately after cipher creation
-		if err != nil {
-			return errors.WrapIf(err, "failed to create AES cipher from derived file key")
-		}
-
-		derivedAEAD, err := cipher.NewGCM(block)
-		if err != nil {
-			return errors.WrapIf(err, "failed to create GCM AEAD from derived file key")
-		}
-		activeAEAD = derivedAEAD
-
-	default:
-		return errors.Errorf("unsupported file version: %d", version)
+	keyID := header[fileHeaderKeyIDOffset:fileHeaderSaltOffset]
+	if fe.checkKeyID && !bytes.Equal(keyID, fe.expectedKeyID[:]) {
+		return sentinelf(ErrKeyIDMismatch, "stream key ID %x does not match expected key ID %x", keyID, fe.expectedKeyID[:])
 	}
 
-	// Reusable stack buffers and slice capacity to eliminate per-chunk heap allocations
+	if len(fe.masterKey) == 0 {
+		return sentinelf(ErrInvalidKey, "file decryption requires a master key (decryptor has been zeroed)")
+	}
+
+	salt := header[fileHeaderSaltOffset:fileHeaderNonceOffset]
+	baseNonce := header[fileHeaderNonceOffset:]
+
+	fileKey, err := HKDFSHA256(fe.masterKey, salt, []byte(fileEncryptionInfo), 32)
+	if err != nil {
+		return wrapIf(err, "failed to derive file subkey via HKDF")
+	}
+	block, err := aes.NewCipher(fileKey)
+	ZeroBytes(fileKey) // Zero immediately after cipher creation
+	if err != nil {
+		return wrapIf(err, "failed to create AES cipher from derived file key")
+	}
+	activeAEAD, err := cipher.NewGCM(block)
+	if err != nil {
+		return wrapIf(err, "failed to create GCM AEAD from derived file key")
+	}
+
+	aadLen := FileHeaderSize + 9 + len(contextAAD)
+
+	// Reusable stack buffers for the nil-context fast path; caller-provided AAD needs a heap slice.
 	var (
 		nonceBuf       [12]byte
-		aadBuf         [9]byte
+		aadBuf         [FileHeaderSize + 9]byte
 		frameHeaderBuf [5]byte
 	)
 	nonce := nonceBuf[:]
-	aad := aadBuf[:]
+	var aad []byte
+	if len(contextAAD) == 0 {
+		aad = aadBuf[:aadLen]
+	} else {
+		aad = make([]byte, aadLen)
+	}
 	frameHeader := frameHeaderBuf[:]
 
 	maxEncChunkLen := FileChunkSize + activeAEAD.Overhead()
@@ -415,7 +481,6 @@ func (fe *AESFileEncryptor) DecryptStream(ctx context.Context, src io.Reader, ds
 	defer ZeroBytes(plainBuf[:cap(plainBuf)])
 
 	var chunkIndex uint64
-	sawLast := false
 
 	for {
 		if ctx.Err() != nil {
@@ -425,71 +490,143 @@ func (fe *AESFileEncryptor) DecryptStream(ctx context.Context, src io.Reader, ds
 		_, err := io.ReadFull(src, frameHeader)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				if !sawLast {
-					return errors.New("stream ended prematurely: truncated ciphertext")
-				}
-				break
+				// A well-formed stream always ends with an authenticated final
+				// frame; the loop below only exits through that frame's break.
+				return sentinelf(ErrInvalidCiphertext, "stream ended prematurely: truncated ciphertext")
 			}
-			return errors.WrapIf(err, "failed to read frame header")
+			return wrapIf(err, "failed to read frame header")
 		}
 
 		isLast := frameHeader[0]
 		chunkLen := binary.BigEndian.Uint32(frameHeader[1:])
 
-		if chunkLen > uint32(maxEncChunkLen) {
-			return errors.Errorf("invalid frame length: %d exceeds maximum chunk size", chunkLen)
+		if isLast > 0x01 {
+			return sentinelf(ErrInvalidCiphertext, "invalid frame flags: isLast=%d (expected 0 or 1)", isLast)
+		}
+		if int64(chunkLen) > int64(maxEncChunkLen) {
+			return sentinelf(ErrInvalidCiphertext, "invalid frame length: %d exceeds maximum chunk size", chunkLen)
+		}
+		// Every non-final chunk holds a full FileChunkSize plaintext chunk, so its framed
+		// length is exactly FileChunkSize + AEAD overhead. Anything else is a malformed or
+		// truncated stream and must be rejected before authentication.
+		if isLast == 0x00 && int(chunkLen) != maxEncChunkLen {
+			return sentinelf(ErrInvalidCiphertext, "invalid frame length: %d (non-final chunk must be %d)", chunkLen, maxEncChunkLen)
 		}
 
 		encryptedChunk := encBuf[:chunkLen]
 		if _, err := io.ReadFull(src, encryptedChunk); err != nil {
-			return errors.WrapIf(err, "failed to read encrypted frame payload")
+			return wrapSentinel(err, ErrInvalidCiphertext, "failed to read encrypted frame payload")
 		}
 
 		computeChunkNonceInto(nonce, baseNonce, chunkIndex)
-		computeChunkAADInto(aad, chunkIndex, isLast)
+		computeChunkAADInto(aad, header, contextAAD, chunkIndex, isLast)
 
 		plainChunk, err := activeAEAD.Open(plainBuf[:0], nonce, encryptedChunk, aad)
 		if err != nil {
-			return errors.WrapIf(err, "failed to authenticate or decrypt chunk")
+			return wrapSentinel(err, ErrInvalidCiphertext, "failed to authenticate or decrypt chunk")
 		}
 
-		if _, err := dst.Write(plainChunk); err != nil {
-			return errors.WrapIf(err, "failed to write decrypted data")
+		if err := writeFull(dst, plainChunk); err != nil {
+			return wrapIf(err, "failed to write decrypted data")
 		}
 
 		if isLast == 0x01 {
-			sawLast = true
 			break
 		}
 		chunkIndex++
-	}
-
-	if !sawLast {
-		return errors.New("stream incomplete: missing final authenticated block")
 	}
 
 	// Reject trailing bytes: a well-formed stream ends at the final authenticated chunk.
 	var trailing [1]byte
 	n, err := io.ReadFull(src, trailing[:])
 	if n > 0 {
-		return errors.New("trailing data after final authenticated chunk")
+		return sentinelf(ErrInvalidCiphertext, "trailing data after final authenticated chunk")
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
-		return errors.WrapIf(err, "failed to check trailing data")
+		return wrapIf(err, "failed to check trailing data")
 	}
 
 	return nil
 }
 
+// syncDir fsyncs a directory so a completed rename is durable across a crash.
+// Some platforms (notably Windows) and some filesystems (FUSE/network mounts)
+// do not support fsync on directory handles; callers use isDirSyncUnsupported
+// to treat those as best-effort rather than failing an otherwise successful write.
+func syncDir(path string) error {
+	d, err := os.Open(path) // #nosec G304 -- path is the destination directory chosen by the caller.
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.Sync(); err != nil {
+		if runtime.GOOS == "windows" {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// requireRegularFile rejects sources that are not regular files: os.Open blocks
+// forever on a FIFO without a writer, and device or socket sources have no
+// well-defined end-of-file. Symlinks are followed, so a link to a regular file
+// is accepted.
+func requireRegularFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return wrapIf(err, "failed to stat source file")
+	}
+	if !info.Mode().IsRegular() {
+		return sentinelf(ErrNotRegularFile, "%s: mode %s", path, info.Mode().Type())
+	}
+	return nil
+}
+
+// openRegularSource opens path as a regular file and re-validates the opened
+// descriptor. The path is opened through openKeyFile, which uses O_NONBLOCK on
+// Unix: a path swapped for a FIFO between the Stat check and the open cannot
+// block the caller, and the subsequent fstat rejects the non-regular file. That
+// closes the stat/open TOCTOU window that requireRegularFile alone leaves open.
+func openRegularSource(path string) (*os.File, error) {
+	if err := requireRegularFile(path); err != nil {
+		return nil, err
+	}
+	f, err := openKeyFile(path)
+	if err != nil {
+		return nil, wrapIf(err, "failed to open source file")
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, wrapIf(err, "failed to stat source file")
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, sentinelf(ErrNotRegularFile, "%s: mode %s", path, info.Mode().Type())
+	}
+	return f, nil
+}
+
 // EncryptFile encrypts srcPath to dstPath with atomic temporary file writes and strict 0600 permissions.
 func (fe *AESFileEncryptor) EncryptFile(ctx context.Context, srcPath, dstPath string) error {
+	return fe.encryptFile(ctx, srcPath, dstPath, nil)
+}
+
+// EncryptFileWithAAD is EncryptFile with caller-supplied associated data. contextAAD is authenticated as
+// part of every chunk but is not stored in the output; DecryptFileWithAAD must receive the same bytes.
+func (fe *AESFileEncryptor) EncryptFileWithAAD(ctx context.Context, srcPath, dstPath string, contextAAD []byte) error {
+	return fe.encryptFile(ctx, srcPath, dstPath, contextAAD)
+}
+
+func (fe *AESFileEncryptor) encryptFile(ctx context.Context, srcPath, dstPath string, contextAAD []byte) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-
-	srcFile, err := os.Open(srcPath) // #nosec G304
+	srcFile, err := openRegularSource(srcPath)
 	if err != nil {
-		return errors.WrapIf(err, "failed to open source file")
+		return err
 	}
 	var srcClosed bool
 	closeSrc := func() {
@@ -503,7 +640,7 @@ func (fe *AESFileEncryptor) EncryptFile(ctx context.Context, srcPath, dstPath st
 	dstDir := filepath.Dir(dstPath)
 	tmpFile, err := os.CreateTemp(dstDir, ".grain-enc-tmp-*")
 	if err != nil {
-		return errors.WrapIf(err, "failed to create temporary file")
+		return wrapIf(err, "failed to create temporary file")
 	}
 	tmpPath := tmpFile.Name()
 	cleanup := true
@@ -516,11 +653,11 @@ func (fe *AESFileEncryptor) EncryptFile(ctx context.Context, srcPath, dstPath st
 
 	// Ensure secure permissions (owner read/write only)
 	if err := tmpFile.Chmod(0600); err != nil {
-		return errors.WrapIf(err, "failed to set temporary file permissions")
+		return wrapIf(err, "failed to set temporary file permissions")
 	}
 
-	if err := fe.EncryptStream(ctx, srcFile, tmpFile); err != nil {
-		return errors.WrapIf(err, "stream encryption failed")
+	if err := fe.EncryptStreamWithAAD(ctx, srcFile, tmpFile, contextAAD); err != nil {
+		return wrapIf(err, "stream encryption failed")
 	}
 
 	// Explicitly close source file before renaming to support in-place encryption (srcPath == dstPath)
@@ -528,29 +665,43 @@ func (fe *AESFileEncryptor) EncryptFile(ctx context.Context, srcPath, dstPath st
 	closeSrc()
 
 	if err := tmpFile.Sync(); err != nil {
-		return errors.WrapIf(err, "failed to flush file to disk")
+		return wrapIf(err, "failed to flush file to disk")
 	}
 	if err := tmpFile.Close(); err != nil {
-		return errors.WrapIf(err, "failed to close temporary file")
+		return wrapIf(err, "failed to close temporary file")
 	}
 
 	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return errors.WrapIf(err, "failed to atomically rename encrypted file")
+		return wrapIf(err, "failed to atomically rename encrypted file")
 	}
-
+	// The destination is installed at this point; make sure the deferred cleanup
+	// does not try to remove the (now renamed) temporary path.
 	cleanup = false
+	if err := syncDir(dstDir); err != nil && !isDirSyncUnsupported(err) {
+		return wrapSentinel(err, ErrDirSyncAfterRename, "")
+	}
 	return nil
 }
 
 // DecryptFile decrypts srcPath to dstPath with atomic temporary file writes and strict 0600 permissions.
 func (fe *AESFileEncryptor) DecryptFile(ctx context.Context, srcPath, dstPath string) error {
+	return fe.decryptFile(ctx, srcPath, dstPath, nil)
+}
+
+// DecryptFileWithAAD is DecryptFile with caller-supplied associated data. contextAAD must be exactly the
+// bytes supplied to EncryptFileWithAAD; a mismatch fails authentication and the destination is not
+// modified (the temporary file is discarded).
+func (fe *AESFileEncryptor) DecryptFileWithAAD(ctx context.Context, srcPath, dstPath string, contextAAD []byte) error {
+	return fe.decryptFile(ctx, srcPath, dstPath, contextAAD)
+}
+
+func (fe *AESFileEncryptor) decryptFile(ctx context.Context, srcPath, dstPath string, contextAAD []byte) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-
-	srcFile, err := os.Open(srcPath) // #nosec G304
+	srcFile, err := openRegularSource(srcPath)
 	if err != nil {
-		return errors.WrapIf(err, "failed to open source file")
+		return err
 	}
 	var srcClosed bool
 	closeSrc := func() {
@@ -564,7 +715,7 @@ func (fe *AESFileEncryptor) DecryptFile(ctx context.Context, srcPath, dstPath st
 	dstDir := filepath.Dir(dstPath)
 	tmpFile, err := os.CreateTemp(dstDir, ".grain-dec-tmp-*")
 	if err != nil {
-		return errors.WrapIf(err, "failed to create temporary file")
+		return wrapIf(err, "failed to create temporary file")
 	}
 	tmpPath := tmpFile.Name()
 	cleanup := true
@@ -576,11 +727,11 @@ func (fe *AESFileEncryptor) DecryptFile(ctx context.Context, srcPath, dstPath st
 	}()
 
 	if err := tmpFile.Chmod(0600); err != nil {
-		return errors.WrapIf(err, "failed to set temporary file permissions")
+		return wrapIf(err, "failed to set temporary file permissions")
 	}
 
-	if err := fe.DecryptStream(ctx, srcFile, tmpFile); err != nil {
-		return errors.WrapIf(err, "stream decryption failed")
+	if err := fe.DecryptStreamWithAAD(ctx, srcFile, tmpFile, contextAAD); err != nil {
+		return wrapIf(err, "stream decryption failed")
 	}
 
 	// Explicitly close source file before renaming to support in-place decryption (srcPath == dstPath)
@@ -588,34 +739,62 @@ func (fe *AESFileEncryptor) DecryptFile(ctx context.Context, srcPath, dstPath st
 	closeSrc()
 
 	if err := tmpFile.Sync(); err != nil {
-		return errors.WrapIf(err, "failed to flush file to disk")
+		return wrapIf(err, "failed to flush file to disk")
 	}
 	if err := tmpFile.Close(); err != nil {
-		return errors.WrapIf(err, "failed to close temporary file")
+		return wrapIf(err, "failed to close temporary file")
 	}
 
 	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return errors.WrapIf(err, "failed to atomically rename decrypted file")
+		return wrapIf(err, "failed to atomically rename decrypted file")
 	}
-
+	// The destination is installed at this point; make sure the deferred cleanup
+	// does not try to remove the (now renamed) temporary path.
 	cleanup = false
+	if err := syncDir(dstDir); err != nil && !isDirSyncUnsupported(err) {
+		return wrapSentinel(err, ErrDirSyncAfterRename, "")
+	}
 	return nil
 }
 
 // EncryptFile is a convenience function to encrypt a file with a key.
 func EncryptFile(ctx context.Context, key []byte, srcPath, dstPath string) error {
-	encryptor, err := NewFileEncryptor(key)
+	encryptor, err := NewAESFileEncryptor(key)
 	if err != nil {
 		return err
 	}
+	defer encryptor.Zero()
 	return encryptor.EncryptFile(ctx, srcPath, dstPath)
 }
 
 // DecryptFile is a convenience function to decrypt a file with a key.
 func DecryptFile(ctx context.Context, key []byte, srcPath, dstPath string) error {
-	encryptor, err := NewFileEncryptor(key)
+	encryptor, err := NewAESFileEncryptor(key)
 	if err != nil {
 		return err
 	}
+	defer encryptor.Zero()
 	return encryptor.DecryptFile(ctx, srcPath, dstPath)
+}
+
+// EncryptFileWithAAD is a convenience function to encrypt a file with a key and caller-supplied
+// associated data. The same contextAAD must be passed to DecryptFileWithAAD.
+func EncryptFileWithAAD(ctx context.Context, key []byte, srcPath, dstPath string, contextAAD []byte) error {
+	encryptor, err := NewAESFileEncryptor(key)
+	if err != nil {
+		return err
+	}
+	defer encryptor.Zero()
+	return encryptor.EncryptFileWithAAD(ctx, srcPath, dstPath, contextAAD)
+}
+
+// DecryptFileWithAAD is a convenience function to decrypt a file with a key and caller-supplied
+// associated data, which must match the value used at encryption time.
+func DecryptFileWithAAD(ctx context.Context, key []byte, srcPath, dstPath string, contextAAD []byte) error {
+	encryptor, err := NewAESFileEncryptor(key)
+	if err != nil {
+		return err
+	}
+	defer encryptor.Zero()
+	return encryptor.DecryptFileWithAAD(ctx, srcPath, dstPath, contextAAD)
 }

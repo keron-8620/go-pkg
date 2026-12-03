@@ -9,8 +9,7 @@ import (
 	"encoding/hex"
 	"hash"
 	"strings"
-
-	"emperror.dev/errors"
+	"sync"
 )
 
 // SHA256Hasher implements Hasher for SHA-256.
@@ -20,6 +19,9 @@ type SHA256Hasher struct{}
 func NewSHA256Hasher() *SHA256Hasher {
 	return &SHA256Hasher{}
 }
+
+// DigestSize returns the length in bytes of a SHA-256 digest.
+func (h *SHA256Hasher) DigestSize() int { return sha256.Size }
 
 // Hash computes the SHA-256 digest of input data.
 func (h *SHA256Hasher) Hash(data []byte) ([]byte, error) {
@@ -34,11 +36,6 @@ func (h *SHA256Hasher) Verify(data, expectedHash []byte) (bool, error) {
 		return false, err
 	}
 	return subtle.ConstantTimeCompare(actualHash, expectedHash) == 1, nil
-}
-
-// HashString computes the SHA-256 digest and returns a lower-case hexadecimal string.
-func (h *SHA256Hasher) HashString(data string) (string, error) {
-	return h.HashHex(data)
 }
 
 // HashHex computes the SHA-256 digest and returns a lower-case hexadecimal string.
@@ -59,28 +56,21 @@ func (h *SHA256Hasher) HashBase64(data string) (string, error) {
 	return base64.StdEncoding.EncodeToString(digest), nil
 }
 
-// VerifyString checks whether data matches a hex-encoded SHA-256 string (case-insensitive).
-func (h *SHA256Hasher) VerifyString(data, expectedHex string) (bool, error) {
-	return h.VerifyHex(data, expectedHex)
-}
-
 // VerifyHex checks whether data matches a hex-encoded SHA-256 string (case-insensitive).
 func (h *SHA256Hasher) VerifyHex(data, expectedHex string) (bool, error) {
 	expectedBytes, err := hex.DecodeString(strings.TrimSpace(expectedHex))
 	if err != nil {
-		return false, errors.WrapIf(err, "invalid hex format in expected hash")
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid hex format in expected hash")
 	}
 	return h.Verify([]byte(data), expectedBytes)
 }
 
 // VerifyBase64 checks whether data matches a base64-encoded SHA-256 string.
+// Standard and URL-safe alphabets, padded or raw, are accepted.
 func (h *SHA256Hasher) VerifyBase64(data, expectedBase64 string) (bool, error) {
-	expectedBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(expectedBase64))
+	expectedBytes, err := decodeBase64Any(expectedBase64)
 	if err != nil {
-		expectedBytes, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(expectedBase64))
-		if err != nil {
-			return false, errors.WrapIf(err, "invalid base64 format in expected hash")
-		}
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid base64 format in expected hash")
 	}
 	return h.Verify([]byte(data), expectedBytes)
 }
@@ -92,6 +82,9 @@ type SHA512Hasher struct{}
 func NewSHA512Hasher() *SHA512Hasher {
 	return &SHA512Hasher{}
 }
+
+// DigestSize returns the length in bytes of a SHA-512 digest.
+func (h *SHA512Hasher) DigestSize() int { return sha512.Size }
 
 // Hash computes the SHA-512 digest of input data.
 func (h *SHA512Hasher) Hash(data []byte) ([]byte, error) {
@@ -106,11 +99,6 @@ func (h *SHA512Hasher) Verify(data, expectedHash []byte) (bool, error) {
 		return false, err
 	}
 	return subtle.ConstantTimeCompare(actualHash, expectedHash) == 1, nil
-}
-
-// HashString computes the SHA-512 digest and returns a lower-case hexadecimal string.
-func (h *SHA512Hasher) HashString(data string) (string, error) {
-	return h.HashHex(data)
 }
 
 // HashHex computes the SHA-512 digest and returns a lower-case hexadecimal string.
@@ -131,28 +119,21 @@ func (h *SHA512Hasher) HashBase64(data string) (string, error) {
 	return base64.StdEncoding.EncodeToString(digest), nil
 }
 
-// VerifyString checks whether data matches a hex-encoded SHA-512 string (case-insensitive).
-func (h *SHA512Hasher) VerifyString(data, expectedHex string) (bool, error) {
-	return h.VerifyHex(data, expectedHex)
-}
-
 // VerifyHex checks whether data matches a hex-encoded SHA-512 string (case-insensitive).
 func (h *SHA512Hasher) VerifyHex(data, expectedHex string) (bool, error) {
 	expectedBytes, err := hex.DecodeString(strings.TrimSpace(expectedHex))
 	if err != nil {
-		return false, errors.WrapIf(err, "invalid hex format in expected hash")
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid hex format in expected hash")
 	}
 	return h.Verify([]byte(data), expectedBytes)
 }
 
 // VerifyBase64 checks whether data matches a base64-encoded SHA-512 string.
+// Standard and URL-safe alphabets, padded or raw, are accepted.
 func (h *SHA512Hasher) VerifyBase64(data, expectedBase64 string) (bool, error) {
-	expectedBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(expectedBase64))
+	expectedBytes, err := decodeBase64Any(expectedBase64)
 	if err != nil {
-		expectedBytes, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(expectedBase64))
-		if err != nil {
-			return false, errors.WrapIf(err, "invalid base64 format in expected hash")
-		}
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid base64 format in expected hash")
 	}
 	return h.Verify([]byte(data), expectedBytes)
 }
@@ -168,7 +149,15 @@ const (
 )
 
 // HMACHasher provides HMAC computing and verification.
+//
+// Concurrency contract: Hash and its wrappers are safe for concurrent use, and
+// Zero may be called concurrently with them. Hash takes a shared (read) lock, so
+// concurrent hashes proceed in parallel. Zero wipes the key and makes every
+// subsequent Hash/Verify fail with ErrEmptyKey. A Hash that started before Zero
+// may still complete with the key it already captured; do not rely on Zero as a
+// barrier for in-flight operations (wait for them to finish, then Zero).
 type HMACHasher struct {
+	mu       sync.RWMutex
 	key      []byte
 	hmacType HMACType
 }
@@ -182,7 +171,7 @@ func NewHMACHasher(key []byte, hmacType HMACType) (*HMACHasher, error) {
 	}
 
 	if hmacType != HMACSHA256 && hmacType != HMACSHA512 {
-		return nil, errors.Errorf("unsupported HMAC algorithm: %s", hmacType)
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported HMAC algorithm: %s", hmacType)
 	}
 
 	if err := ValidateKeySize(key, string(hmacType)); err != nil {
@@ -197,14 +186,15 @@ func NewHMACHasher(key []byte, hmacType HMACType) (*HMACHasher, error) {
 
 // NewHMACHasherUnchecked creates an HMAC hasher instance without key size validation.
 // Use this only when non-standard key sizes are strictly required (e.g. legacy compatibility or test vectors).
-// The key is copied defensively.
+// The key is copied defensively. An empty key is still rejected when the hasher is used:
+// Hash and Verify return an explicit error instead of authenticating with an empty key.
 func NewHMACHasherUnchecked(key []byte, hmacType HMACType) (*HMACHasher, error) {
 	if hmacType == "" {
 		hmacType = HMACSHA256
 	}
 
 	if hmacType != HMACSHA256 && hmacType != HMACSHA512 {
-		return nil, errors.Errorf("unsupported HMAC algorithm: %s", hmacType)
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported HMAC algorithm: %s", hmacType)
 	}
 
 	return &HMACHasher{
@@ -213,8 +203,44 @@ func NewHMACHasherUnchecked(key []byte, hmacType HMACType) (*HMACHasher, error) 
 	}, nil
 }
 
+// Zero wipes the stored HMAC key. After Zero the hasher is unusable: Hash and
+// Verify return an explicit error rather than silently authenticating with an
+// empty key.
+func (h *HMACHasher) Zero() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ZeroBytes(h.key)
+	h.key = nil
+}
+
+// DigestSize returns the length in bytes of the HMAC output for the configured algorithm.
+func (h *HMACHasher) DigestSize() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	switch h.hmacType {
+	case HMACSHA512:
+		return sha512.Size
+	default:
+		return sha256.Size
+	}
+}
+
 // Hash computes the HMAC digest for input data bytes.
 func (h *HMACHasher) Hash(data []byte) ([]byte, error) {
+	if h == nil {
+		return nil, sentinelf(ErrInvalidParameter, "nil HMACHasher")
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if len(h.key) == 0 {
+		return nil, sentinelf(ErrEmptyKey, "HMAC key is empty (hasher may have been zeroed)")
+	}
 	var mac hash.Hash
 	switch h.hmacType {
 	case HMACSHA256:
@@ -222,7 +248,7 @@ func (h *HMACHasher) Hash(data []byte) ([]byte, error) {
 	case HMACSHA512:
 		mac = hmac.New(sha512.New, h.key)
 	default:
-		return nil, errors.Errorf("unsupported HMAC algorithm: %s", h.hmacType)
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported HMAC algorithm: %s", h.hmacType)
 	}
 
 	mac.Write(data)
@@ -236,11 +262,6 @@ func (h *HMACHasher) Verify(data, expectedMAC []byte) (bool, error) {
 		return false, err
 	}
 	return hmac.Equal(actualMAC, expectedMAC), nil
-}
-
-// HashString computes the HMAC digest and returns a lower-case hexadecimal string.
-func (h *HMACHasher) HashString(data string) (string, error) {
-	return h.HashHex(data)
 }
 
 // HashHex computes the HMAC digest and returns a lower-case hexadecimal string.
@@ -261,28 +282,21 @@ func (h *HMACHasher) HashBase64(data string) (string, error) {
 	return base64.StdEncoding.EncodeToString(mac), nil
 }
 
-// VerifyString verifies whether data matches expectedHexMAC (case-insensitive hex).
-func (h *HMACHasher) VerifyString(data, expectedHexMAC string) (bool, error) {
-	return h.VerifyHex(data, expectedHexMAC)
-}
-
 // VerifyHex verifies whether data matches expectedHexMAC (case-insensitive hex).
 func (h *HMACHasher) VerifyHex(data, expectedHexMAC string) (bool, error) {
 	expectedBytes, err := hex.DecodeString(strings.TrimSpace(expectedHexMAC))
 	if err != nil {
-		return false, errors.WrapIf(err, "invalid hex string in expected HMAC")
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid hex string in expected HMAC")
 	}
 	return h.Verify([]byte(data), expectedBytes)
 }
 
 // VerifyBase64 verifies whether data matches expectedBase64MAC.
+// Standard and URL-safe alphabets, padded or raw, are accepted.
 func (h *HMACHasher) VerifyBase64(data, expectedBase64MAC string) (bool, error) {
-	expectedBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(expectedBase64MAC))
+	expectedBytes, err := decodeBase64Any(expectedBase64MAC)
 	if err != nil {
-		expectedBytes, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(expectedBase64MAC))
-		if err != nil {
-			return false, errors.WrapIf(err, "invalid base64 string in expected HMAC")
-		}
+		return false, wrapSentinel(err, ErrInvalidHashFormat, "invalid base64 string in expected HMAC")
 	}
 	return h.Verify([]byte(data), expectedBytes)
 }
@@ -293,7 +307,7 @@ func GenerateHMAC(data string, key []byte, hmacType HMACType) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return hasher.HashString(data)
+	return hasher.HashHex(data)
 }
 
 // VerifyHMAC is a convenience function to verify a hex-encoded HMAC.
@@ -302,5 +316,5 @@ func VerifyHMAC(data, hash string, key []byte, hmacType HMACType) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	return hasher.VerifyString(data, hash)
+	return hasher.VerifyHex(data, hash)
 }

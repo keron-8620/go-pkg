@@ -89,8 +89,8 @@ func TestExtractPublicKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, edPub, extractedEd)
 
-	// PublicFromPrivate alias
-	aliasPub, err := PublicFromPrivate(edPriv)
+	// ExtractPublicKey is idempotent for Ed25519 keys
+	aliasPub, err := ExtractPublicKey(edPriv)
 	require.NoError(t, err)
 	assert.Equal(t, edPub, aliasPub)
 
@@ -326,20 +326,24 @@ func TestDigitalSignatures_Ed25519(t *testing.T) {
 	require.NoError(t, err)
 
 	message := []byte("High speed Ed25519 signature payload")
-	sig := SignEd25519(priv, message)
+	sig, err := SignEd25519(priv, message)
+	require.NoError(t, err)
 	assert.Len(t, sig, ed25519.SignatureSize)
 
-	valid := VerifyEd25519(pub, message, sig)
+	valid, err := VerifyEd25519(pub, message, sig)
+	require.NoError(t, err)
 	assert.True(t, valid)
 
 	// Tampered message
-	valid = VerifyEd25519(pub, []byte("Tampered message"), sig)
+	valid, err = VerifyEd25519(pub, []byte("Tampered message"), sig)
+	require.NoError(t, err)
 	assert.False(t, valid)
 
 	// Tampered signature
 	corruptSig := append([]byte(nil), sig...)
 	corruptSig[0] ^= 0x01
-	valid = VerifyEd25519(pub, message, corruptSig)
+	valid, err = VerifyEd25519(pub, message, corruptSig)
+	require.NoError(t, err)
 	assert.False(t, valid)
 }
 
@@ -351,9 +355,9 @@ func TestHighLevelSignAndVerify(t *testing.T) {
 	rsaPriv, rsaPub, err := GenerateRSAKeyPair(2048)
 	require.NoError(t, err)
 
-	rsaSig, err := SignMessage(rsaPriv, hash, message)
+	rsaSig, err := SignMessage(rsaPriv, hash, message, nil)
 	require.NoError(t, err)
-	valid, err := VerifyMessageSignature(rsaPub, hash, message, rsaSig)
+	valid, err := VerifyMessageSignature(rsaPub, hash, message, rsaSig, nil)
 	require.NoError(t, err)
 	assert.True(t, valid)
 
@@ -361,9 +365,9 @@ func TestHighLevelSignAndVerify(t *testing.T) {
 	ecPriv, ecPub, err := GenerateECDSAKeyPair(elliptic.P256())
 	require.NoError(t, err)
 
-	ecSig, err := SignMessage(ecPriv, hash, message)
+	ecSig, err := SignMessage(ecPriv, hash, message, nil)
 	require.NoError(t, err)
-	valid, err = VerifyMessageSignature(ecPub, hash, message, ecSig)
+	valid, err = VerifyMessageSignature(ecPub, hash, message, ecSig, nil)
 	require.NoError(t, err)
 	assert.True(t, valid)
 
@@ -371,62 +375,62 @@ func TestHighLevelSignAndVerify(t *testing.T) {
 	edPriv, edPub, err := GenerateEd25519KeyPair()
 	require.NoError(t, err)
 
-	edSig, err := SignMessage(edPriv, crypto.Hash(0), message)
+	edSig, err := SignMessage(edPriv, crypto.Hash(0), message, nil)
 	require.NoError(t, err)
-	valid, err = VerifyMessageSignature(edPub, crypto.Hash(0), message, edSig)
+	valid, err = VerifyMessageSignature(edPub, crypto.Hash(0), message, edSig, nil)
 	require.NoError(t, err)
 	assert.True(t, valid)
 
 	// String level
 	text := "Order #100293 Approved by Manager"
-	b64Sig, err := SignString(rsaPriv, hash, text)
+	b64Sig, err := SignString(rsaPriv, hash, text, nil)
 	require.NoError(t, err)
 	assert.True(t, IsValidBase64(b64Sig))
 
-	validStr, err := VerifyStringSignature(rsaPub, hash, text, b64Sig)
+	validStr, err := VerifyStringSignature(rsaPub, hash, text, b64Sig, nil)
 	require.NoError(t, err)
 	assert.True(t, validStr)
 
 	// String wrong data
-	validStr, err = VerifyStringSignature(rsaPub, hash, "Order #99999", b64Sig)
+	validStr, err = VerifyStringSignature(rsaPub, hash, "Order #99999", b64Sig, nil)
 	require.NoError(t, err)
 	assert.False(t, validStr)
 
 	// Ed25519 String
-	edB64Sig, err := SignString(edPriv, crypto.Hash(0), text)
+	edB64Sig, err := SignString(edPriv, crypto.Hash(0), text, nil)
 	require.NoError(t, err)
-	validEdStr, err := VerifyStringSignature(edPub, crypto.Hash(0), text, edB64Sig)
+	validEdStr, err := VerifyStringSignature(edPub, crypto.Hash(0), text, edB64Sig, nil)
 	require.NoError(t, err)
 	assert.True(t, validEdStr)
 
 	// String invalid base64 signature
-	_, err = VerifyStringSignature(rsaPub, hash, text, "not-valid-base64???")
+	_, err = VerifyStringSignature(rsaPub, hash, text, "not-valid-base64???", nil)
 	assert.Error(t, err)
 
 	// Nil and invalid parameter error checks
-	_, err = Sign(nil, hash, []byte("digest"))
+	_, err = Sign(nil, hash, []byte("digest"), nil)
 	assert.Error(t, err)
 
-	_, err = Sign("unsupported-priv-key", hash, []byte("digest"))
+	_, err = Sign("unsupported-priv-key", hash, []byte("digest"), nil)
 	assert.Error(t, err)
 
-	_, err = VerifySignature(nil, hash, []byte("digest"), []byte("sig"))
+	_, err = VerifySignature(nil, hash, []byte("digest"), []byte("sig"), nil)
 	assert.Error(t, err)
 
-	_, err = VerifySignature("unsupported-pub-key", hash, []byte("digest"), []byte("sig"))
+	_, err = VerifySignature("unsupported-pub-key", hash, []byte("digest"), []byte("sig"), nil)
 	assert.Error(t, err)
 
-	_, err = SignMessage(nil, hash, message)
+	_, err = SignMessage(nil, hash, message, nil)
 	assert.Error(t, err)
 
-	_, err = VerifyMessageSignature(nil, hash, message, rsaSig)
+	_, err = VerifyMessageSignature(nil, hash, message, rsaSig, nil)
 	assert.Error(t, err)
 
 	unavailableHash := crypto.Hash(9999)
-	_, err = SignMessage(rsaPriv, unavailableHash, message)
+	_, err = SignMessage(rsaPriv, unavailableHash, message, nil)
 	assert.Error(t, err)
 
-	validMsg, err := VerifyMessageSignature(rsaPub, unavailableHash, message, rsaSig)
+	validMsg, err := VerifyMessageSignature(rsaPub, unavailableHash, message, rsaSig, nil)
 	assert.False(t, validMsg)
 	assert.Error(t, err)
 
@@ -461,7 +465,7 @@ func TestDigitalSignatures_RSAPSSDefaultAndDualVerification(t *testing.T) {
 	digest := h.Sum(nil)
 
 	// 1. SignMessage defaults to RSA-PSS
-	pssSig, err := SignMessage(priv, hash, message)
+	pssSig, err := SignMessage(priv, hash, message, nil)
 	require.NoError(t, err)
 	assert.NotEmpty(t, pssSig)
 
@@ -476,7 +480,7 @@ func TestDigitalSignatures_RSAPSSDefaultAndDualVerification(t *testing.T) {
 	assert.False(t, validPKCS, "RSA-PSS signature should not verify as PKCS#1 v1.5")
 
 	// Must verify under high-level VerifyMessageSignature
-	validHigh, err := VerifyMessageSignature(pub, hash, message, pssSig)
+	validHigh, err := VerifyMessageSignature(pub, hash, message, pssSig, nil)
 	require.NoError(t, err)
 	assert.True(t, validHigh)
 
@@ -490,17 +494,17 @@ func TestDigitalSignatures_RSAPSSDefaultAndDualVerification(t *testing.T) {
 	assert.False(t, validPSSLegacy)
 
 	// High-level VerifySignature automatically falls back to PKCS#1 v1.5
-	validDual, err := VerifySignature(pub, hash, digest, legacySig)
+	validDual, err := VerifySignature(pub, hash, digest, legacySig, nil)
 	require.NoError(t, err)
 	assert.True(t, validDual, "Dual verification should verify legacy PKCS#1 v1.5 signatures")
 
-	validMsgDual, err := VerifyMessageSignature(pub, hash, message, legacySig)
+	validMsgDual, err := VerifyMessageSignature(pub, hash, message, legacySig, nil)
 	require.NoError(t, err)
 	assert.True(t, validMsgDual)
 
 	// String dual verification
 	legacyB64 := EncodeBase64(legacySig)
-	validStrDual, err := VerifyStringSignature(pub, hash, string(message), legacyB64)
+	validStrDual, err := VerifyStringSignature(pub, hash, string(message), legacyB64, nil)
 	require.NoError(t, err)
 	assert.True(t, validStrDual)
 
@@ -538,13 +542,13 @@ func TestDigitalSignatures_RSAPSSDefaultAndDualVerification(t *testing.T) {
 	// 4. Tampering & Wrong key
 	tamperedSig := append([]byte(nil), pssSig...)
 	tamperedSig[0] ^= 0xFF
-	tamperedValid, err := VerifyMessageSignature(pub, hash, message, tamperedSig)
+	tamperedValid, err := VerifyMessageSignature(pub, hash, message, tamperedSig, nil)
 	require.NoError(t, err)
 	assert.False(t, tamperedValid)
 
 	_, otherPub, err := GenerateRSAKeyPair(2048)
 	require.NoError(t, err)
-	wrongKeyValid, err := VerifyMessageSignature(otherPub, hash, message, pssSig)
+	wrongKeyValid, err := VerifyMessageSignature(otherPub, hash, message, pssSig, nil)
 	require.NoError(t, err)
 	assert.False(t, wrongKeyValid)
 }
@@ -576,10 +580,10 @@ func TestCryptoSigner_KMSCompatibility(t *testing.T) {
 	}
 
 	msg := []byte("Message signed via mock KMS/HSM")
-	sigRSA, err := SignMessage(rsaKMS, crypto.SHA256, msg)
+	sigRSA, err := SignMessage(rsaKMS, crypto.SHA256, msg, nil)
 	require.NoError(t, err)
 
-	validRSA, err := VerifyMessageSignature(rsaPub, crypto.SHA256, msg, sigRSA)
+	validRSA, err := VerifyMessageSignature(rsaPub, crypto.SHA256, msg, sigRSA, nil)
 	require.NoError(t, err)
 	assert.True(t, validRSA)
 
@@ -601,10 +605,10 @@ func TestCryptoSigner_KMSCompatibility(t *testing.T) {
 		},
 	}
 
-	sigEC, err := SignMessage(ecKMS, crypto.SHA256, msg)
+	sigEC, err := SignMessage(ecKMS, crypto.SHA256, msg, nil)
 	require.NoError(t, err)
 
-	validEC, err := VerifyMessageSignature(ecPub, crypto.SHA256, msg, sigEC)
+	validEC, err := VerifyMessageSignature(ecPub, crypto.SHA256, msg, sigEC, nil)
 	require.NoError(t, err)
 	assert.True(t, validEC)
 
@@ -619,10 +623,10 @@ func TestCryptoSigner_KMSCompatibility(t *testing.T) {
 		},
 	}
 
-	sigEd, err := SignMessage(edKMS, crypto.Hash(0), msg)
+	sigEd, err := SignMessage(edKMS, crypto.Hash(0), msg, nil)
 	require.NoError(t, err)
 
-	validEd, err := VerifyMessageSignature(edPub, crypto.Hash(0), msg, sigEd)
+	validEd, err := VerifyMessageSignature(edPub, crypto.Hash(0), msg, sigEd, nil)
 	require.NoError(t, err)
 	assert.True(t, validEd)
 }
@@ -687,7 +691,7 @@ func TestRSA_OAEP(t *testing.T) {
 	assert.Equal(t, textMsg, plainText)
 
 	// String helper invalid base64
-	_, err = DecryptOAEPString(priv, "not-valid-base64???")
+	_, err = DecryptOAEPString(priv, "not-valid-base64???", nil)
 	assert.Error(t, err)
 
 	// String helper tolerates unpadded (Raw) Base64.
