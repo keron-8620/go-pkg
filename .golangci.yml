@@ -1,0 +1,29 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - misspell
+    - staticcheck
+    - unused
+    - gosec
+
+  exclusions:
+    generated: lax
+    rules:
+      # Tests intentionally pass malformed input to exercise validation paths;
+      # gosec's G304/G404-style complaints about test fixtures are noise.
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

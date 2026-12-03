@@ -6,13 +6,17 @@ on:
     paths:
       - "archive/**"
       - "cryptoutil/**"
+      - "errorx/**"
       - "fileutils/**"
+      - "serializer/**"
       - ".github/workflows/ci.yml"
   pull_request:
     paths:
       - "archive/**"
       - "cryptoutil/**"
+      - "errorx/**"
       - "fileutils/**"
+      - "serializer/**"
       - ".github/workflows/ci.yml"
 
 permissions:
@@ -45,6 +49,31 @@ jobs:
         run: GOWORK=off go vet ./...
       - name: go test -race
         run: GOWORK=off go test -race -count=1 ./...
+      - name: coverage
+        run: |
+          GOWORK=off go test -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -1
+          total="$(go tool cover -func=coverage.out | awk '/^total:/ {sub("%","",$3); print $3}')"
+          awk -v t="$total" 'BEGIN { if (t+0 < 88) { print "coverage below 88%: " t "%"; exit 1 } }'
+      - name: benchmark smoke
+        run: GOWORK=off go test -run=^$ -bench=. -benchtime=1x -benchmem .
+      - name: install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+      - name: golangci-lint
+        run: GOWORK=off "$(go env GOPATH)/bin/golangci-lint" run --config ../.golangci.yml ./...
+      - name: fuzz smoke
+        run: |
+          GOWORK=off go test -run=^$ -fuzz=FuzzDecryptStream -fuzztime=10s .
+          GOWORK=off go test -run=^$ -fuzz=FuzzEncryptDecryptRoundTrip -fuzztime=10s .
+          GOWORK=off go test -run=^$ -fuzz=FuzzVerifyStringAmbiguous -fuzztime=10s .
+      - name: go mod tidy (no diff)
+        run: |
+          GOWORK=off go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      - name: install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+      - name: govulncheck
+        run: GOWORK=off "$(go env GOPATH)/bin/govulncheck" ./...
 
   cross-build:
     name: build (${{ matrix.target }})
@@ -59,6 +88,9 @@ jobs:
           - { target: linux/amd64, goos: linux, goarch: amd64 }
           - { target: linux/386, goos: linux, goarch: "386" }
           - { target: linux/arm/v7, goos: linux, goarch: arm, goarm: "7" }
+          - { target: darwin/arm64, goos: darwin, goarch: arm64 }
+          - { target: windows/amd64, goos: windows, goarch: amd64 }
+          - { target: freebsd/amd64, goos: freebsd, goarch: amd64 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -67,6 +99,27 @@ jobs:
           cache-dependency-path: cryptoutil/go.sum
       - name: go build
         run: GOWORK=off GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm || '7' }} go build ./...
+      # Test files carry platform build tags (dirsync_unix, asymmetric_open_*);
+      # compiling the tests for each target catches breaks that go build misses.
+      - name: compile tests
+        run: GOWORK=off GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm || '7' }} go test -c -o "$RUNNER_TEMP/" ./...
+
+  cryptoutil-windows-test:
+    name: cryptoutil test (windows/amd64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: cryptoutil
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cryptoutil/go.mod
+          cache: false
+      - name: go vet
+        run: GOWORK=off go vet ./...
+      - name: go test
+        run: GOWORK=off go test -count=1 ./...
 
   fileutils-test:
     name: fileutils test (race, linux/amd64)
@@ -99,7 +152,7 @@ jobs:
       - name: install golangci-lint
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
       - name: golangci-lint
-        run: GOWORK=off "$(go env GOPATH)/bin/golangci-lint" run ./...
+        run: GOWORK=off "$(go env GOPATH)/bin/golangci-lint" run --config ../.golangci.yml ./...
 
   fileutils-macos-test:
     name: fileutils test (race, macos/arm64)
@@ -167,7 +220,24 @@ jobs:
       - name: benchmark smoke
         run: GOWORK=off go test -run '^$' -bench . -benchtime 1x ./...
 
-  archive-test-windows:
+  archive-macos-test:
+    name: archive test (macos)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: archive
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: archive/go.mod
+          cache: false
+      - name: go vet
+        run: GOWORK=off go vet ./...
+      - name: go test
+        run: GOWORK=off go test -count=1 ./...
+
+  archive-windows-test:
     name: archive test (windows/amd64)
     runs-on: windows-latest
     defaults:
@@ -180,13 +250,24 @@ jobs:
           go-version-file: archive/go.mod
           cache: false
       - name: go vet
-        run: go vet ./...
-        env:
-          GOWORK: "off"
+        run: GOWORK=off go vet ./...
       - name: go test
-        run: go test -count=1 ./...
-        env:
-          GOWORK: "off"
+        run: GOWORK=off go test -count=1 ./...
+
+  archive-js-test:
+    name: archive test (js/wasm, no file locks)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: archive
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: archive/go.mod
+          cache: false
+      - name: go test (js/wasm)
+        run: GOWORK=off GOOS=js GOARCH=wasm go test -count=1 -timeout 600s -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./...
 
   archive-cross-build:
     name: archive build (${{ matrix.target }})
@@ -199,8 +280,12 @@ jobs:
       matrix:
         include:
           - { target: linux/386, goos: linux, goarch: "386" }
-          - { target: windows/amd64, goos: windows, goarch: amd64 }
           - { target: darwin/arm64, goos: darwin, goarch: arm64 }
+          - { target: windows/amd64, goos: windows, goarch: amd64 }
+          - { target: solaris/amd64, goos: solaris, goarch: amd64 }
+          - { target: aix/ppc64, goos: aix, goarch: ppc64 }
+          - { target: plan9/amd64, goos: plan9, goarch: amd64 }
+          - { target: js/wasm, goos: js, goarch: wasm }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -240,7 +325,182 @@ jobs:
       - name: install golangci-lint
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
       - name: golangci-lint
-        run: GOWORK=off "$(go env GOPATH)/bin/golangci-lint" run ./...
+        run: GOWORK=off "$(go env GOPATH)/bin/golangci-lint" run --config ../.golangci.yml ./...
+
+
+  serializer-test:
+    name: serializer test (race, linux/amd64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: serializer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: serializer/go.mod
+          cache-dependency-path: serializer/go.sum
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed for:"; echo "$unformatted"; exit 1
+          fi
+      - name: go vet
+        run: GOWORK=off go vet ./...
+      - name: go mod tidy
+        run: GOWORK=off go mod tidy -diff
+      - name: go test -race
+        run: GOWORK=off go test -race -count=1 ./...
+      - name: go test -cover
+        run: GOWORK=off go test -count=1 -coverprofile=coverage.out ./...
+      - name: coverage
+        run: |
+          GOWORK=off go tool cover -func=coverage.out | tail -1
+          total="$(GOWORK=off go tool cover -func=coverage.out | awk '/^total:/ {sub("%","",$3); print $3}')"
+          awk -v t="$total" 'BEGIN { if (t+0 < 87) { print "coverage below 87%: " t "%"; exit 1 } }'
+      - name: benchmark smoke
+        run: GOWORK=off go test -run '^$' -bench . -benchtime 1x ./...
+      - name: fuzz smoke
+        run: |
+          set -euo pipefail
+          for target in FuzzUnmarshalJSON FuzzUnmarshalYAML; do
+            echo "== ${target}"
+            GOWORK=off go test -run '^$' -fuzz "^${target}$" -fuzztime 5s .
+          done
+      - name: install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+      - name: golangci-lint
+        run: GOWORK=off "$(go env GOPATH)/bin/golangci-lint" run --config ../.golangci.yml ./...
+
+  serializer-test-windows:
+    name: serializer test (windows/amd64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: serializer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: serializer/go.mod
+          cache-dependency-path: serializer/go.sum
+      - name: gofmt
+        run: |
+          $unformatted = gofmt -l .
+          if ($unformatted) {
+            Write-Error "gofmt needed for:`n$unformatted"
+            exit 1
+          }
+      - name: go vet
+        run: go vet ./...
+        env:
+          GOWORK: "off"
+      - name: go test -race
+        run: go test -race -count=1 ./...
+        env:
+          GOWORK: "off"
+
+  serializer-cross-build:
+    name: serializer build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: serializer
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux/arm64, goos: linux, goarch: arm64 }
+          - { target: windows/amd64, goos: windows, goarch: amd64 }
+          - { target: darwin/arm64, goos: darwin, goarch: arm64 }
+          - { target: solaris/amd64, goos: solaris, goarch: amd64 }
+          - { target: aix/ppc64, goos: aix, goarch: ppc64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: serializer/go.mod
+          cache-dependency-path: serializer/go.sum
+      - name: go build
+        run: GOWORK=off GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build ./...
+      - name: compile tests (build tags)
+        run: GOWORK=off GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go test -c -o /dev/null .
+
+
+  errorx-test:
+    name: errorx test (race, linux/amd64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: errorx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: errorx/go.mod
+          cache-dependency-path: |
+            errorx/go.sum
+            errorx/internal/gormcontract/go.sum
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed for:"; echo "$unformatted"; exit 1
+          fi
+      - name: go vet
+        run: GOWORK=off go vet ./...
+      - name: go mod tidy (module must be tidy)
+        run: GOWORK=off go mod tidy -diff
+      - name: fuzz smoke (FromDBError)
+        run: GOWORK=off go test -run='^$' -fuzz=FuzzFromDBError -fuzztime=10s .
+      - name: fuzz smoke (UnmarshalJSON)
+        run: GOWORK=off go test -run='^$' -fuzz=FuzzUnmarshalJSON -fuzztime=5s .
+      - name: go test -race
+        run: GOWORK=off go test -race -count=1 ./...
+      - name: coverage
+        run: |
+          GOWORK=off go test -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -1
+          total="$(go tool cover -func=coverage.out | awk '/^total:/ {sub("%","",$3); print $3}')"
+          awk -v t="$total" 'BEGIN { if (t+0 < 100) { print "coverage below 100%: " t "%"; exit 1 } }'
+      - name: runtime dependency guard
+        run: |
+          # errorx 的运行时依赖不得包含 net/http 与 gorm.io（gorm 仅存在于独立契约测试模块）。
+          if GOWORK=off go list -deps . | grep -E '^(net/http|gorm\.io/)' ; then
+            echo "errorx runtime deps must not include net/http or gorm"; exit 1
+          fi
+      - name: GORM contract test (separate module)
+        working-directory: errorx/internal/gormcontract
+        run: |
+          GOWORK=off go mod tidy -diff
+          GOWORK=off go test -count=1 ./...
+      - name: install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+      - name: golangci-lint
+        run: GOWORK=off "$(go env GOPATH)/bin/golangci-lint" run --config ../.golangci.yml ./...
+
+  errorx-cross-build:
+    name: errorx build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: errorx
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux/amd64, goos: linux, goarch: amd64 }
+          - { target: darwin/arm64, goos: darwin, goarch: arm64 }
+          - { target: windows/amd64, goos: windows, goarch: amd64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: errorx/go.mod
+          cache-dependency-path: errorx/go.sum
+      - name: go build
+        run: GOWORK=off GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build ./...
 
   fuzz-smoke:
     name: fuzz smoke (5s per target)

@@ -15,5 +15,13 @@
 # vendor/
 
 # Local toolchain and Go caches (installed by `make tools`)
-.tools/
 .cache/
+.gocache/
+.golangci-cache/
+.gopath/
+.tmp-winrm/
+.tools/
+
+# Python bytecode (cryptoutil KAT generator)
+__pycache__/
+*.pyc
