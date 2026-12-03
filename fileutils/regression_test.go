@@ -20,14 +20,22 @@ func TestValidatePathAcceptsNormalizedForms(t *testing.T) {
 		"./rel/file",
 		"a//b",
 		"/tmp/./x",
-		"/tmp/dir/../sibling", // 含 .. 的路径仍然拒绝，见下
+		"/tmp/dir/../sibling", // 规范化后为 /tmp/sibling，非逃逸
+		"a/../b",              // 规范化后为 b
 	}
-	for _, p := range valid[:4] {
+	for _, p := range valid {
 		require.NoError(t, ValidatePath(ctx, p), "path %q should be valid", p)
 	}
-	require.Error(t, ValidatePath(ctx, valid[4]))
-	require.Error(t, ValidatePath(ctx, "../escape"))
-	require.Error(t, ValidatePath(ctx, "a/../../b"))
+	for _, p := range []string{
+		"../escape",
+		"a/../../b",
+		"..",
+	} {
+		require.Error(t, ValidatePath(ctx, p), "path %q should be rejected", p)
+	}
+
+	// 绝对路径中的 ".." 不会越过根目录，规范化后仍是合法绝对路径。
+	require.NoError(t, ValidatePath(ctx, "/tmp/../../escape"))
 }
 
 func TestValidateAndGetFileInfoCanceledContext(t *testing.T) {
@@ -59,9 +67,7 @@ func TestCopyFileCreatesDeepParentAndPreservesMode(t *testing.T) {
 
 	info, err := os.Stat(dst)
 	require.NoError(t, err)
-	if runtime.GOOS != "windows" {
-		assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
-	}
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
 
 	// 已存在的目标也应被源权限替换，而不是保留旧权限。
 	existing := filepath.Join(dir, "existing.txt")
@@ -69,15 +75,10 @@ func TestCopyFileCreatesDeepParentAndPreservesMode(t *testing.T) {
 	require.NoError(t, CopyFile(context.Background(), src, existing))
 	info, err = os.Stat(existing)
 	require.NoError(t, err)
-	if runtime.GOOS != "windows" {
-		assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
-	}
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
 }
 
 func TestCopyFileReplacesSymlinkInsteadOfFollowing(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	dir := t.TempDir()
 	outside := filepath.Join(dir, "outside.txt")
 	require.NoError(t, os.WriteFile(outside, []byte("outside"), 0o644))
@@ -102,9 +103,6 @@ func TestCopyFileReplacesSymlinkInsteadOfFollowing(t *testing.T) {
 }
 
 func TestCopyDirRejectsSymlinkOverDirectory(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src")
 	dst := filepath.Join(dir, "dst")
@@ -198,9 +196,6 @@ func TestMoveCrossDeviceKeepsPreExistingTemp(t *testing.T) {
 }
 
 func TestRemoveDanglingSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	dir := t.TempDir()
 	link := filepath.Join(dir, "dangling")
 	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), link))
@@ -272,9 +267,6 @@ func TestWriteReaderToFileCleansTempOnError(t *testing.T) {
 }
 
 func TestWriteReaderToFileDefaultsZeroMode(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix permission bits are not meaningful on Windows")
-	}
 	dir := t.TempDir()
 	target := filepath.Join(dir, "out.txt")
 	require.NoError(t, WriteReaderToFile(context.Background(), strings.NewReader("x"), target, 0, false))
@@ -316,9 +308,6 @@ func TestCopyDirRejectsSymlinkDestination(t *testing.T) {
 }
 
 func TestCopyDirReadOnlySource(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix permission bits are not meaningful on Windows")
-	}
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	require.NoError(t, os.MkdirAll(filepath.Join(src, "sub"), 0o755))

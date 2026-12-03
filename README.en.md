@@ -119,15 +119,18 @@ ctx := context.Background()
 err := fileutils.CopyFile(ctx, "src.bin", "dst.bin") // same-directory temp file + atomic rename
 err = fileutils.Move(ctx, "old.bin", "new.bin")      // falls back to copy + delete across filesystems
 err = fileutils.SafeRemoveAll(ctx, "tmp")            // supports context cancellation
-err = fileutils.EnsureDir("data/cache")
+err = fileutils.MkdirAll(ctx, "data/cache", 0o755)   // create directories recursively
 ```
 
 Behavior and security constraints:
 
+- Supported platforms: Linux, macOS and BSD-like systems; Windows, plan9 and other non-Unix platforms have no implementation and cannot compile this package.
 - `CopyFile` / `WriteReaderToFile` use a same-directory temp file + atomic `rename`, preserving the source mode and mtime; `WriteReaderToFile(..., overwrite=false)` uses a hard link so a concurrently created file is never overwritten.
-- `Move` only falls back to copy + delete on a genuine cross-device error; temporary paths are unique.
+- `CopyDir` / `SyncNewFiles` preserve only content, permission bits and mtime; ownership, ACLs, xattrs, setuid/setgid bits, hard links and sparse files are not preserved.
+- `Move` only falls back to copy + delete on a genuine cross-device error; temporary paths are unique. If the destination is written but deleting the source fails, the returned error states that the target was written.
 - `CopyDir` rejects a symlink source directory; symlinks inside the tree are copied as links. A destination inside the source returns `ErrDestinationInsideSource`.
 - Private-key I/O rejects symlinks, checks ownership/mode and replaces atomically; only directories created by the call are tightened.
+- `ValidatePath` rejects only genuine relative escapes (cleaned path is `..` or starts with `../`); `a/../b` is valid.
 
 ### cryptoutil
 

@@ -1,13 +1,15 @@
+//go:build unix
+
 package fileutils
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"time"
-
-	"emperror.dev/errors"
 )
 
 // CopyFile 从源路径复制单个文件到目标路径。
@@ -31,86 +33,93 @@ func copyFile(ctx context.Context, src, dst string, overwrite bool) error {
 		return err
 	}
 	if err := ValidatePath(ctx, src); err != nil {
-		return errors.WithMessage(err, "源路径校验失败")
+		return fmt.Errorf("源路径校验失败: %w", err)
 	}
 	if err := ValidatePath(ctx, dst); err != nil {
-		return errors.WithMessage(err, "目标路径校验失败")
+		return fmt.Errorf("目标路径校验失败: %w", err)
 	}
 
 	srcInfo, err := os.Stat(src)
 	if err != nil {
-		return errors.WithMessagef(err, "获取源文件信息失败, src=%s", src)
+		return fmt.Errorf("获取源文件信息失败, src=%s: %w", src, err)
 	}
 	if srcInfo.IsDir() {
-		return errors.Errorf("源路径是目录，无法复制为文件, src=%s", src)
+		return fmt.Errorf("源路径是目录，无法复制为文件, src=%s", src)
 	}
 	if !srcInfo.Mode().IsRegular() {
-		return errors.Errorf("源路径不是普通文件，无法复制, src=%s, mode=%s", src, srcInfo.Mode())
+		return fmt.Errorf("源路径不是普通文件，无法复制, src=%s, mode=%s", src, srcInfo.Mode())
 	}
 
-	dst = CleanPath(dst)
+	dst = cleanPath(dst)
 	dstInfo, err := os.Lstat(dst)
 	if err == nil {
 		if dstInfo.IsDir() {
 			dst = filepath.Join(dst, filepath.Base(src))
 			if joinedInfo, joinErr := os.Lstat(dst); joinErr == nil {
 				if joinedInfo.IsDir() {
-					return errors.Errorf("目标路径是目录，无法写入文件, dst=%s", dst)
+					return fmt.Errorf("目标路径是目录，无法写入文件, dst=%s", dst)
 				}
-				if IsSameFile(srcInfo, joinedInfo) {
+				if os.SameFile(srcInfo, joinedInfo) {
 					return nil
 				}
 				if !overwrite {
-					return errors.WithMessagef(os.ErrExist, "目标文件已存在, dst=%s", dst)
+					return errFileExists(dst)
 				}
 			} else if !errors.Is(joinErr, os.ErrNotExist) {
-				return errors.WithMessagef(joinErr, "检查目标路径失败, dst=%s", dst)
+				return fmt.Errorf("检查目标路径失败, dst=%s: %w", dst, joinErr)
 			}
-		} else if IsSameFile(srcInfo, dstInfo) {
+		} else if os.SameFile(srcInfo, dstInfo) {
 			return nil
 		} else if !overwrite {
-			return errors.WithMessagef(os.ErrExist, "目标文件已存在, dst=%s", dst)
+			return errFileExists(dst)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return errors.WithMessagef(err, "检查目标路径失败, dst=%s", dst)
+		return fmt.Errorf("检查目标路径失败, dst=%s: %w", dst, err)
+	}
+
+	// 通过符号链接指向自身时（例如 src 与 dst 是同一路径的链接写法），
+	// os.SameFile 无法识别链接 inode 与目标 inode，需解析后比较；否则会把
+	// 链接本身替换成普通文件。
+	if sameResolvedPath(src, dst) {
+		return nil
 	}
 
 	if err := EnsureParentDir(ctx, dst); err != nil {
-		return errors.WithMessage(err, "确保父目录存在失败")
+		return fmt.Errorf("确保父目录存在失败: %w", err)
 	}
 
 	srcFile, err := os.Open(src) // #nosec G304 -- caller-provided source path
 	if err != nil {
-		return errors.WithMessagef(err, "打开源文件失败, src=%s", src)
+		return fmt.Errorf("打开源文件失败, src=%s: %w", src, err)
 	}
 	defer func() { _ = srcFile.Close() }()
 
 	tempFile, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
 	if err != nil {
-		return errors.WithMessagef(err, "创建目标临时文件失败, dst=%s", dst)
+		return fmt.Errorf("创建目标临时文件失败, dst=%s: %w", dst, err)
 	}
 	tempPath := tempFile.Name()
 	defer func() { _ = os.Remove(tempPath) }()
 
 	if err := tempFile.Chmod(srcInfo.Mode().Perm()); err != nil {
 		_ = tempFile.Close()
-		return errors.WithMessagef(err, "设置临时文件权限失败, temp=%s", tempPath)
+		return fmt.Errorf("设置临时文件权限失败, temp=%s: %w", tempPath, err)
 	}
 
 	buffer := make([]byte, 64*1024)
 	if _, err := io.CopyBuffer(tempFile, ctxReader{ctx: ctx, r: srcFile}, buffer); err != nil {
 		_ = tempFile.Close()
-		return errors.WithMessage(err, "复制文件内容失败")
+		return fmt.Errorf("复制文件内容失败: %w", err)
 	}
 	if err := tempFile.Sync(); err != nil {
 		_ = tempFile.Close()
-		return errors.WithMessage(err, "同步目标文件到磁盘失败")
+		return fmt.Errorf("同步目标文件到磁盘失败: %w", err)
 	}
 	if err := tempFile.Close(); err != nil {
-		return errors.WithMessage(err, "关闭目标临时文件失败")
+		return fmt.Errorf("关闭目标临时文件失败: %w", err)
 	}
 	if err := os.Chtimes(tempPath, time.Now(), srcInfo.ModTime()); err != nil {
-		return errors.WithMessagef(err, "设置文件时间失败, temp=%s", tempPath)
+		return fmt.Errorf("设置文件时间失败, temp=%s: %w", tempPath, err)
 	}
 	if !overwrite {
 		return createExclusiveFromTemp(ctx, tempPath, dst)
@@ -128,15 +137,15 @@ func copySymlink(ctx context.Context, src, dst string) error {
 		return err
 	}
 	if err := ValidatePath(ctx, src); err != nil {
-		return errors.WithMessage(err, "源路径校验失败")
+		return fmt.Errorf("源路径校验失败: %w", err)
 	}
 	if err := ValidatePath(ctx, dst); err != nil {
-		return errors.WithMessage(err, "目标路径校验失败")
+		return fmt.Errorf("目标路径校验失败: %w", err)
 	}
 
 	linkTarget, err := os.Readlink(src)
 	if err != nil {
-		return errors.WithMessagef(err, "读取符号链接失败, src=%s", src)
+		return fmt.Errorf("读取符号链接失败, src=%s: %w", src, err)
 	}
 
 	dstInfo, lErr := os.Lstat(dst)
@@ -148,22 +157,22 @@ func copySymlink(ctx context.Context, src, dst string) error {
 			}
 		}
 		if dstInfo.IsDir() {
-			return errors.Errorf("目标路径是目录，拒绝用符号链接覆盖, dst=%s", dst)
+			return fmt.Errorf("目标路径是目录，拒绝用符号链接覆盖, dst=%s", dst)
 		}
 		if err := os.Remove(dst); err != nil {
-			return errors.WithMessagef(err, "清理已存在的目标路径失败, dst=%s", dst)
+			return fmt.Errorf("清理已存在的目标路径失败, dst=%s: %w", dst, err)
 		}
 	case !errors.Is(lErr, os.ErrNotExist):
-		return errors.WithMessagef(lErr, "检查目标路径失败, dst=%s", dst)
+		return fmt.Errorf("检查目标路径失败, dst=%s: %w", dst, lErr)
 	}
 
 	if err := os.Symlink(linkTarget, dst); err != nil {
-		return errors.WithMessagef(
-			err,
-			"创建符号链接失败, src=%s, dst=%s, link_target=%s",
+		return fmt.Errorf(
+			"创建符号链接失败, src=%s, dst=%s, link_target=%s: %w",
 			src,
 			dst,
 			linkTarget,
+			err,
 		)
 	}
 	return nil
@@ -176,8 +185,14 @@ func copySymlink(ctx context.Context, src, dst string) error {
 // dst 是已存在目录则复制为 dst/<src 的目录名>。
 //
 // 源目录本身不能是符号链接；目录树内部的符号链接按链接本身复制，不跟随链接目标。
+// src 与 dst 解析符号链接后指向同一路径时直接返回 nil（no-op），不会创建嵌套
+// 目录；dst 本身是指向 src 的符号链接也属于该情况，需要按独立目录处理时请
+// 先对 dst 调用 filepath.EvalSymlinks。
 // 目标位于源内部时返回 ErrDestinationInsideSource，避免无限递归。若本次调用
 // 新建了目标目录，复制失败会尽力删除该目录；若目标已存在，已复制的条目会保留。
+//
+// 复制只保证文件内容、权限位与 mtime 一致；属主/属组、ACL、xattr、
+// setuid/setgid/sticky 位、硬链接关系与稀疏文件不会被保留。
 //
 // 示例:
 //
@@ -194,43 +209,49 @@ func copyDir(ctx context.Context, src, dst string, copyContents bool, depth int)
 		return err
 	}
 	if depth > maxCopyDepth {
-		return errors.Errorf("复制目录层级超过上限 %d, src=%s", maxCopyDepth, src)
+		return fmt.Errorf("复制目录层级超过上限 %d, src=%s", maxCopyDepth, src)
 	}
 	if err := ValidatePath(ctx, src); err != nil {
-		return errors.WithMessage(err, "源路径校验失败")
+		return fmt.Errorf("源路径校验失败: %w", err)
 	}
 	if err := ValidatePath(ctx, dst); err != nil {
-		return errors.WithMessage(err, "目标路径校验失败")
+		return fmt.Errorf("目标路径校验失败: %w", err)
 	}
 
 	srcInfo, err := os.Lstat(src)
 	if err != nil {
-		return errors.WithMessagef(err, "获取源目录信息失败, src=%s", src)
+		return fmt.Errorf("获取源目录信息失败, src=%s: %w", src, err)
 	}
 	if srcInfo.Mode()&os.ModeSymlink != 0 {
-		return errors.Errorf("源目录不能是符号链接, src=%s", src)
+		return fmt.Errorf("源目录不能是符号链接, src=%s", src)
 	}
 	if !srcInfo.IsDir() {
-		return errors.Errorf("源路径不是目录，无法复制为目录, src=%s", src)
+		return fmt.Errorf("源路径不是目录，无法复制为目录, src=%s", src)
 	}
 
-	dst = CleanPath(dst)
+	// 同一路径（含通过符号链接指向同一目录的写法）直接 no-op，避免
+	// copyContents=true 被误报“目标位于源内部”，或 false 时创建 src/src 嵌套。
+	if sameResolvedPath(src, dst) {
+		return nil
+	}
+
+	dst = cleanPath(dst)
 	dest := dst
 	if !copyContents {
 		dstInfo, statErr := os.Lstat(dst)
 		switch {
 		case statErr == nil:
 			if dstInfo.Mode()&os.ModeSymlink != 0 {
-				return errors.Errorf("目标路径不能是符号链接, dst=%s", dst)
+				return fmt.Errorf("目标路径不能是符号链接, dst=%s", dst)
 			}
-			if IsSameFile(srcInfo, dstInfo) {
+			if os.SameFile(srcInfo, dstInfo) {
 				return nil
 			}
 			if dstInfo.IsDir() {
 				dest = filepath.Join(dst, filepath.Base(src))
 			}
 		case !errors.Is(statErr, os.ErrNotExist):
-			return errors.WithMessagef(statErr, "检查目标路径失败, dst=%s", dst)
+			return fmt.Errorf("检查目标路径失败, dst=%s: %w", dst, statErr)
 		}
 	}
 
@@ -244,9 +265,9 @@ func copyDir(ctx context.Context, src, dst string, copyContents bool, depth int)
 	case errors.Is(statErr, os.ErrNotExist):
 		created = true
 	case statErr != nil:
-		return errors.WithMessagef(statErr, "检查目标目录失败, dest=%s", dest)
+		return fmt.Errorf("检查目标目录失败, dest=%s: %w", dest, statErr)
 	case destInfo.Mode()&os.ModeSymlink != 0:
-		return errors.Errorf("目标路径不能是符号链接, dest=%s", dest)
+		return fmt.Errorf("目标路径不能是符号链接, dest=%s", dest)
 	}
 	if created {
 		// 仅清理本次调用新建的目标目录；已存在目录中的条目可能属于用户，
@@ -264,12 +285,12 @@ func copyDir(ctx context.Context, src, dst string, copyContents bool, depth int)
 		mkdirPerm |= 0o700
 	}
 	if err := MkdirAll(ctx, dest, mkdirPerm); err != nil {
-		return errors.WithMessagef(err, "创建目标目录失败, dest=%s", dest)
+		return fmt.Errorf("创建目标目录失败, dest=%s: %w", dest, err)
 	}
 
 	entries, err := os.ReadDir(src)
 	if err != nil {
-		return errors.WithMessagef(err, "读取源目录条目失败, src=%s", src)
+		return fmt.Errorf("读取源目录条目失败, src=%s: %w", src, err)
 	}
 
 	for _, entry := range entries {
@@ -281,7 +302,7 @@ func copyDir(ctx context.Context, src, dst string, copyContents bool, depth int)
 
 		entryInfo, err := entry.Info()
 		if err != nil {
-			return errors.WithMessagef(err, "获取条目信息失败, entry_name=%s", entry.Name())
+			return fmt.Errorf("获取条目信息失败, entry_name=%s: %w", entry.Name(), err)
 		}
 
 		// 目标已存在同名条目且类型不匹配时明确报错。尤其不能把“源文件、
@@ -290,39 +311,39 @@ func copyDir(ctx context.Context, src, dst string, copyContents bool, depth int)
 		targetInfo, targetErr := os.Lstat(dstPath)
 		if targetErr == nil {
 			if entryInfo.IsDir() && !targetInfo.IsDir() {
-				return errors.WithMessagef(ErrPathExist, "目标已存在同名非目录，无法用目录覆盖, src_path=%s, dst_path=%s", srcPath, dstPath)
+				return fmt.Errorf("目标已存在同名非目录，无法用目录覆盖, src_path=%s, dst_path=%s: %w", srcPath, dstPath, ErrPathExist)
 			}
 			if !entryInfo.IsDir() && targetInfo.IsDir() {
-				return errors.WithMessagef(ErrPathExist, "目标已存在同名目录，无法用文件或链接覆盖, src_path=%s, dst_path=%s", srcPath, dstPath)
+				return fmt.Errorf("目标已存在同名目录，无法用文件或链接覆盖, src_path=%s, dst_path=%s: %w", srcPath, dstPath, ErrPathExist)
 			}
 		} else if !errors.Is(targetErr, os.ErrNotExist) {
-			return errors.WithMessagef(targetErr, "检查目标条目失败, dst_path=%s", dstPath)
+			return fmt.Errorf("检查目标条目失败, dst_path=%s: %w", dstPath, targetErr)
 		}
 
 		switch {
 		case entryInfo.Mode()&os.ModeSymlink != 0:
 			if err := copySymlink(ctx, srcPath, dstPath); err != nil {
-				return errors.WithMessagef(err, "复制符号链接失败, src_path=%s, dst_path=%s", srcPath, dstPath)
+				return fmt.Errorf("复制符号链接失败, src_path=%s, dst_path=%s: %w", srcPath, dstPath, err)
 			}
 		case entryInfo.IsDir():
 			if err := copyDir(ctx, srcPath, dstPath, true, depth+1); err != nil {
-				return errors.WithMessagef(err, "复制子目录失败, src_path=%s, dst_path=%s", srcPath, dstPath)
+				return fmt.Errorf("复制子目录失败, src_path=%s, dst_path=%s: %w", srcPath, dstPath, err)
 			}
 		case entryInfo.Mode().IsRegular():
 			if err := CopyFile(ctx, srcPath, dstPath); err != nil {
-				return errors.WithMessagef(err, "复制文件失败, src_path=%s, dst_path=%s", srcPath, dstPath)
+				return fmt.Errorf("复制文件失败, src_path=%s, dst_path=%s: %w", srcPath, dstPath, err)
 			}
 		default:
-			return errors.Errorf("不支持的文件类型, src_path=%s, mode=%s", srcPath, entryInfo.Mode())
+			return fmt.Errorf("不支持的文件类型, src_path=%s, mode=%s", srcPath, entryInfo.Mode())
 		}
 	}
 
 	if created {
 		if err := os.Chmod(dest, srcInfo.Mode().Perm()); err != nil {
-			return errors.WithMessagef(err, "恢复目录权限失败, dest=%s", dest)
+			return fmt.Errorf("恢复目录权限失败, dest=%s: %w", dest, err)
 		}
 		if err := os.Chtimes(dest, srcInfo.ModTime(), srcInfo.ModTime()); err != nil {
-			return errors.WithMessagef(err, "设置目录时间失败, dest=%s", dest)
+			return fmt.Errorf("设置目录时间失败, dest=%s: %w", dest, err)
 		}
 	}
 	return nil
@@ -344,43 +365,43 @@ func syncNewFiles(ctx context.Context, src, dst string, copyContents bool, depth
 		return err
 	}
 	if depth > maxCopyDepth {
-		return errors.Errorf("同步目录层级超过上限 %d, src=%s", maxCopyDepth, src)
+		return fmt.Errorf("同步目录层级超过上限 %d, src=%s", maxCopyDepth, src)
 	}
 	if err := ValidatePath(ctx, src); err != nil {
-		return errors.WithMessage(err, "源路径校验失败")
+		return fmt.Errorf("源路径校验失败: %w", err)
 	}
 	if err := ValidatePath(ctx, dst); err != nil {
-		return errors.WithMessage(err, "目标路径校验失败")
+		return fmt.Errorf("目标路径校验失败: %w", err)
 	}
 
 	srcInfo, err := os.Lstat(src)
 	if err != nil {
-		return errors.WithMessagef(err, "获取源路径信息失败, src=%s", src)
+		return fmt.Errorf("获取源路径信息失败, src=%s: %w", src, err)
 	}
 	if srcInfo.Mode()&os.ModeSymlink != 0 {
-		return errors.Errorf("源路径不能是符号链接, src=%s", src)
+		return fmt.Errorf("源路径不能是符号链接, src=%s", src)
 	}
 
 	if !srcInfo.IsDir() {
 		if !srcInfo.Mode().IsRegular() {
-			return errors.Errorf("源路径不是普通文件，无法同步, src=%s, mode=%s", src, srcInfo.Mode())
+			return fmt.Errorf("源路径不是普通文件，无法同步, src=%s, mode=%s", src, srcInfo.Mode())
 		}
-		target := CleanPath(dst)
+		target := cleanPath(dst)
 		dstInfo, statErr := os.Lstat(target)
 		if statErr == nil {
-			if IsSameFile(srcInfo, dstInfo) {
+			if os.SameFile(srcInfo, dstInfo) {
 				return nil
 			}
 			if dstInfo.IsDir() {
 				target = filepath.Join(target, filepath.Base(src))
 			}
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return errors.WithMessagef(statErr, "检查目标路径失败, dst=%s", target)
+			return fmt.Errorf("检查目标路径失败, dst=%s: %w", target, statErr)
 		}
 		if _, err := os.Lstat(target); err == nil {
 			return nil
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return errors.WithMessagef(err, "检查目标文件失败, dst_path=%s", target)
+			return fmt.Errorf("检查目标文件失败, dst_path=%s: %w", target, err)
 		}
 		if err := copyFile(ctx, src, target, false); err != nil {
 			if errors.Is(err, os.ErrExist) {
@@ -391,23 +412,23 @@ func syncNewFiles(ctx context.Context, src, dst string, copyContents bool, depth
 		return nil
 	}
 
-	dst = CleanPath(dst)
+	dst = cleanPath(dst)
 	dest := dst
 	if !copyContents {
 		dstInfo, statErr := os.Lstat(dst)
 		switch {
 		case statErr == nil:
 			if dstInfo.Mode()&os.ModeSymlink != 0 {
-				return errors.Errorf("目标路径不能是符号链接, dst=%s", dst)
+				return fmt.Errorf("目标路径不能是符号链接, dst=%s", dst)
 			}
-			if IsSameFile(srcInfo, dstInfo) {
+			if os.SameFile(srcInfo, dstInfo) {
 				return nil
 			}
 			if dstInfo.IsDir() {
 				dest = filepath.Join(dst, filepath.Base(src))
 			}
 		case !errors.Is(statErr, os.ErrNotExist):
-			return errors.WithMessagef(statErr, "检查目标路径失败, dst=%s", dst)
+			return fmt.Errorf("检查目标路径失败, dst=%s: %w", dst, statErr)
 		}
 	}
 
@@ -421,9 +442,9 @@ func syncNewFiles(ctx context.Context, src, dst string, copyContents bool, depth
 	case errors.Is(statErr, os.ErrNotExist):
 		created = true
 	case statErr != nil:
-		return errors.WithMessagef(statErr, "检查目标目录失败, dest=%s", dest)
+		return fmt.Errorf("检查目标目录失败, dest=%s: %w", dest, statErr)
 	case destInfo.Mode()&os.ModeSymlink != 0:
-		return errors.Errorf("目标路径不能是符号链接, dest=%s", dest)
+		return fmt.Errorf("目标路径不能是符号链接, dest=%s", dest)
 	}
 
 	if created {
@@ -440,12 +461,12 @@ func syncNewFiles(ctx context.Context, src, dst string, copyContents bool, depth
 		mkdirPerm |= 0o700
 	}
 	if err := MkdirAll(ctx, dest, mkdirPerm); err != nil {
-		return errors.WithMessagef(err, "创建目标目录失败, dest=%s", dest)
+		return fmt.Errorf("创建目标目录失败, dest=%s: %w", dest, err)
 	}
 
 	entries, err := os.ReadDir(src)
 	if err != nil {
-		return errors.WithMessagef(err, "读取源目录条目失败, src=%s", src)
+		return fmt.Errorf("读取源目录条目失败, src=%s: %w", src, err)
 	}
 
 	for _, entry := range entries {
@@ -457,7 +478,7 @@ func syncNewFiles(ctx context.Context, src, dst string, copyContents bool, depth
 
 		entryInfo, err := entry.Info()
 		if err != nil {
-			return errors.WithMessagef(err, "获取条目信息失败, entry_name=%s", entry.Name())
+			return fmt.Errorf("获取条目信息失败, entry_name=%s: %w", entry.Name(), err)
 		}
 
 		switch {
@@ -465,38 +486,38 @@ func syncNewFiles(ctx context.Context, src, dst string, copyContents bool, depth
 			if _, err := os.Lstat(dstPath); err == nil {
 				continue
 			} else if !errors.Is(err, os.ErrNotExist) {
-				return errors.WithMessagef(err, "检查目标路径失败, dst_path=%s", dstPath)
+				return fmt.Errorf("检查目标路径失败, dst_path=%s: %w", dstPath, err)
 			}
 			if err := copySymlink(ctx, srcPath, dstPath); err != nil {
-				return errors.WithMessagef(err, "同步符号链接失败, src_path=%s, dst_path=%s", srcPath, dstPath)
+				return fmt.Errorf("同步符号链接失败, src_path=%s, dst_path=%s: %w", srcPath, dstPath, err)
 			}
 		case entryInfo.IsDir():
 			if err := syncNewFiles(ctx, srcPath, dstPath, true, depth+1); err != nil {
-				return errors.WithMessagef(err, "同步子目录失败, src_path=%s, dst_path=%s", srcPath, dstPath)
+				return fmt.Errorf("同步子目录失败, src_path=%s, dst_path=%s: %w", srcPath, dstPath, err)
 			}
 		case entryInfo.Mode().IsRegular():
 			if _, err := os.Lstat(dstPath); err == nil {
 				continue
 			} else if !errors.Is(err, os.ErrNotExist) {
-				return errors.WithMessagef(err, "检查目标文件失败, dst_path=%s", dstPath)
+				return fmt.Errorf("检查目标文件失败, dst_path=%s: %w", dstPath, err)
 			}
 			if err := copyFile(ctx, srcPath, dstPath, false); err != nil {
 				if errors.Is(err, os.ErrExist) {
 					continue
 				}
-				return errors.WithMessagef(err, "复制新文件失败, src_path=%s, dst_path=%s", srcPath, dstPath)
+				return fmt.Errorf("复制新文件失败, src_path=%s, dst_path=%s: %w", srcPath, dstPath, err)
 			}
 		default:
-			return errors.Errorf("不支持的文件类型, src_path=%s, mode=%s", srcPath, entryInfo.Mode())
+			return fmt.Errorf("不支持的文件类型, src_path=%s, mode=%s", srcPath, entryInfo.Mode())
 		}
 	}
 
 	if created {
 		if err := os.Chmod(dest, srcInfo.Mode().Perm()); err != nil {
-			return errors.WithMessagef(err, "恢复目录权限失败, dest=%s", dest)
+			return fmt.Errorf("恢复目录权限失败, dest=%s: %w", dest, err)
 		}
 		if err := os.Chtimes(dest, srcInfo.ModTime(), srcInfo.ModTime()); err != nil {
-			return errors.WithMessagef(err, "设置目录时间失败, dest=%s", dest)
+			return fmt.Errorf("设置目录时间失败, dest=%s: %w", dest, err)
 		}
 	}
 	return nil

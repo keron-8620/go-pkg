@@ -164,9 +164,7 @@ func TestWriteReaderToFile(t *testing.T) {
 
 				fileInfo, err := os.Stat(tc.filePath)
 				assert.NoError(t, err)
-				if runtime.GOOS != "windows" {
-					assert.Equal(t, tc.fileMode, fileInfo.Mode().Perm())
-				}
+				assert.Equal(t, tc.fileMode, fileInfo.Mode().Perm())
 			}
 		})
 	}
@@ -187,6 +185,23 @@ func TestWriteReaderToFileWithTimeout(t *testing.T) {
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, context.DeadlineExceeded))
+}
+
+func TestWriteReaderToFileNoOverwriteErrorChain(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "exists.txt")
+	require.NoError(t, os.WriteFile(target, []byte("old"), 0o600))
+
+	err := WriteReaderToFile(context.Background(), strings.NewReader("new"), target, 0o644, false)
+	require.Error(t, err)
+	// 错误必须同时可被 os.ErrExist 与包内哨兵识别，且消息包含真实路径。
+	assert.ErrorIs(t, err, os.ErrExist)
+	assert.ErrorIs(t, err, ErrPathExist)
+	assert.Contains(t, err.Error(), "文件已存在: "+target)
+
+	data, readErr := os.ReadFile(target)
+	require.NoError(t, readErr)
+	assert.Equal(t, "old", string(data))
 }
 
 func TestWriteReaderToFileLargeContent(t *testing.T) {
@@ -244,9 +259,6 @@ func TestWriteReaderToFileBinaryContent(t *testing.T) {
 }
 
 func TestWriteReaderToFilePermissions(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix permission bits are not meaningful on Windows")
-	}
 	tempDir, err := os.MkdirTemp("", "write-perm-test")
 	assert.NoError(t, err)
 	defer func() { _ = os.RemoveAll(tempDir) }()
@@ -447,13 +459,21 @@ func TestCreateExclusiveFromTempFallbackWithoutHardlink(t *testing.T) {
 	if err != nil {
 		t.Skipf("/dev/shm unavailable: %v", err)
 	}
-	defer os.RemoveAll(shm)
+	t.Cleanup(func() { _ = os.RemoveAll(shm) })
 
 	tempPath := filepath.Join(shm, "temp")
 	dstPath := filepath.Join(t.TempDir(), "dst")
 	require.NoError(t, os.WriteFile(tempPath, []byte("fallback"), 0o600))
+	oldTime := time.Unix(1_600_000_000, 0)
+	require.NoError(t, os.Chtimes(tempPath, oldTime, oldTime))
+
 	require.NoError(t, createExclusiveFromTemp(context.Background(), tempPath, dstPath))
 	data, err := os.ReadFile(dstPath)
 	require.NoError(t, err)
 	assert.Equal(t, "fallback", string(data))
+
+	// 退化路径也必须恢复临时文件的 mtime。
+	info, err := os.Stat(dstPath)
+	require.NoError(t, err)
+	assert.Equal(t, oldTime.Unix(), info.ModTime().Unix())
 }

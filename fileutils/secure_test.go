@@ -3,7 +3,6 @@ package fileutils
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -21,11 +20,9 @@ func TestReadPrivateKeyFile(t *testing.T) {
 	assert.Equal(t, content, data)
 
 	require.NoError(t, os.Chmod(path, 0o644))
-	if runtime.GOOS != "windows" {
-		_, err = ReadPrivateKeyFile(path)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "权限过宽")
-	}
+	_, err = ReadPrivateKeyFile(path)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "权限过宽")
 
 	require.NoError(t, os.Chmod(path, 0o400))
 	_, err = ReadPrivateKeyFile(path)
@@ -33,9 +30,6 @@ func TestReadPrivateKeyFile(t *testing.T) {
 }
 
 func TestReadPrivateKeyFileRejectsSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	link := filepath.Join(dir, "link")
@@ -59,9 +53,7 @@ func TestWritePrivateKeyFile(t *testing.T) {
 	require.NoError(t, WritePrivateKeyFile(path, []byte("secret")))
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	if runtime.GOOS != "windows" {
-		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
-	}
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	data, err := ReadPrivateKeyFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("secret"), data)
@@ -74,9 +66,6 @@ func TestWritePrivateKeyFileEmptyData(t *testing.T) {
 }
 
 func TestWritePrivateKeyFileExistingDirNotTightened(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows uses ACLs, not Unix mode bits")
-	}
 	dir := filepath.Join(t.TempDir(), "shared")
 	require.NoError(t, os.Mkdir(dir, 0o755))
 	require.NoError(t, os.Chmod(dir, 0o755))
@@ -89,9 +78,6 @@ func TestWritePrivateKeyFileExistingDirNotTightened(t *testing.T) {
 }
 
 func TestWritePrivateKeyFileRejectsSymlinkDir(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	root := t.TempDir()
 	realDir := filepath.Join(root, "real")
 	require.NoError(t, os.Mkdir(realDir, 0o755))
@@ -111,9 +97,6 @@ func TestWritePrivateKeyFileRejectsSymlinkDir(t *testing.T) {
 }
 
 func TestWritePrivateKeyFileNewDirTightened(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows uses ACLs, not Unix mode bits")
-	}
 	dir := filepath.Join(t.TempDir(), "new", "keys")
 	require.NoError(t, WritePrivateKeyFile(filepath.Join(dir, "id_rsa"), []byte("secret")))
 	info, err := os.Stat(dir)

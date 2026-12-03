@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -127,9 +126,6 @@ func TestCopyDir(t *testing.T) {
 }
 
 func TestCopyDirWithSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	ctx := context.Background()
 	tempDir := t.TempDir()
 
@@ -179,9 +175,6 @@ func TestCopyDirWithSymlink(t *testing.T) {
 }
 
 func TestSyncNewFilesWithSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	ctx := context.Background()
 	tempDir := t.TempDir()
 
@@ -326,9 +319,6 @@ func TestSyncNewFiles(t *testing.T) {
 }
 
 func TestCopyDirRejectsRootSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	root := t.TempDir()
 	realDir := filepath.Join(root, "real")
 	require.NoError(t, os.Mkdir(realDir, 0o755))
@@ -342,9 +332,6 @@ func TestCopyDirRejectsRootSymlink(t *testing.T) {
 }
 
 func TestSyncNewFilesRejectsRootSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	root := t.TempDir()
 	realDir := filepath.Join(root, "real")
 	require.NoError(t, os.Mkdir(realDir, 0o755))

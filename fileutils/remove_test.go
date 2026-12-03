@@ -173,6 +173,8 @@ func TestDarwinProtectedPaths(t *testing.T) {
 		"/private/var",
 		"/private/etc",
 		"/Users",
+		"/USERS/john", // macOS 文件系统大小写不敏感，必须同样保护
+		"/users/john",
 		"/Volumes/disk",
 		"/cores",
 		"/bin",

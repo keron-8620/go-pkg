@@ -35,11 +35,11 @@ func checkPrivateKeyPermissions(info os.FileInfo) error {
 }
 
 func tightenPrivateKeyDir(dir string) error {
-	return os.Chmod(dir, 0o700)
+	return os.Chmod(dir, 0o700) // #nosec G302 -- 目录需要 0700（属主进入权限）
 }
 
 func syncDir(dir string) error {
-	f, err := os.Open(dir)
+	f, err := os.Open(dir) // #nosec G304 -- dir 由调用方校验/本包创建
 	if err != nil {
 		return err
 	}

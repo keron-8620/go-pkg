@@ -2,9 +2,11 @@ package fileutils
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -13,12 +15,10 @@ import (
 func TestMove(t *testing.T) {
 	ctx := context.Background()
 
-	// 创建临时目录
 	tempDir, err := os.MkdirTemp("", "test")
 	require.NoError(t, err)
 	defer func() { _ = os.RemoveAll(tempDir) }()
 
-	// 创建源文件
 	srcFile, err := os.CreateTemp(tempDir, "src")
 	require.NoError(t, err)
 	srcFilePath := srcFile.Name()
@@ -26,12 +26,10 @@ func TestMove(t *testing.T) {
 	require.NoError(t, err)
 	_ = srcFile.Close()
 
-	// 测试移动文件到新位置
 	dstFilePath := filepath.Join(tempDir, "dst.txt")
 	err = Move(ctx, srcFilePath, dstFilePath)
 	assert.NoError(t, err)
 
-	// 验证源文件不存在，目标文件存在
 	srcExists, err := pathExists(srcFilePath)
 	assert.NoError(t, err)
 	assert.False(t, srcExists)
@@ -40,17 +38,187 @@ func TestMove(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, dstExists)
 
-	// 测试移动文件到目录
 	subdirPath := filepath.Join(tempDir, "subdir")
-	err = os.Mkdir(subdirPath, 0755)
+	err = os.Mkdir(subdirPath, 0o755)
 	require.NoError(t, err)
 
 	err = Move(ctx, dstFilePath, subdirPath)
 	assert.NoError(t, err)
 
-	// 验证文件已移动到目录
 	movedFilePath := filepath.Join(subdirPath, "dst.txt")
 	movedExists, err := pathExists(movedFilePath)
 	assert.NoError(t, err)
 	assert.True(t, movedExists)
+}
+
+func TestMoveDirectory(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "sub"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "sub", "f.txt"), []byte("data"), 0o644))
+
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, Move(ctx, src, dst))
+
+	data, err := os.ReadFile(filepath.Join(dst, "sub", "f.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "data", string(data))
+	_, err = os.Lstat(src)
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+}
+
+func TestMoveReplacesExistingFile(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src.txt")
+	dst := filepath.Join(root, "dst.txt")
+	require.NoError(t, os.WriteFile(src, []byte("new"), 0o644))
+	require.NoError(t, os.WriteFile(dst, []byte("old"), 0o644))
+
+	require.NoError(t, Move(context.Background(), src, dst))
+	data, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	assert.Equal(t, "new", string(data))
+}
+
+func TestMoveSymlink(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target.txt")
+	require.NoError(t, os.WriteFile(target, []byte("target"), 0o644))
+	src := filepath.Join(root, "link")
+	require.NoError(t, os.Symlink("target.txt", src))
+
+	dst := filepath.Join(root, "moved-link")
+	require.NoError(t, Move(context.Background(), src, dst))
+
+	linkTarget, err := os.Readlink(dst)
+	require.NoError(t, err)
+	assert.Equal(t, "target.txt", linkTarget)
+	_, err = os.Lstat(src)
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+}
+
+func TestMoveRejectsNestedDestination(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	require.NoError(t, os.MkdirAll(src, 0o755))
+
+	err := Move(context.Background(), src, filepath.Join(src, "nested"))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrDestinationInsideSource)
+}
+
+func TestMoveCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := Move(ctx, "/tmp/a", "/tmp/b")
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+// crossDeviceDirs 返回位于不同文件系统上的源/目标根目录；/dev/shm 不可用时跳过。
+func crossDeviceDirs(t *testing.T) (string, string) {
+	t.Helper()
+	shm, err := os.MkdirTemp("/dev/shm", "fileutils-move-")
+	if err != nil {
+		t.Skipf("/dev/shm unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shm) })
+	return shm, t.TempDir()
+}
+
+func TestMoveCrossDeviceFilePreservesMetadata(t *testing.T) {
+	srcRoot, dstRoot := crossDeviceDirs(t)
+	src := filepath.Join(srcRoot, "src.txt")
+	require.NoError(t, os.WriteFile(src, []byte("cross-device"), 0o640))
+	mtime := time.Unix(1_600_000_000, 0)
+	require.NoError(t, os.Chtimes(src, mtime, mtime))
+
+	dst := filepath.Join(dstRoot, "dst.txt")
+	require.NoError(t, Move(context.Background(), src, dst))
+
+	data, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	assert.Equal(t, "cross-device", string(data))
+	info, err := os.Stat(dst)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+	assert.Equal(t, mtime.Unix(), info.ModTime().Unix())
+	_, err = os.Lstat(src)
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+}
+
+func TestMoveCrossDeviceDirectory(t *testing.T) {
+	srcRoot, dstRoot := crossDeviceDirs(t)
+	src := filepath.Join(srcRoot, "srcdir")
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "sub"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "sub", "f.txt"), []byte("dir-data"), 0o600))
+	require.NoError(t, os.Symlink("sub/f.txt", filepath.Join(src, "link")))
+
+	dst := filepath.Join(dstRoot, "dstdir")
+	require.NoError(t, Move(context.Background(), src, dst))
+
+	data, err := os.ReadFile(filepath.Join(dst, "sub", "f.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "dir-data", string(data))
+	linkTarget, err := os.Readlink(filepath.Join(dst, "link"))
+	require.NoError(t, err)
+	assert.Equal(t, "sub/f.txt", linkTarget)
+	_, err = os.Lstat(src)
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+}
+
+func TestMoveCrossDeviceSymlink(t *testing.T) {
+	srcRoot, dstRoot := crossDeviceDirs(t)
+	src := filepath.Join(srcRoot, "link")
+	require.NoError(t, os.Symlink("some/target", src))
+
+	dst := filepath.Join(dstRoot, "link")
+	require.NoError(t, Move(context.Background(), src, dst))
+
+	linkTarget, err := os.Readlink(dst)
+	require.NoError(t, err)
+	assert.Equal(t, "some/target", linkTarget)
+	_, err = os.Lstat(src)
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+}
+
+func TestMoveCrossDeviceSourceRemovalFailureIsPartialSuccess(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove files from a read-only directory")
+	}
+	srcRoot, dstRoot := crossDeviceDirs(t)
+	locked := filepath.Join(srcRoot, "locked")
+	require.NoError(t, os.Mkdir(locked, 0o755))
+	src := filepath.Join(locked, "src.txt")
+	require.NoError(t, os.WriteFile(src, []byte("partial"), 0o600))
+	require.NoError(t, os.Chmod(locked, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+	dst := filepath.Join(dstRoot, "dst.txt")
+	err := Move(context.Background(), src, dst)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "目标已写入")
+	dstData, readErr := os.ReadFile(dst)
+	require.NoError(t, readErr)
+	assert.Equal(t, "partial", string(dstData))
+	_, statErr := os.Lstat(src)
+	assert.NoError(t, statErr, "source should remain after a failed delete")
+}
+
+func TestMovePermissionErrorIsNotTreatedAsCrossDevice(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	require.NoError(t, os.Mkdir(srcDir, 0o755))
+	src := filepath.Join(srcDir, "f.txt")
+	require.NoError(t, os.WriteFile(src, []byte("x"), 0o600))
+	require.NoError(t, os.Chmod(srcDir, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(srcDir, 0o755) })
+
+	err := Move(context.Background(), src, filepath.Join(t.TempDir(), "dst.txt"))
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, os.ErrNotExist)
+	assert.Contains(t, err.Error(), "重命名失败")
 }

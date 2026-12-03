@@ -118,15 +118,18 @@ ctx := context.Background()
 err := fileutils.CopyFile(ctx, "src.bin", "dst.bin") // 同目录临时文件 + rename 原子替换
 err = fileutils.Move(ctx, "old.bin", "new.bin")      // 跨文件系统时降级为复制 + 删除
 err = fileutils.SafeRemoveAll(ctx, "tmp")            // 支持上下文取消
-err = fileutils.EnsureDir("data/cache")
+err = fileutils.MkdirAll(ctx, "data/cache", 0o755)   // 递归创建目录
 ```
 
 行为与安全约束：
 
+- 平台支持：Linux、macOS 与类 BSD 系统；Windows、plan9 等非 Unix 平台不提供实现，无法编译本包。
 - `CopyFile` / `WriteReaderToFile` 使用同目录临时文件 + `rename` 原子替换，保留源文件权限与 mtime；`WriteReaderToFile(..., overwrite=false)` 通过硬链接保证不覆盖并发创建的文件。
-- `Move` 只在真正的跨文件系统错误时降级为复制 + 删除，临时路径唯一。
+- `CopyDir` / `SyncNewFiles` 只保留文件内容、权限位与 mtime；属主/属组、ACL、xattr、setuid/setgid 位、硬链接关系与稀疏文件不会保留。
+- `Move` 只在真正的跨文件系统错误时降级为复制 + 删除，临时路径唯一；若目标已写入但删除源失败，会返回说明“目标已写入”的错误。
 - `CopyDir` 拒绝源目录本身是符号链接；树内符号链接按链接本身复制。目标位于源内部时返回 `ErrDestinationInsideSource`。
 - 私钥读写拒绝符号链接、检查属主/权限并原子替换；只收紧本次新建的目录。
+- `ValidatePath` 只拒绝真正的相对逃逸（清理后为 `..` 或以 `../` 开头），`a/../b` 合法。
 
 ### cryptoutil
 

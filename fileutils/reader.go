@@ -1,21 +1,50 @@
+//go:build unix
+
 package fileutils
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"emperror.dev/errors"
 )
+
+// errFileExists 构造“目标已存在”错误，同时满足：
+//   - errors.Is(err, os.ErrExist) == true
+//   - errors.Is(err, ErrPathExist) == true
+//   - 错误消息包含具体路径，便于排查
+func errFileExists(filePath string) error {
+	return &fileExistsError{path: filePath}
+}
+
+// fileExistsError 是同时匹配 os.ErrExist 与 ErrPathExist 的单行错误。
+// 使用自定义 Unwrap() []error 而不是 errors.Join，避免消息中混入换行，
+// 便于日志与命令行输出。
+type fileExistsError struct {
+	path string
+}
+
+func (e *fileExistsError) Error() string {
+	return fmt.Sprintf("文件已存在: %s", e.path)
+}
+
+func (e *fileExistsError) Unwrap() []error {
+	return []error{os.ErrExist, ErrPathExist}
+}
 
 // WriteReaderToFile 将 reader 中的内容原子写入 filePath。
 //
 // fileMode 为 0 时使用默认权限 0644；overwrite=false 时通过硬链接实现
-// “不存在才创建”的原子语义，不会覆盖并发写入的同名文件。在不支持硬链接
-// 的平台/文件系统（plan9、FAT/exFAT 等）上退化为 O_EXCL 复制，仍不会覆盖
-// 已有文件，但崩溃时可能留下部分目标文件。失败时会清理临时文件。
+// “不存在才创建”的原子语义，不会覆盖并发写入的同名文件。目标已存在且是
+// 普通文件时，返回的错误同时满足 errors.Is(err, os.ErrExist) 与
+// errors.Is(err, ErrPathExist)；目标为目录时无论 overwrite 取值都返回
+// ErrPathExist，避免把“类型错误”误报成“文件已存在”。在不支持硬链接的
+// 文件系统（FAT/exFAT、部分网络文件系统等）上退化为 O_EXCL 复制，仍不会
+// 覆盖已有文件，但崩溃时可能留下部分目标文件。
+// 失败时会清理临时文件。
 func WriteReaderToFile(
 	ctx context.Context,
 	fileReader io.Reader,
@@ -33,47 +62,52 @@ func WriteReaderToFile(
 		return errors.New("filePath 不能为空")
 	}
 	if err := ValidatePath(ctx, filePath); err != nil {
-		return errors.WithMessage(err, "路径校验失败")
+		return fmt.Errorf("路径校验失败: %w", err)
 	}
-	filePath = CleanPath(filePath)
+	filePath = cleanPath(filePath)
 	if fileMode == 0 {
 		fileMode = 0o644
 	}
 
-	if !overwrite {
-		if _, err := os.Lstat(filePath); err == nil {
-			return errors.NewWithDetails("文件已存在: %s", filePath)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return errors.WithMessagef(err, "检查文件状态失败: %s", filePath)
+	info, statErr := os.Lstat(filePath)
+	switch {
+	case statErr == nil:
+		if info.IsDir() {
+			return fmt.Errorf("%w: 目标路径是目录，无法覆盖文件: %s", ErrPathExist, filePath)
 		}
+		if !overwrite {
+			return errFileExists(filePath)
+		}
+	case !errors.Is(statErr, os.ErrNotExist):
+		return fmt.Errorf("检查文件状态失败: %s: %w", filePath, statErr)
 	}
 
 	dir := filepath.Dir(filePath)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return errors.WithMessagef(err, "创建目录失败: %s", dir)
+		return fmt.Errorf("创建目录失败: %s: %w", dir, err)
 	}
 
 	tempFile, err := os.CreateTemp(dir, "."+filepath.Base(filePath)+".tmp-*")
 	if err != nil {
-		return errors.WithMessagef(err, "创建临时文件失败: %s", dir)
+		return fmt.Errorf("创建临时文件失败: %s: %w", dir, err)
 	}
 	tempPath := tempFile.Name()
 	defer func() { _ = os.Remove(tempPath) }()
 
 	if _, err := io.Copy(tempFile, ctxReader{ctx: ctx, r: fileReader}); err != nil {
 		_ = tempFile.Close()
-		return errors.WithMessagef(err, "复制数据到临时文件失败: %s", tempPath)
+		return fmt.Errorf("复制数据到临时文件失败: %s: %w", tempPath, err)
 	}
 	if err := tempFile.Chmod(fileMode); err != nil {
 		_ = tempFile.Close()
-		return errors.WithMessagef(err, "设置临时文件权限失败: %s", tempPath)
+		return fmt.Errorf("设置临时文件权限失败: %s: %w", tempPath, err)
 	}
 	if err := tempFile.Sync(); err != nil {
 		_ = tempFile.Close()
-		return errors.WithMessagef(err, "同步临时文件失败: %s", tempPath)
+		return fmt.Errorf("同步临时文件失败: %s: %w", tempPath, err)
 	}
 	if err := tempFile.Close(); err != nil {
-		return errors.WithMessagef(err, "关闭临时文件失败: %s", tempPath)
+		return fmt.Errorf("关闭临时文件失败: %s: %w", tempPath, err)
 	}
 
 	if overwrite {
@@ -85,9 +119,9 @@ func WriteReaderToFile(
 
 	if err := createExclusiveFromTemp(ctx, tempPath, filePath); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return errors.NewWithDetails("文件已存在: %s", filePath)
+			return errFileExists(filePath)
 		}
-		return errors.WithMessagef(err, "创建目标文件失败: %s", filePath)
+		return fmt.Errorf("创建目标文件失败: %s: %w", filePath, err)
 	}
 	return nil
 }
