@@ -103,6 +103,9 @@ func copyFileOpts(ctx context.Context, src, dst string, overwrite bool, opts Cop
 		return fmt.Errorf("ensure parent directory: %w", err)
 	}
 
+	// 与 serializer 的原子写入（serializer/utils.go writeFileAtomic）模式一致：
+	// 临时文件 -> Chmod -> Sync -> Rename。两者是独立模块，无法共享实现；
+	// 改动其中一处时请同步检查另一处。
 	tempFile, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temporary destination file, dst=%s: %w", dst, err)
