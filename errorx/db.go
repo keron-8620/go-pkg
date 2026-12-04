@@ -50,7 +50,8 @@ type DBErrorMapper func(err error) (BizCode, bool)
 //   - 原始 err 会挂载为 cause；FromDBError 新建的错误（服务端 2xxxx / 外部依赖 3xxxx）
 //     会额外附带调用栈，栈顶帧指向 FromDBError 的调用方；
 //   - 错误链中已存在的 *Error 保留其原有栈（没有栈时也不会补栈），避免改变调用方
-//     错误实例的身份与更早的现场。
+//     错误实例的身份与更早的现场；CodeOK 归一为 CodeSystemError 的分支例外，
+//     会按需补栈。
 //
 // msg 为可选的覆盖文案：仅使用第一个参数 msg[0]；为空串或未传入时使用映射错误码的
 // 默认文案，多余参数会被忽略。
@@ -155,6 +156,12 @@ func matchesDBErrorCode(err error, code BizCode) bool {
 func matchesDBErrorCodeWith(mapper func(error) BizCode, err error, code BizCode) bool {
 	if err == nil {
 		return false
+	}
+	// 已包含 *Error 时只比较它的 Code()，与 Registry.IsDBErrorCode 和
+	// FromDBError（不覆盖已有 *Error 的码）保持一致。否则
+	// Wrap(errors.New("record not found"), CodeDBError) 会被文本兜底误判为 404。
+	if e, ok := FromError(err); ok {
+		return e.Code() == code
 	}
 	if IsCode(err, code) {
 		return true
@@ -309,7 +316,7 @@ func matchGormMessage(msg string) BizCode {
 // 两种形态都要覆盖，否则 Join(errors.New("record not found"), ...) 这类纯文本
 // 错误无法被 GORM/驱动规则识别。
 func matchErrorText(err error, depth int, match func(string) BizCode) BizCode {
-	if err == nil || depth >= maxErrorChainDepth {
+	if err == nil || isNilInterface(err) || depth >= maxErrorChainDepth {
 		return 0
 	}
 	if code := match(strings.ToLower(err.Error())); code != 0 {
@@ -340,8 +347,8 @@ var gormTextRules = []textRule{
 	{code: CodeModelValueRequired, keywords: []string{"model value required"}, exact: true},
 	{code: CodeModelAccessibleFieldsRequired, keywords: []string{"model accessible fields required"}, exact: true},
 	{code: CodeSubQueryRequired, keywords: []string{"sub query required"}, exact: true},
-	{code: CodeUnsupportedDriver, keywords: []string{"unsupported data type", "unsupported driver"}, exact: true},
-	{code: CodeInvalidData, keywords: []string{"unsupported data"}, exact: true},
+	{code: CodeUnsupportedDriver, keywords: []string{"unsupported driver"}, exact: true},
+	{code: CodeInvalidData, keywords: []string{"unsupported data type", "unsupported data"}, exact: true},
 	{code: CodeInvalidField, keywords: []string{"invalid field"}, exact: true},
 	{code: CodeEmptySlice, keywords: []string{"empty slice found"}, exact: true},
 	{code: CodeInvalidValueOfLength, keywords: []string{"invalid association values, length doesn't match"}, exact: true},
@@ -379,7 +386,21 @@ func matchDriverErrorText(err error) BizCode {
 
 // matchDriverMessage 对单层错误文案做驱动特征匹配。
 func matchDriverMessage(msg string) BizCode {
+	if isBareCheckConstraintViolation(msg) {
+		return CodeCheckConstraintViolated
+	}
 	return matchTextRules(msg, driverTextRules)
+}
+
+// isBareCheckConstraintViolation 识别不带错误号/SQLSTATE 的检查约束冲突文案：
+//   - MySQL 8: "check constraint 'age_check' is violated."
+//   - PostgreSQL 旧版: `check constraint "t_chk" of relation "t" is violated`
+//
+// 这两类文案既不含 "error 3819"/"violates check constraint"，也不含 SQLSTATE，
+// 只靠 driverTextRules 会退化为 CodeDBError。匹配要求以 "check constraint" 开头
+// 且包含 "is violated"，避免把 DDL 的 "failed to add check constraint" 误判为冲突。
+func isBareCheckConstraintViolation(msg string) bool {
+	return strings.HasPrefix(msg, "check constraint") && strings.Contains(msg, "is violated")
 }
 
 // driverTextRules 是数据库驱动原生错误到业务码的映射（按顺序匹配）。

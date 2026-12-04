@@ -7,6 +7,20 @@ import (
 	"runtime/debug"
 )
 
+// errAbortHandlerText 与 net/http.ErrAbortHandler 的错误文本一致。
+//
+// Recover 必须把 net/http 用于主动中止请求的 panic 原样向上传播；但 errorx 若在
+// 包级 import net/http，仅使用错误码/日志能力的 CLI 也会被迫链接 net/http
+// （实测二进制约增大 3.9MB）。因此这里按错误文本识别该控制信号，并原样 re-panic
+// 保持对象身份；文本契约由 fix_regression_test.go 中 import net/http 的测试钉住。
+const errAbortHandlerText = "net/http: abort Handler"
+
+// isErrAbortHandlerPanic 报告 p 是否为 net/http.ErrAbortHandler。
+func isErrAbortHandlerPanic(p any) bool {
+	err, ok := p.(error)
+	return ok && err.Error() == errAbortHandlerText
+}
+
 // ResponseContext 抽象 Web 框架的响应上下文（例如 Gin 的 *gin.Context）。
 type ResponseContext interface {
 	AbortWithStatusJSON(code int, jsonObj any)
@@ -46,7 +60,9 @@ func (r *Registry) RespondWithError(c ResponseContext, err error) {
 // “responding with server error”日志（panic 恢复路径已单独记录 panic 现场，
 // 不需要重复记录）。
 func (r *Registry) respondWithError(c ResponseContext, err error, logResponse bool) {
-	if err == nil {
+	// typed-nil（接口非 nil、底层指针为 nil）与 nil 等价：否则会被包装成
+	// CodeSystemError，把空错误写成 500。
+	if err == nil || isNilInterface(err) {
 		return
 	}
 	if c == nil {
@@ -69,6 +85,13 @@ func (r *Registry) respondWithError(c ResponseContext, err error, logResponse bo
 		// CodeOK 不是错误：如果误用它响应，按服务端错误处理，绝不能返回 200/code=0。
 		r.logWarn("errorx: RespondWithError called with CodeOK; falling back to CodeSystemError")
 		rErr = r.systemErrorNoStack(err)
+	}
+	if rErr.core().fromJSON {
+		// 解码错误只含 code：原响应的自定义状态与文案没有随响应体传输，这里按内置
+		// 映射重算，状态可能从 422 等漂移为 400。写回前给出明确提示，避免静默改变语义。
+		r.logWarn("errorx: RespondWithError called with an error decoded from JSON; HTTP status falls back to the built-in mapping",
+			slog.Int("code", rErr.core().code.Int()),
+		)
 	}
 
 	status := rErr.HTTPStatus()
@@ -153,10 +176,17 @@ func responseData(e *Error) any {
 // 因为 recover 位置只能抓到包内帧，真正的 panic 现场保存在 metadata["stack"]
 // 的 debug.Stack() 文本中。
 //
-// 若需要过滤/重抛特定 panic（例如 net/http 的 http.ErrAbortHandler），
-// 请使用 RecoverWithFilter。
+// http.ErrAbortHandler 是 net/http 用于主动中止响应的控制信号，默认会
+// 继续向上传播（交由 net/http Server 静默处理），不会写成 500。
+// 若需要过滤/重抛其他特定 panic，请使用 RecoverWithFilter。
 func (r *Registry) Recover(c ResponseContext) {
 	if p := recover(); p != nil {
+		// http.ErrAbortHandler 是 net/http 用于主动中止响应的控制信号，
+		// 标准库会静默恢复它。若在这里吞掉并写 500，会破坏 abort 语义；
+		// 交给上层（net/http Server 或中间件）处理。
+		if isErrAbortHandlerPanic(p) {
+			panic(p)
+		}
 		r.handleRecoveredPanic(c, p)
 	}
 }
@@ -165,13 +195,22 @@ func (r *Registry) Recover(c ResponseContext) {
 // filter 返回 true 表示按 CodePanic 处理；返回 false 表示保持原 panic 继续向上传播。
 // filter 为 nil 时等价于 Recover。
 //
-// 典型用法：不吞掉 net/http 用于中止响应的 http.ErrAbortHandler：
+// net/http 的 ErrAbortHandler 是“中止响应”的控制信号，无论 filter 如何都原样
+// 向上传播（与 Recover 一致）：吞掉它会把已中止的连接再写成 500，破坏 abort 语义。
+// 因此 filter 只作用于其它 panic。
+//
+// 典型用法：只把业务自定义的 sentinel panic 交给自己处理：
 //
 //	defer reg.RecoverWithFilter(c, func(v any) bool {
-//		return v != http.ErrAbortHandler
+//		return v != errClientGone
 //	})
 func (r *Registry) RecoverWithFilter(c ResponseContext, filter func(panicValue any) bool) {
 	if p := recover(); p != nil {
+		// http.ErrAbortHandler 必须无条件上抛：它表示连接已被中止，写回 500 会
+		// 产生多余的响应并破坏 net/http 的 abort 语义。
+		if isErrAbortHandlerPanic(p) {
+			panic(p)
+		}
 		if filter != nil && !filter(p) {
 			panic(p)
 		}

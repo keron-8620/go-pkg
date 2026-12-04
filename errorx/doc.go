@@ -66,8 +66,8 @@ package errorx
 //	// 中间件中兜底 panic
 //	defer reg.Recover(c)
 //
-//	// 需要放行特定 panic 时
-//	defer reg.RecoverWithFilter(c, func(v any) bool { return v != http.ErrAbortHandler })
+//	// 需要放行特定 panic 时（net/http 的 ErrAbortHandler 始终原样上抛）
+//	defer reg.RecoverWithFilter(c, func(v any) bool { return v != errClientGone })
 //
 // # 堆栈策略
 //
@@ -76,9 +76,11 @@ package errorx
 // 自动捕获调用栈；其余客户端错误 (1xxxx) 与业务错误 (4xxxx) 不自动捕获，
 // 以避免高频路径上的性能开销。
 // 堆栈以 PC 列表形式保存在 *Error 上，调用 Stack() 时才解析
-// 为文本；已有堆栈不会被后续 WithCause 覆盖。
+// 为文本；已有堆栈不会被后续 WithCause 覆盖。DisableStackCapture 打开时
+// WithCause 也不再补栈（(*Error).WithStack 仍可显式补栈）。
 // 栈顶帧始终是业务调用方：Registry.Wrap、Registry.FromDBError 等包内方法不会出现在栈中。
-// FromDBError 遇到错误链中已有的 *Error 时保留其原始堆栈，不会补栈。
+// FromDBError 遇到错误链中已有的 *Error 时保留其原始堆栈，不会补栈
+// （CodeOK 归一为 CodeSystemError 时例外，会按需补栈）。
 // 可通过 reg.NewWithStack、(*Error).WithStack 显式记录堆栈。
 // 如需完全关闭自动抓栈，可在 Options 中设置 DisableStackCapture；显式 NewWithStack/
 // ErrorfWithStack/WithStack 仍会记录堆栈。

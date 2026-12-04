@@ -28,8 +28,9 @@ type Options struct {
 	DisableAutoLog bool
 
 	// DisableStackCapture 关闭构造错误时的自动抓栈：New/Errorf/Wrap/Wrapf/
-	// FromDBError 不再为服务端、依赖或映射为 5xx 的错误码捕获调用栈。
-	// 显式的 NewWithStack/ErrorfWithStack 与 (*Error).WithStack 不受影响。
+	// FromDBError 以及 (*Error).WithCause 不再为服务端、依赖或映射为 5xx 的
+	// 错误码捕获调用栈。显式的 NewWithStack/ErrorfWithStack 与 (*Error).WithStack
+	// 不受影响。
 	// 默认 false（开启）；对吞吐敏感且已有链路追踪的调用方可关闭以省掉抓栈开销。
 	DisableStackCapture bool
 
@@ -50,6 +51,11 @@ type Options struct {
 // 零值 Registry 也可直接使用：读取内置文案/状态映射与 slog.Default()，
 // 注册方法会懒初始化内部 map；但零值的自动日志开关为关闭状态，若需要
 // NewRegistry 的默认行为（开启 5xx 自动日志），请显式创建 Registry。
+//
+// 配置修改（Register*/Unregister*/Reset*/Set*）建议在启动阶段完成。运行期
+// 并发修改与错误创建在锁粒度上是安全的（无 data race），但一次错误创建可能
+// 先后读到不同配置版本（例如先取 Msg 再取 HTTPStatus），且已创建错误的
+// HTTPStatus 已在创建时固化，不会跟随后续修改。
 //
 // Registry 含有 sync.RWMutex 与 atomic 字段，必须在首次使用后保持唯一指针：
 // 不要把 Registry 按值复制、拷贝或作为 map 的 value 直接传出，复制品会与原实例
@@ -291,9 +297,10 @@ func (r *Registry) shouldCaptureStack(code BizCode) bool {
 // newErrorNoStack 构建 *Error 并解析默认文案/状态，不捕获调用栈。
 func (r *Registry) newErrorNoStack(code BizCode, message string) *Error {
 	return &Error{data: &errorData{
-		code:   code,
-		msg:    r.defaultMessage(code, message),
-		status: r.HTTPStatus(code),
+		code:        code,
+		msg:         r.defaultMessage(code, message),
+		status:      r.HTTPStatus(code),
+		noAutoStack: r.disableStack.Load(),
 	}}
 }
 
@@ -348,6 +355,7 @@ func (r *Registry) wrap(cause error, code BizCode, message string) *Error {
 
 // Wrap 将底层错误 cause 包裹为带有业务错误码的 *Error。
 // 对于服务端错误、外部依赖错误与映射为 5xx 的未知错误码会记录调用栈。
+// cause 为 nil 时返回 nil（不创建错误），需要“无错误”语义时请由调用方自行判断。
 func (r *Registry) Wrap(cause error, code BizCode, message string) *Error {
 	return r.wrap(cause, code, message)
 }

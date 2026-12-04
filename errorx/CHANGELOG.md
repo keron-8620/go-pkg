@@ -14,8 +14,9 @@
   错误自身，之后修改 Registry 不会改变已存在错误的响应状态。
 - 新增 `PublicMsg()` 读取方法与 `WithPublicMessage` 方法：分离日志/诊断用的 `Msg()` 与
   返回给客户端的公开文案。
-- 新增 `RecoverWithFilter`：按 `filter(any) bool` 决定 panic 是转换为 `CodePanic` 还是
-  继续向上传播；默认 `Recover` 仍捕获全部 panic。
+- 新增 `RecoverWithFilter`：按 `filter(any) bool` 决定其它 panic 是转换为 `CodePanic` 还是
+  继续向上传播；`net/http.ErrAbortHandler` 不受 filter 影响、始终原样上抛；默认
+  `Recover` 仍捕获全部其它 panic。
 - 新增错误码 `CodeModelAccessibleFieldsRequired`、`CodeMissingWhereClause`、
   `CodePrimaryKeyRequired`、`CodeModelValueRequired`、`CodeSubQueryRequired`、
   `CodeInvalidData`、`CodeInvalidField`、`CodeEmptySlice`、`CodeInvalidValue`、
@@ -94,6 +95,27 @@
 
 ### 修复
 
+- DB 便捷判断（`IsRecordNotFound` 等）对已是 `*Error` 的错误只比较其 Code，不再用 cause
+  文本兜底覆盖显式业务码；`Wrap(errors.New("record not found"), CodeDBError, ...)` 不会被误判为 404。
+- `matchErrorText`、`(*Error).LogValue`、`RespondWithError` 增加 typed-nil 防护：接口非 nil、
+  底层指针为 nil 的错误不再触发空指针 panic 或被写成 500。
+- `Recover` 对 `http.ErrAbortHandler` 继续上抛，不再把它吞掉并返回 500，保持 `net/http` 的中止语义
+  （现按错误文本识别，包本身不 import net/http）。
+- GORM `schema.ErrUnsupportedDataType`（"unsupported data type"）改映射为 `CodeInvalidData`，
+  与“驱动不支持”区分；契约测试同步更新。
+- 文档修正：`Wrap(cause=nil)` 返回 nil（不创建错误；此前误写为返回非 nil）；
+  `Clone` 的反射深拷贝无法安全复制 `sync.Mutex`/atomic 等含运行时状态的类型，
+  需实现 `DeepCopier` 或不要放入 Details/Metadata。
+- `Options.DisableStackCapture` 不再被 `(*Error).WithCause` 绕过：构造错误时把开关
+  固化到错误自身（`Error` 不持有 Registry），`WithCause` 的补栈入口遵守同一策略；
+  显式 `WithStack` 仍可强制补栈。
+- `errorx` 不再 `import` `net/http`：`Recover` 改为按错误文本识别
+  `net/http.ErrAbortHandler` 并原样上抛（文本由测试钉住），仅使用错误码/日志能力的
+  CLI 不再被迫链接 net/http（实测单文件二进制约减少 3.9MB），恢复“运行时零重依赖”承诺。
+- 文档补充：`FromDBError` 对已有 `*Error` 不补栈的说明补上 `CodeOK` 归一为
+  `CodeSystemError` 的例外；`(*Error).UnmarshalJSON` 明确解码后的错误只保留 code、
+  自定义 HTTP 状态与 Msg 不会恢复，不应直接交给 `RespondWithError` 写回；
+  `Options.DisableStackCapture` 的覆盖范围补充 `WithCause`。
 - 修复 `UnmarshalJSON` 恢复未知非敏感自定义码（如 `45000`/`19999`）后再次序列化时 `msg` 为空的问题：
   无内置文案时回退到 `fallbackMessage` 的分类兜底文案。
 - 文档修正：`Details()` 访问器不做敏感判断（脱敏只作用于响应 `data`）、5xx 自动日志的 stack 表述、
@@ -135,6 +157,14 @@
   `newError`/`Errorf`/`Wrap`/`WithCause` 注释补充“未知 5xx 码同样抓栈”。
 - 对齐 `MarshalJSON` 与 `RespondWithError` 对误用 `CodeOK` 的处理：两者均输出
   `CodeSystemError`，不会出现 `{"code":0,"msg":"ok"}` 的成功响应。
+
+- `RecoverWithFilter` 不再允许 filter 吞掉 `net/http.ErrAbortHandler`：abort 信号始终
+  原样上抛（与 `Recover` 一致），filter 只作用于其它 panic，避免把已中止的连接再写成 500。
+- `RespondWithError` 对由 `(*Error).UnmarshalJSON` 解码得到的错误记录 Warn：解码错误
+  只含 code，HTTP 状态按内置映射重算（自定义 422 会漂移为 400），提示不要直接写回。
+- 驱动文本兜底补齐不带错误号/SQLSTATE 的检查约束文案：MySQL 8
+  `check constraint ... is violated`、PostgreSQL 旧版
+  `check constraint ... of relation ... is violated`，不再退化为 `CodeDBError`。
 
 ### 迁移与兼容性注意
 

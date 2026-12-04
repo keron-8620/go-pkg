@@ -49,6 +49,11 @@ func (e Error) MarshalJSON() ([]byte, error) {
 // 只接受正数码值：CodeOK（0）、负数与缺失 code 都表示这不是一个错误响应，
 // 返回错误且不修改接收者；未知正数码按原样恢复，便于跨服务透传自定义错误码。
 //
+// 注意：解码得到的错误只保留 code，HTTPStatus 会按内置映射重新计算（创建时按
+// Registry 映射固化的自定义状态不会随响应体传输），Msg 也为空。因此不要
+// 把解码得到的错误直接传给 RespondWithError 写回，除非确实希望按内置映射重新渲染；
+// 该类错误携带内部标记，RespondWithError 会记录一条 Warn 日志提示这一误用。
+//
 // nil 接收者返回错误：json.Unmarshal 对 nil *Error 会直接报 InvalidUnmarshalError，
 // 不会走到这里；直接调用时返回错误可尽早暴露“未分配指针”的编程错误。
 func (e *Error) UnmarshalJSON(data []byte) error {
@@ -65,6 +70,6 @@ func (e *Error) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("errorx: invalid biz code %d", payload.Code)
 	}
 	// 反序列化按值替换，避免复用旧实例时残留内部诊断字段。
-	*e = Error{data: &errorData{code: BizCode(payload.Code)}}
+	*e = Error{data: &errorData{code: BizCode(payload.Code), fromJSON: true}}
 	return nil
 }

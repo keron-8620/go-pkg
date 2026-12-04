@@ -127,12 +127,12 @@ reg.Errorf(code, "...")    // *Error
 
 - 栈顶帧为**业务调用方**（`Registry.Wrap`、`Registry.FromDBError` 等包内方法不会出现在栈中）。
 - 堆栈保存在 `*Error` 自身（仅存 PC 列表，`Stack()` 时才解析为文本）；`Wrap`/`Wrapf`/`WithCause`/`FromDBError` 仅在目标错误码需要堆栈且当前没有栈时记录调用栈，避免覆盖更早的现场。
-- `FromDBError` 遇到错误链中已有的 `*Error` 时保留其原始堆栈，不会补栈；只有新建错误才按错误码抓栈。
+- `FromDBError` 遇到错误链中已有的 `*Error` 时保留其原始堆栈，不会补栈；只有新建错误才按错误码抓栈。`CodeOK` 归一为 `CodeSystemError` 的误用分支例外，会按需补栈。
 - `1xxxx` 中默认抓栈的例外有两个：`CodeDeadlineExceeded`（`10103`）通常来自服务端处理或下游超时；`CodeNoContext`（`10101`）语义是内部漏传 context，按 500 处理。两者都需要定位调用点。
 - 未落入 `1xxxx`–`4xxxx` 的未知错误码按 `HTTPStatus()` 兜底：映射为 `5xx` 时同样自动抓栈（如 `BizCode(59999)`），避免“状态 500 却没有调用栈”。
 - cause 原样保留，不修改底层错误，`errors.Is`/`errors.As` 可正常穿透。
 - 可显式记录：`reg.NewWithStack`、`reg.ErrorfWithStack`、`(*Error).WithStack`。
-- 全局关闭自动抓栈：`errorx.NewRegistry(errorx.Options{DisableStackCapture: true})`。关闭后服务端错误、依赖错误、未知 5xx 与 `FromDBError` 新建错误都不再抓栈；`NewWithStack`/`ErrorfWithStack`/`WithStack` 仍然强制抓栈，适合高频服务端错误路径或已在入口统一采集堆栈的场景。
+- 全局关闭自动抓栈：`errorx.NewRegistry(errorx.Options{DisableStackCapture: true})`。关闭后服务端错误、依赖错误、未知 5xx、`FromDBError` 新建错误以及 `WithCause` 的补栈都不再抓栈；`NewWithStack`/`ErrorfWithStack`/`WithStack` 仍然强制抓栈，适合高频服务端错误路径或已在入口统一采集堆栈的场景。
 - 查看内置堆栈：`err.Stack()`（纯栈帧文本），或 `fmt.Sprintf("%+v", err)`。
 - 对 `*Error` 取错误码做日志字段：`fmt.Sprintf("%d", bizErr)` 等价于 `int(bizErr.Code())`；`Error` 值没有整数动词，会按结构体打印。
 
@@ -159,9 +159,10 @@ func middleware(c framework.Context) {
 	c.Next()
 }
 
-// 需要放行特定 panic（如 net/http 的 ErrAbortHandler）时：
+// net/http 的 ErrAbortHandler 无论 filter 如何都会原样上抛；
+// filter 只作用于其它 panic（例如业务自定义 sentinel）：
 defer reg.RecoverWithFilter(c, func(v any) bool {
-	return v != http.ErrAbortHandler
+	return v != errClientGone
 })
 ```
 
@@ -177,11 +178,11 @@ defer reg.RecoverWithFilter(c, func(v any) bool {
 - 响应体 `msg` 的取值顺序：`PublicMsg()` > 敏感错误固定安全文案（`系统繁忙，请稍后重试`）> 非敏感错误的 `Msg()`。敏感错误包括 2xxxx、3xxxx、未知码、以及最终映射为 5xx 的错误；即使把 `CodeDBError` 自定义映射成 400，也不会把 SQL/下游地址/ORM 细节写回客户端。敏感错误的响应 `data` 恒为 `null`；但 `Details()`/`Metadata()` 访问器不做敏感判断，仍返回内部明细，完整信息应仅用于日志/排障，请勿在其中放入敏感数据。
 - 直接 `json.Marshal(err)` 或 `c.JSON(status, err)` 也会走 `Error.MarshalJSON`，与 `RespondWithError` 使用同一套脱敏规则（`msg` 采用公开文案，且不输出 `metadata`、`cause` 与调用栈）；推荐仍然使用 `RespondWithError`，避免自己计算 HTTP 状态码。敏感错误即使被自定义为 4xx，`msg`/`data` 仍会被抑制；非敏感错误的明细会原样返回给客户端，请勿放入敏感数据。`MarshalJSON` 定义在值接收者上，`*Error` 与 `Error` 值都会脱敏；`json.Marshal((*Error)(nil))` 输出 `null`，但直接调用 nil 指针的 `.MarshalJSON()` 会 panic。
 - 误用 `CodeOK` 调用 `RespondWithError` 或直接 `json.Marshal(err)` 时按 `CodeSystemError`（500）处理，不会返回 200/code=0（`MarshalJSON` 为保证序列化无副作用，不额外记录日志）。
-- `(*Error).UnmarshalJSON` 在 nil 接收者上返回明确错误（不 panic，也不再静默成功）；只恢复正数码值：`{"code":0}`、负数或缺失 `code` 会返回错误且不改动接收者；`msg`/`data` 不会从响应体恢复，读取完整响应请使用独立 DTO。
+- `(*Error).UnmarshalJSON` 在 nil 接收者上返回明确错误（不 panic，也不再静默成功）；只恢复正数码值：`{"code":0}`、负数或缺失 `code` 会返回错误且不改动接收者；`msg`/`data` 不会从响应体恢复，读取完整响应请使用独立 DTO。解码得到的错误只含 `code`，`HTTPStatus()` 会按内置映射重新计算（自定义映射与显式状态不会随响应体传输），因此不要直接交给 `RespondWithError` 写回，除非确实希望按内置映射重新渲染；解码错误带内部标记，上述误用会记录一条 Warn 提示（状态按内置映射重算）。
 - `Error` 值的 `String()` 对敏感错误只输出错误码，`(*Error).Error()` 仍包含 msg/cause（面向日志）；把错误交给 `fmt`/slog 时请按用途选择值或指针。
 - `c == nil` 时不静默丢弃错误，会通过当前 logger 记录一条 Error 日志。
 - 5xx 响应会自动通过当前 logger 记录一条错误日志（含 code、msg、cause；`*Error` 有调用栈时含 stack；非 `*Error` 的原始错误不会额外抓取包内栈）；可通过 `reg.SetAutoLog(false)` 关闭。可用 `reg.SetLogger(logger)` 注入自定义 `*slog.Logger`，传入 `nil` 恢复 `slog.Default()`。
-- `reg.Recover(c)` 捕获 panic 后返回 `CodePanic`（20003/500），panic 信息与 `debug.Stack()` 存入错误元数据（不返回给客户端）；panic 现场会**始终**通过当前 logger 记录一次，不受 `SetAutoLog(false)` 影响（且不会重复记录 5xx 响应日志）。`RecoverWithFilter` 的 filter 返回 false 时保持原 panic 继续向上传播。
+- `reg.Recover(c)` 捕获 panic 后返回 `CodePanic`（20003/500），panic 信息与 `debug.Stack()` 存入错误元数据（不返回给客户端）；panic 现场会**始终**通过当前 logger 记录一次，不受 `SetAutoLog(false)` 影响（且不会重复记录 5xx 响应日志）。`RecoverWithFilter` 的 filter 返回 false 时保持原 panic 继续向上传播；`net/http.ErrAbortHandler` 是“中止响应”控制信号，不受 filter 影响、始终原样上抛（过滤掉它会把已中止的连接再写成 500）。`Recover` 同样通过错误文本识别该信号并上抛，因此包本身仍不 `import` `net/http`；识别依赖标准库文案，升级 Go 版本时契约测试 `TestErrAbortHandlerText_Contract` 会失败提醒同步（更换标准库实现时需同步 `errAbortHandlerText`）。
 
 ### 状态码映射
 

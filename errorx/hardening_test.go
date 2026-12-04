@@ -150,7 +150,7 @@ func TestRespondWithError_CodeOKFallback(t *testing.T) {
 	assert.Contains(t, buf.String(), "CodeOK")
 }
 
-// TestRecoverWithFilter 验证可按需重抛 panic（例如 http.ErrAbortHandler）。
+// TestRecoverWithFilter 验证 filter 可按需重抛 panic。
 func TestRecoverWithFilter(t *testing.T) {
 	_ = captureSlog(t)
 

@@ -144,6 +144,23 @@ func TestError_UnmarshalJSON(t *testing.T) {
 		}
 	})
 
+	t.Run("custom HTTP status is not round-tripped", func(t *testing.T) {
+		reg := NewRegistry(Options{HTTPStatuses: map[BizCode]int{CodeBusinessError: 422}})
+		original := reg.New(CodeBusinessError, "biz failed").WithDetails("d")
+		require.Equal(t, 422, original.HTTPStatus())
+
+		payload, err := json.Marshal(original)
+		require.NoError(t, err)
+
+		var got Error
+		require.NoError(t, json.Unmarshal(payload, &got))
+		assert.Equal(t, CodeBusinessError, got.Code())
+		// 响应体不含 status，解码后的错误按内置映射重算，自定义 422 会退化为 400；
+		// 因此解码错误不应直接交给 RespondWithError 写回（见 UnmarshalJSON 文档）。
+		assert.Equal(t, 400, got.HTTPStatus())
+		assert.Empty(t, got.Msg())
+	})
+
 	t.Run("accepts unknown positive code", func(t *testing.T) {
 		var got Error
 		require.NoError(t, json.Unmarshal([]byte(`{"code":98765}`), &got))

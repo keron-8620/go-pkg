@@ -280,7 +280,7 @@ func TestFromDBError_BuiltinErrorTextContract(t *testing.T) {
 		{errDBModelAccessibleFieldsRequired, CodeModelAccessibleFieldsRequired},
 		{errDBSubQueryRequired, CodeSubQueryRequired},
 		{errDBUnsupportedDriver, CodeUnsupportedDriver},
-		{errDBUnsupportedDataType, CodeUnsupportedDriver},
+		{errDBUnsupportedDataType, CodeInvalidData},
 		{errDBInvalidData, CodeInvalidData},
 		{errDBInvalidField, CodeInvalidField},
 		{errDBEmptySlice, CodeEmptySlice},

@@ -30,7 +30,7 @@ func TestGormErrorTextContract(t *testing.T) {
 		{gorm.ErrModelAccessibleFieldsRequired, errorx.CodeModelAccessibleFieldsRequired},
 		{gorm.ErrSubQueryRequired, errorx.CodeSubQueryRequired},
 		{gorm.ErrUnsupportedDriver, errorx.CodeUnsupportedDriver},
-		{schema.ErrUnsupportedDataType, errorx.CodeUnsupportedDriver},
+		{schema.ErrUnsupportedDataType, errorx.CodeInvalidData},
 		{gorm.ErrInvalidData, errorx.CodeInvalidData},
 		{gorm.ErrInvalidField, errorx.CodeInvalidField},
 		{gorm.ErrEmptySlice, errorx.CodeEmptySlice},

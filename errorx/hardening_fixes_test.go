@@ -7,8 +7,8 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestOptions_DisableStackCapture 验证关闭自动抓栈后，New/Errorf/Wrap/FromDBError
-// 以及 CodeOK 归一都不再抓栈；显式 WithStack/NewWithStack 仍然生效。
+// TestOptions_DisableStackCapture 验证关闭自动抓栈后，New/Errorf/Wrap/FromDBError、
+// WithCause 以及 CodeOK 归一都不再抓栈；显式 WithStack/NewWithStack 仍然生效。
 func TestOptions_DisableStackCapture(t *testing.T) {
 	reg := NewRegistry(Options{DisableStackCapture: true})
 
@@ -19,14 +19,20 @@ func TestOptions_DisableStackCapture(t *testing.T) {
 	assert.Empty(t, reg.FromDBError(errors.New("unknown db failure")).Stack())
 	// CodeOK 归一为 CodeSystemError 的补栈路径同样遵守开关。
 	assert.Empty(t, reg.FromDBError(reg.New(CodeOK, "")).Stack())
+	// WithCause 是构造之后唯一的自动补栈入口，同样必须遵守开关。
+	assert.Empty(t, reg.New(CodeDBError, "").WithCause(errors.New("db failure")).Stack())
+	assert.Empty(t, reg.Wrap(errors.New("io error"), CodeDBError, "").WithCause(errors.New("cause")).Stack())
+	assert.Empty(t, reg.FromDBError(errors.New("unknown db failure")).WithCause(errors.New("cause")).Stack())
 
 	// 显式抓栈的入口不受开关影响。
 	assert.NotEmpty(t, reg.NewWithStack(CodeDBError, "").Stack())
 	assert.NotEmpty(t, reg.ErrorfWithStack(CodeDBError, "%s", "x").Stack())
 	assert.NotEmpty(t, reg.New(CodeDBError, "").WithStack().Stack())
+	assert.NotEmpty(t, reg.New(CodeDBError, "").WithCause(errors.New("cause")).WithStack().Stack())
 
 	// 默认 Options 与零值 Registry 仍抓栈。
 	assert.NotEmpty(t, testRegistry.New(CodeDBError, "").Stack())
+	assert.NotEmpty(t, testRegistry.New(CodeDBError, "").WithCause(errors.New("cause")).Stack())
 	var zero Registry
 	assert.NotEmpty(t, zero.New(CodeDBError, "").Stack())
 }

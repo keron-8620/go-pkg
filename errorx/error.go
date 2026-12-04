@@ -42,6 +42,15 @@ type errorData struct {
 	// stack 保存本错误自己捕获的调用栈（PC 列表）。使用 PC 列表而非 error 包装：
 	// 无需第三方堆栈库；抓栈位置可控；Wrap 只需抓一次栈，避免冗余分配。
 	stack []uintptr
+
+	// noAutoStack 记录创建该错误时 Registry 是否关闭了自动抓栈。
+	// (*Error).WithCause 等 Registry 之外的补栈入口据此遵循同一开关，
+	// 否则 DisableStackCapture 会被 WithCause 绕过。
+	noAutoStack bool
+
+	// fromJSON 记录错误是否由 (*Error).UnmarshalJSON 从响应体重建。响应体不含
+	// status，解码错误只能按内置映射重算状态；RespondWithError 据此提示误用。
+	fromJSON bool
 }
 
 // zeroErrorData 是零值 Error 的只读状态。core 永远不会写入它。
@@ -93,6 +102,11 @@ func (e *Error) PublicMsg() string {
 // 实现 error 的值原样保留（保持 errors.Is/errors.As 身份），实现 DeepCopier
 // 的类型按其 DeepCopy 结果复制。
 // 若结构体内部持有引用且需要完全隔离，请先用可导出的容器包装或实现 DeepCopier。
+//
+// 警告：默认反射深拷贝无法安全复制 sync.Mutex、sync.WaitGroup、atomic 等
+// 含运行时状态的类型；复制它们会产生独立的锁副本，既不能保护原对象，还可能
+// 在 vet 之外静默失效。此类值应实现 DeepCopier（返回新对象或保留身份），
+// 或不要放进 Details/Metadata。
 func Clone(err *Error) *Error {
 	if err == nil {
 		return nil
@@ -102,14 +116,16 @@ func Clone(err *Error) *Error {
 	}
 	d := err.data
 	return &Error{data: &errorData{
-		code:      d.code,
-		msg:       d.msg,
-		status:    d.status,
-		publicMsg: d.publicMsg,
-		details:   cloneDetails(d.details),
-		metadata:  cloneMetadata(d.metadata),
-		cause:     d.cause,
-		stack:     slices.Clone(d.stack),
+		code:        d.code,
+		msg:         d.msg,
+		status:      d.status,
+		publicMsg:   d.publicMsg,
+		details:     cloneDetails(d.details),
+		metadata:    cloneMetadata(d.metadata),
+		cause:       d.cause,
+		stack:       slices.Clone(d.stack),
+		noAutoStack: d.noAutoStack,
+		fromJSON:    d.fromJSON,
 	}}
 }
 
@@ -234,16 +250,17 @@ func (e *Error) WithPublicMessage(message string) *Error {
 
 // WithCause 为错误补充底层 cause（返回克隆副本）。
 // 若 cause 为 nil，直接返回当前错误（不创建副本）。
-// 若当前错误尚未捕获堆栈，且错误码需要堆栈（2xxxx、3xxxx、CodeDeadlineExceeded、
-// CodeNoContext，以及映射为 5xx 的未知码），会在 WithCause 的调用方补充一次栈；已有堆栈保持不变，
-// 避免覆盖更早的现场。
+// 若当前错误尚未捕获堆栈、创建它的 Registry 未关闭自动抓栈，且错误码需要堆栈
+// （2xxxx、3xxxx、CodeDeadlineExceeded、CodeNoContext，以及映射为 5xx 的未知码），
+// 会在 WithCause 的调用方补充一次栈；已有堆栈保持不变，避免覆盖更早的现场。
+// Registry 关闭 DisableStackCapture 后 WithCause 不再补栈（需要时可用 WithStack 显式补栈）。
 func (e *Error) WithCause(cause error) *Error {
 	if e == nil || cause == nil {
 		return e
 	}
 	err := Clone(e)
 	d := err.mutable()
-	if e.sensitive() && len(d.stack) == 0 {
+	if !d.noAutoStack && e.sensitive() && len(d.stack) == 0 {
 		d.stack = captureStack(1)
 	}
 	d.cause = cause
@@ -461,7 +478,9 @@ func (e *Error) LogValue() slog.Value {
 	if len(d.metadata) > 0 {
 		attrs = append(attrs, slog.Any("metadata", cloneMetadata(d.metadata)))
 	}
-	if d.cause != nil {
+	// cause 可能是 typed-nil（接口非 nil、底层指针为 nil）。直接调用
+	// Error() 会解引用空指针并 panic，日志路径不应让进程崩溃。
+	if d.cause != nil && !isNilInterface(d.cause) {
 		attrs = append(attrs, slog.String("cause", d.cause.Error()))
 	}
 	if stack := stackTextFromPCs(d.stack); stack != "" {

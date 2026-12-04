@@ -123,7 +123,7 @@ const (
 
 // 以下 HTTP 状态码常量与标准库 net/http 的取值一致。
 // 这里使用本地数值常量而不是 import net/http：仅需错误码/日志能力的调用方
-// （例如 CLI 工具）不必把整个 net/http 包编译进二进制（实测可减少约 3.5MB）。
+// （例如 CLI 工具）不必把整个 net/http 包编译进二进制（实测可减少约 3.9MB）。
 // 映射结果由测试与 net/http 的标准常量逐一对照，保证取值不会漂移。
 const (
 	httpStatusOK                    = 200
