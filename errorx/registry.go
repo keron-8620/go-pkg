@@ -3,6 +3,7 @@ package errorx
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -25,6 +26,19 @@ type Options struct {
 	// DisableAutoLog 关闭 RespondWithError 对 5xx 的自动错误日志。
 	// 默认 false，即开启；panic 日志不受此开关影响。
 	DisableAutoLog bool
+
+	// DisableStackCapture 关闭构造错误时的自动抓栈：New/Errorf/Wrap/Wrapf/
+	// FromDBError 不再为服务端、依赖或映射为 5xx 的错误码捕获调用栈。
+	// 显式的 NewWithStack/ErrorfWithStack 与 (*Error).WithStack 不受影响。
+	// 默认 false（开启）；对吞吐敏感且已有链路追踪的调用方可关闭以省掉抓栈开销。
+	DisableStackCapture bool
+
+	// DBErrorMappers 为 FromDBError 追加自定义数据库错误映射。
+	// 按顺序执行，第一个返回非零码且 ok=true 的 mapper 生效；都未命中时回退
+	// database/sql、GORM 文案与驱动特征的映射。mapper 在 BizCoder/ErrorCoder
+	// 与内置规则之前执行，可用于适配新方言/新版本。包级的 IsRecordNotFound
+	// 等判断函数不读取 Registry，仍只使用内置规则。
+	DBErrorMappers []DBErrorMapper
 }
 
 // Registry 是 errorx 的可注入运行时配置：错误码文案、HTTP 状态映射、
@@ -41,23 +55,42 @@ type Options struct {
 // 不要把 Registry 按值复制、拷贝或作为 map 的 value 直接传出，复制品会与原实例
 // 各自加锁、各自维护配置，导致并发与状态不一致问题（go vet 的 copylocks 也会报告）。
 type Registry struct {
+	// _ 占位 noCopy 让 go vet 的 copylocks 在 Registry 被按值复制时报警。
+	_ noCopy
+
 	mu       sync.RWMutex
 	statuses map[BizCode]int
 	messages map[BizCode]string
 
-	logger  atomic.Pointer[slog.Logger]
-	autoLog atomic.Bool
+	// dbErrorMappers 在创建后只读，无需加锁。
+	dbErrorMappers []DBErrorMapper
+
+	logger       atomic.Pointer[slog.Logger]
+	autoLog      atomic.Bool
+	disableStack atomic.Bool
 }
 
+// noCopy 是 go vet copylocks 的编译期标记：含 Lock/Unlock 方法的类型一旦被按值
+// 复制，vet 会报告 "assignment copies lock value"。
+type noCopy struct{}
+
+func (*noCopy) Lock()   {}
+func (*noCopy) Unlock() {}
+
+// 编译期确认 noCopy 满足 sync.Locker，避免静态分析把这两个方法判为未使用。
+var _ sync.Locker = (*noCopy)(nil)
+
 // NewRegistry 基于 opts 创建独立 Registry。
-// opts 中的 map 会被复制，调用方后续修改不会影响 Registry。
+// opts 中的 map/slice 会被复制，调用方后续修改不会影响 Registry。
 func NewRegistry(opts Options) *Registry {
 	r := &Registry{
-		statuses: make(map[BizCode]int, len(opts.HTTPStatuses)),
-		messages: make(map[BizCode]string, len(opts.Messages)),
+		statuses:       make(map[BizCode]int, len(opts.HTTPStatuses)),
+		messages:       make(map[BizCode]string, len(opts.Messages)),
+		dbErrorMappers: slices.Clone(opts.DBErrorMappers),
 	}
 	r.logger.Store(opts.Logger)
 	r.autoLog.Store(!opts.DisableAutoLog)
+	r.disableStack.Store(opts.DisableStackCapture)
 
 	for code, status := range opts.HTTPStatuses {
 		if validHTTPStatus(status) {
@@ -244,7 +277,11 @@ func (r *Registry) defaultMessage(code BizCode, message string) string {
 // shouldCaptureStack 判断错误码在构造时是否需要自动捕获调用栈。
 // 服务端错误、外部依赖错误、CodeDeadlineExceeded、CodeNoContext，以及
 // 映射为 5xx 的未知错误码需要栈；其余客户端/业务错误保持零额外开销。
+// Options.DisableStackCapture 打开时统一关闭自动抓栈。
 func (r *Registry) shouldCaptureStack(code BizCode) bool {
+	if r.disableStack.Load() {
+		return false
+	}
 	if code.IsServerError() || code.IsDependencyError() || code == CodeDeadlineExceeded || code == CodeNoContext {
 		return true
 	}
@@ -282,7 +319,8 @@ func (r *Registry) Errorf(code BizCode, format string, args ...any) *Error {
 	return r.newError(code, fmt.Sprintf(format, args...), 1)
 }
 
-// NewWithStack 显式构建包含调用栈的 *Error（不论错误码类型）。
+// NewWithStack 显式构建包含调用栈的 *Error（不论错误码类型，也不受
+// Options.DisableStackCapture 影响）。
 func (r *Registry) NewWithStack(code BizCode, message string) *Error {
 	err := r.newErrorNoStack(code, message)
 	err.data.stack = captureStack(1)

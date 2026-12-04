@@ -80,11 +80,15 @@ package errorx
 // 栈顶帧始终是业务调用方：Registry.Wrap、Registry.FromDBError 等包内方法不会出现在栈中。
 // FromDBError 遇到错误链中已有的 *Error 时保留其原始堆栈，不会补栈。
 // 可通过 reg.NewWithStack、(*Error).WithStack 显式记录堆栈。
+// 如需完全关闭自动抓栈，可在 Options 中设置 DisableStackCapture；显式 NewWithStack/
+// ErrorfWithStack/WithStack 仍会记录堆栈。
 //
 // # 数据库错误映射
 //
-// FromDBError 依次识别自定义 BizCoder/ErrorCoder、context 取消/超时、database/sql 标准错误、
-// GORM 内置错误文案与常见驱动原生文本，无法识别时兜底为 CodeDBError 并保留原始 cause。
+// FromDBError 依次执行 Options.DBErrorMappers 自定义映射、识别自定义 BizCoder/ErrorCoder、
+// context 取消/超时、database/sql 标准错误、GORM 内置错误文案与常见驱动原生文本，
+// 无法识别时兜底为 CodeDBError 并保留原始 cause。包级 Is* 辅助函数只使用内置规则；
+// 需要感知 Options.DBErrorMappers 时请使用 (*Registry).IsDBErrorCode。
 // GORM 文案递归遍历错误链（含 errors.Join）并逐层精确匹配，驱动规则只保留错误号/SQLSTATE
 // 等强特征，避免误判非数据库错误。Registry 的文案/状态覆盖同样作用于 FromDBError。
 //
@@ -98,7 +102,10 @@ package errorx
 // 敏感错误包括 2xxxx、3xxxx、未知码与最终映射为 5xx 的错误，即使自定义成 4xx
 // 也会抑制 Details()（data 恒为 null），避免内部细节泄漏。
 // Details()/Metadata() 返回深拷贝，WithDetails/WithField/WithMetadata 也会在写入时
-// 深拷贝调用方传入的容器，避免外部修改反向影响错误内部状态。
+// 深拷贝调用方传入的容器，避免外部修改反向影响错误内部状态；克隆切片的容量会收缩
+// 为 len。实现了 DeepCopier（DeepCopy() any）的值由自身决定复制方式；error 值保持
+// 原样以维持 errors.Is/errors.As 身份。非敏感错误的 Details 会原样进入 JSON 响应，
+// 因此必须是可 JSON 序列化的数据。
 // RespondWithError 与 Error.MarshalJSON 使用同一套脱敏规则（*Error 与 Error 值均可）：直接 json.Marshal
 // 或 c.JSON(status, err) 同样不会输出 metadata、cause 与调用栈；非敏感错误的
 // Details 会原样返回给客户端，请勿放入敏感数据。误用 CodeOK 时两者均按 CodeSystemError

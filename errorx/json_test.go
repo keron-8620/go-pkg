@@ -169,10 +169,12 @@ func FuzzUnmarshalJSON(f *testing.F) {
 	})
 }
 
-// TestUnmarshalJSON_NilReceiver 验证 nil *Error 反序列化不会 panic（nil-safe 方法约定）。
+// TestUnmarshalJSON_NilReceiver 验证 nil *Error 反序列化不会 panic，并返回明确错误。
 func TestUnmarshalJSON_NilReceiver(t *testing.T) {
 	var e *Error
 	assert.NotPanics(t, func() {
-		assert.NoError(t, e.UnmarshalJSON([]byte(`{"code":10001}`)))
+		err := e.UnmarshalJSON([]byte(`{"code":10001}`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "nil *Error")
 	})
 }

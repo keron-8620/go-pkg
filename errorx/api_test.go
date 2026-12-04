@@ -35,9 +35,14 @@ type captureContext struct {
 }
 
 func (c *captureContext) AbortWithStatusJSON(status int, obj any) {
-	body, ok := obj.(map[string]any)
-	if !ok {
-		panic("response body is not map[string]any")
+	// RespondWithError 写回的是公开结构体；测试按真实框架的行为序列化后再断言。
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		panic(err)
+	}
+	body := make(map[string]any)
+	if err := json.Unmarshal(raw, &body); err != nil {
+		panic(err)
 	}
 	c.status, c.body, c.aborted = status, body, true
 }
@@ -142,7 +147,7 @@ func TestPublicAPI_JSONRedaction(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &body))
 	assert.Equal(t, float64(errorx.CodeSystemError.Int()), body["code"])
 
-	// 反序列化只恢复 code，且 nil 接收者安全。
+	// 反序列化只恢复 code；nil 接收者返回明确错误而不是静默成功。
 	var got errorx.Error
 	require.NoError(t, json.Unmarshal([]byte(`{"code":10001,"msg":"客户端伪造","data":["x"]}`), &got))
 	assert.Equal(t, errorx.CodeInvalidParam, got.Code())
@@ -151,7 +156,7 @@ func TestPublicAPI_JSONRedaction(t *testing.T) {
 
 	var nilErr *errorx.Error
 	assert.NotPanics(t, func() {
-		assert.NoError(t, nilErr.UnmarshalJSON([]byte(`{"code":10001}`)))
+		assert.Error(t, nilErr.UnmarshalJSON([]byte(`{"code":10001}`)))
 	})
 	raw, err = json.Marshal(nilErr)
 	require.NoError(t, err)
@@ -189,7 +194,7 @@ func TestPublicAPI_RespondWithError(t *testing.T) {
 	ctx = &captureContext{}
 	reg.RespondWithError(ctx, fmt.Errorf("plain error: %w", errors.New("boom")))
 	assert.Equal(t, http.StatusInternalServerError, ctx.status)
-	assert.Equal(t, errorx.CodeSystemError.Int(), ctx.body["code"])
+	assert.Equal(t, float64(errorx.CodeSystemError.Int()), ctx.body["code"])
 }
 
 func TestPublicAPI_Recover(t *testing.T) {
@@ -201,7 +206,7 @@ func TestPublicAPI_Recover(t *testing.T) {
 		panic("boom")
 	})
 	assert.Equal(t, http.StatusInternalServerError, ctx.status)
-	assert.Equal(t, errorx.CodePanic.Int(), ctx.body["code"])
+	assert.Equal(t, float64(errorx.CodePanic.Int()), ctx.body["code"])
 	assert.Equal(t, "系统繁忙，请稍后重试", ctx.body["msg"])
 
 	// filter 返回 false 时保持原 panic 继续向上传播。
@@ -279,4 +284,30 @@ func TestPublicAPI_DeepCopyClonesCollectionKeys(t *testing.T) {
 	require.NotNil(t, copiedKey)
 	assert.NotSame(t, &key, copiedKey)
 	assert.Equal(t, "value", copied[copiedKey])
+}
+
+// typedResponseContext 验证自定义 ResponseContext 能按公开类型 errorx.ErrorResponse
+// 读取响应体字段，而不需要猜测内部结构。
+type typedResponseContext struct {
+	status int
+	body   errorx.ErrorResponse
+	ok     bool
+}
+
+func (c *typedResponseContext) AbortWithStatusJSON(status int, obj any) {
+	body, ok := obj.(errorx.ErrorResponse)
+	c.status, c.body, c.ok = status, body, ok
+}
+
+func TestRespondWithError_ExportedResponseType(t *testing.T) {
+	reg := quietRegistry(t)
+	ctx := &typedResponseContext{}
+
+	reg.RespondWithError(ctx, reg.New(errorx.CodeInvalidParam, "参数不合法"))
+
+	require.True(t, ctx.ok)
+	assert.Equal(t, http.StatusBadRequest, ctx.status)
+	assert.Equal(t, errorx.CodeInvalidParam.Int(), ctx.body.Code)
+	assert.Equal(t, "参数不合法", ctx.body.Msg)
+	assert.Nil(t, ctx.body.Data)
 }

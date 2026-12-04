@@ -40,8 +40,11 @@ type mockResponseContext struct {
 func (m *mockResponseContext) AbortWithStatusJSON(code int, jsonObj any) {
 	m.called = true
 	m.statusCode = code
-	if bodyMap, ok := jsonObj.(map[string]any); ok {
-		m.body = bodyMap
+	switch body := jsonObj.(type) {
+	case ErrorResponse:
+		m.body = map[string]any{"code": body.Code, "msg": body.Msg, "data": body.Data}
+	default:
+		panic(fmt.Sprintf("unexpected response body type %T", jsonObj))
 	}
 }
 

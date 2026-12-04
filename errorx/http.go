@@ -34,6 +34,10 @@ const publicServerErrorMessage = "系统繁忙，请稍后重试"
 // 敏感错误不会返回 Details（data 恒为 null），避免内部明细泄漏；完整信息仍会
 // 通过日志记录。当响应状态码为 5xx 且自动日志开启时，会通过当前 logger
 // 记录一次错误日志（含 code、msg、cause、details 与调用栈）。
+//
+// 非敏感错误的 Details 会原样写入 data 字段，调用方必须保证其中的值可被
+// encoding/json 序列化（不要放入 func/channel 等无法序列化的类型），否则具体
+// Web 框架在渲染响应时可能报错或 panic。
 func (r *Registry) RespondWithError(c ResponseContext, err error) {
 	r.respondWithError(c, err, true)
 }
@@ -75,10 +79,10 @@ func (r *Registry) respondWithError(c ResponseContext, err error, logResponse bo
 		)
 	}
 
-	resp := map[string]any{
-		"code": rErr.core().code.Int(),
-		"msg":  responseMessage(rErr),
-		"data": responseData(rErr),
+	resp := ErrorResponse{
+		Code: rErr.core().code.Int(),
+		Msg:  responseMessage(rErr),
+		Data: responseData(rErr),
 	}
 
 	c.AbortWithStatusJSON(status, resp)

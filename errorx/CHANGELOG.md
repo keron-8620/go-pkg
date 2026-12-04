@@ -36,6 +36,17 @@
   `errorx.NewRegistry(errorx.Options{}).New(...)` 构造表达式（4xx 可含
   `WithDetails`/`WithPublicMessage`），不再暴露 metadata、cause 与原始栈 PC；敏感错误
   省略 Details。
+- 新增 `DeepCopier`（`DeepCopy() any`）深拷贝钩子：`WithDetails`/`WithField`/
+  `WithMetadata`/`Clone` 优先调用实现者的复制逻辑；`error` 值保持原样，避免破坏
+  `errors.Is`/`errors.As` 身份。
+- 新增 `Options.DisableStackCapture`：全局关闭自动抓栈（显式 `NewWithStack`/
+  `ErrorfWithStack`/`WithStack` 不受影响），用于高频服务端错误路径或入口已统一采集
+  堆栈的场景。
+- 新增 `Options.DBErrorMappers`（`DBErrorMapper`）：在 `FromDBError` 的内置识别前执行
+  自定义数据库错误映射，便于接入 Oracle 等未内置方言；mapper 在构造 Registry 时复制，
+  包级 `Is*` 辅助函数仍只使用内置规则。
+- 新增 `(*Registry).IsDBErrorCode(err, code)`：Registry 作用域的数据库错误判断，
+  会先执行自定义 `DBErrorMappers` 再回退内置规则，弥补包级 `Is*` 不感知 mapper 的差异。
 
 ### 变更
 
@@ -77,11 +88,23 @@
 - `Registry.FromDBError` 文档明确：错误链中已有 `*Error` 保留原始堆栈（无栈也不补栈），
   只有新建错误才抓栈。
 - `go.mod` 的 Go 版本下限由 1.26.0 降至 1.24.0（`errors.AsType` 改用 `errors.As`；基准测试保留 `testing.B.Loop`）。
+- **行为变更**：`RespondWithError` 传给 `ResponseContext.AbortWithStatusJSON` 的响应体
+  由 `map[string]any` 改为公开结构体 `errorx.ErrorResponse`；自定义上下文可直接交给
+  框架序列化，也可按 `errorx.ErrorResponse` 断言读取字段，但不要断言 `map[string]any`。
 
 ### 修复
 
-- `(*Error).UnmarshalJSON` 在 nil 接收者上直接返回 nil，不再 panic；与 `*Error`
-  其余 nil-safe 方法保持一致。
+- `(*Error).UnmarshalJSON` 在 nil 接收者上返回明确错误
+  （`errorx: UnmarshalJSON called on nil *Error`），不再 panic，也不再静默成功。
+- 修复深拷贝对同一底层数组切片的记忆键冲突：此前
+  `WithDetails(arr[:1], arr[:2], arr[:3])` 会把后两个视图错误地还原为第一个视图的
+  长度；现在按 `(类型, 数据指针, len, cap)` 区分。克隆切片的容量收缩为 `len`，
+  避免把 `len` 之外的隐藏尾部一并零填充、也避免按原 `cap` 放大内存分配；需要保留
+  容量的类型请实现 `DeepCopier`。
+- 修正 `IsCode`/`Codes`/`FromDBError` 文本遍历的深度边界：深度达到 64 层时截断，
+  恰好 64 层可完整遍历。
+- `LogValue` 传给 slog handler 的 `details`/`metadata` 改为副本，避免自定义 handler
+  修改内部状态。
 - `(*Error).UnmarshalJSON` 只接受正数码值：`{"code":0}`、负数与缺失 `code` 返回
   错误且不修改接收者；未知正数码按原样恢复。
 - `Registry.FromDBError` 把 typed-nil 错误（接口非 nil、底层指针为 nil）按无错误
@@ -129,6 +152,11 @@
   仅影响未登记的自定义码。
 - 反序列化：`UnmarshalJSON` 只恢复 `code`（且必须为正数），不会恢复 `msg`/`data`；
   如需读取完整响应体请按 `{code,msg,data}` 结构（或自定义 DTO）解析。
+- `UnmarshalJSON` 对 nil 接收者现在返回非 nil 错误；此前会被静默忽略，依赖
+  nil-safe 调用的代码需检查返回值。
+- 自定义 `ResponseContext` 不要再对 `AbortWithStatusJSON` 的 `jsonObj` 做
+  `map[string]any` 断言：它现在是 `errorx.ErrorResponse`，可直接交给框架序列化或按
+  该类型断言；Gin 等适配器无需改动。
 - `FromDBError` 收到 typed-nil 错误时现在返回 `nil`；此前会得到 `CodeDBError`。
 
 ### 测试与工程
@@ -148,6 +176,7 @@
   未知 5xx 抓栈、panic 日志独立于 `autoLog` 的回归测试。
 - 新增 Registry 注入/隔离、Options 校验、状态快照、并发注册、Registry 级 logger/autoLog
   与 `FromDBError`/`RespondWithError` 使用 Registry 配置的回归测试。
+- 新增 `Registry.IsDBErrorCode` 回归测试，以及 `LogValue` 深拷贝成本的基准测试。
 - 新增 `Error` 值/嵌套结构体值序列化的脱敏回归测试（值接收者 `MarshalJSON` 统一脱敏），
   以及 `UnmarshalJSON`、`SetLogger`、`Code()` 等访问器、503 映射的回归测试。
 - 契约测试继续使用真实 GORM v1.31.2 的 23 个 sentinel 钉住文案。
@@ -156,3 +185,6 @@
   交叉编译。`golangci-lint` 由 CI 以 v2.15.0 执行；本机未安装时不把它计为本地验证结果。
 - CI 为 errorx 模块自身增加 `go mod tidy -diff` 校验，并对既有 `FuzzFromDBError`
   执行短时 fuzz 冒烟。
+- 新增 `clone_test.go`、`hardening_fixes_test.go`、`db_mapper_test.go`，覆盖切片视图
+  隔离、DeepCopier 与 error 身份、`DisableStackCapture`、64/65 层边界、LogValue 副本
+  与自定义 DB mapper 优先级。

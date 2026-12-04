@@ -45,6 +45,16 @@ func BenchmarkWrap_ServerCode(b *testing.B) {
 	}
 }
 
+func BenchmarkErrorLogValue(b *testing.B) {
+	err := testRegistry.New(CodeInvalidParam, "bad").
+		WithDetails(map[string]any{"k": "v"}, []int{1, 2, 3}).
+		WithField("user_id", 42)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = err.LogValue()
+	}
+}
+
 func BenchmarkIsCode_Miss(b *testing.B) {
 	err := testRegistry.New(CodeInvalidParam, "")
 	b.ReportAllocs()

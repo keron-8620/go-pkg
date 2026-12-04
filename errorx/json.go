@@ -2,12 +2,16 @@ package errorx
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
-// jsonError 是 Error / *Error 直接 JSON 序列化时使用的响应体结构，
-// 字段与 RespondWithError 写回的 {code,msg,data} 完全一致。
-type jsonError struct {
+// ErrorResponse 是 Error / *Error 直接 JSON 序列化与 RespondWithError 共用的
+// 响应体结构，保证两条写回路径的 {code,msg,data} 字段完全一致。
+//
+// 它是公开类型：自定义 ResponseContext 适配器可以按 errorx.ErrorResponse 做类型
+// 断言并读取字段，也可以直接交给框架序列化；字段布局属于稳定的响应契约。
+type ErrorResponse struct {
 	Code int    `json:"code"`
 	Msg  string `json:"msg"`
 	Data any    `json:"data"`
@@ -31,7 +35,7 @@ func (e Error) MarshalJSON() ([]byte, error) {
 		e = Error{data: &errorData{code: CodeSystemError}}
 	}
 	d := e.core()
-	return json.Marshal(jsonError{
+	return json.Marshal(ErrorResponse{
 		Code: d.code.Int(),
 		Msg:  responseMessage(&e),
 		Data: responseData(&e),
@@ -45,11 +49,11 @@ func (e Error) MarshalJSON() ([]byte, error) {
 // 只接受正数码值：CodeOK（0）、负数与缺失 code 都表示这不是一个错误响应，
 // 返回错误且不修改接收者；未知正数码按原样恢复，便于跨服务透传自定义错误码。
 //
-// nil 接收者直接返回 nil：Error 的其余方法都是 nil 安全的，反序列化路径
-// （如 map[string]*Error 中缺失的 value）不应因未分配指针而 panic。
+// nil 接收者返回错误：json.Unmarshal 对 nil *Error 会直接报 InvalidUnmarshalError，
+// 不会走到这里；直接调用时返回错误可尽早暴露“未分配指针”的编程错误。
 func (e *Error) UnmarshalJSON(data []byte) error {
 	if e == nil {
-		return nil
+		return errors.New("errorx: UnmarshalJSON called on nil *Error")
 	}
 	var payload struct {
 		Code int `json:"code"`

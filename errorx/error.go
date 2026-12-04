@@ -90,7 +90,9 @@ func (e *Error) PublicMsg() string {
 // Clone 返回 *Error 的深克隆副本：metadata 与 Details 中的 map/slice 等
 // 可变容器会被递归复制，避免克隆副本与原实例共享嵌套对象。
 // 有意例外：结构体的未导出字段保持浅拷贝（避免破坏 time.Time 等标准库类型），
-// 若结构体内部持有引用且需要完全隔离，请先用可导出的容器包装后再传入。
+// 实现 error 的值原样保留（保持 errors.Is/errors.As 身份），实现 DeepCopier
+// 的类型按其 DeepCopy 结果复制。
+// 若结构体内部持有引用且需要完全隔离，请先用可导出的容器包装或实现 DeepCopier。
 func Clone(err *Error) *Error {
 	if err == nil {
 		return nil
@@ -161,7 +163,8 @@ func (e *Error) Is(target error) bool {
 	return false
 }
 
-// WithField 返回附加单个元数据字段的克隆副本。
+// WithField 返回附加单个元数据字段的克隆副本。字段值会按 DeepCopier/error
+// 约定做深拷贝（详见 WithDetails）。
 func (e *Error) WithField(key string, value any) *Error {
 	if e == nil {
 		return nil
@@ -175,7 +178,8 @@ func (e *Error) WithField(key string, value any) *Error {
 	return err
 }
 
-// WithMetadata 返回附加一组元数据字段的克隆副本。
+// WithMetadata 返回附加一组元数据字段的克隆副本。字段值会按 DeepCopier/error
+// 约定做深拷贝（详见 WithDetails）。
 func (e *Error) WithMetadata(fields map[string]any) *Error {
 	if e == nil {
 		return nil
@@ -198,11 +202,14 @@ func (e *Error) WithMetadata(fields map[string]any) *Error {
 // 原容器不会影响错误内部状态；仅非敏感错误（4xx 业务/客户端错误）会通过 HTTP 响应体的
 // data 字段返回，2xxxx/3xxxx、未知码与自定义 5xx 一律置为 null。
 //
-// 注意：4xx 的明细会原样回给客户端，请勿放入敏感数据。*Error 的 %+v/slog 仍会展示
-// 明细用于日志；Error 值的 fmt 输出已脱敏。
+// 注意：4xx 的明细会原样回给客户端，请勿放入敏感数据，并且必须保证值可被
+// encoding/json 序列化（不要放入 func/channel 等），否则 Web 框架渲染响应时
+// 可能报错。*Error 的 %+v/slog 仍会展示明细用于日志；Error 值的 fmt 输出已脱敏。
 //
 // 深拷贝覆盖 map/slice/指针/数组与结构体的导出字段；结构体的未导出字段保持
-// 浅拷贝（有意例外，避免破坏 time.Time 等标准库类型）。
+// 浅拷贝（有意例外，避免破坏 time.Time 等标准库类型）。实现 error 的值原样保留，
+// 以维持 errors.Is/errors.As 身份；需要自定义复制行为或避免复制内部锁等状态时，
+// 实现 DeepCopier。
 func (e *Error) WithDetails(details ...any) *Error {
 	if e == nil {
 		return nil
@@ -345,6 +352,8 @@ func sensitiveCode(code BizCode, status int) bool {
 //   - %+v：详细信息（code/msg/cause/stack），忽略宽度与精度；
 //   - %#v：Go 语法风格的结构体表示（不含 metadata/cause/stack）；nil 指针输出 (*errorx.Error)(nil)；
 //   - %d/%b/%o/%O/%x/%X：业务错误码；支持宽度、精度与标志（如 %05d）。
+//     整数动词仅在 *Error 上生效：Error 值没有 Format 方法，%d 会按普通结构体
+//     输出内部指针，需要错误码时请使用 Code() 或先取 *Error。
 //
 // nil 指针在文本动词下统一输出 "<nil>"。
 func (e *Error) Format(s fmt.State, verb rune) {
@@ -429,6 +438,9 @@ func formatVerb(s fmt.State, verb rune, value any) {
 
 // LogValue 实现 slog.LogValuer，输出结构化的 code/msg/data/metadata/cause/stack 属性。
 // cause 与 stack 内容互不重复：cause 仅含错误消息，stack 仅含调用栈帧。
+//
+// 为隔离自定义 handler 与内部状态，details/metadata 非空时每次调用都会深拷贝；
+// 高频日志路径上过大的明细会带来额外分配，建议控制明细体积。
 func (e *Error) LogValue() slog.Value {
 	if e == nil {
 		return slog.Value{}
@@ -441,11 +453,13 @@ func (e *Error) LogValue() slog.Value {
 	if d.publicMsg != "" {
 		attrs = append(attrs, slog.String("public_msg", d.publicMsg))
 	}
+	// 传拷贝而非内部 map/slice：slog handler 可能在异步处理时读取/修改属性，
+	// 共享内部状态会破坏错误实例的不可变语义。
 	if len(d.details) > 0 {
-		attrs = append(attrs, slog.Any("data", d.details))
+		attrs = append(attrs, slog.Any("data", cloneDetails(d.details)))
 	}
 	if len(d.metadata) > 0 {
-		attrs = append(attrs, slog.Any("metadata", d.metadata))
+		attrs = append(attrs, slog.Any("metadata", cloneMetadata(d.metadata)))
 	}
 	if d.cause != nil {
 		attrs = append(attrs, slog.String("cause", d.cause.Error()))
@@ -473,7 +487,7 @@ func FromError(err error) (*Error, bool) {
 	return nil, false
 }
 
-// maxErrorChainDepth 限制错误链遍历深度，防御异常 Unwrap 实现
+// maxErrorChainDepth 限制错误链遍历深度（含当前节点），防御异常 Unwrap 实现
 // （如返回自身的循环链）造成的无限递归/无限循环。
 const maxErrorChainDepth = 64
 
@@ -505,7 +519,7 @@ func IsCode(err error, code BizCode) bool {
 // 以及是否因超过深度上限而截断。
 func walkBizCode(err error, code BizCode, depth int) (found, hasCustomIs, truncated bool) {
 	for err != nil {
-		if depth > maxErrorChainDepth {
+		if depth >= maxErrorChainDepth {
 			return false, hasCustomIs, true
 		}
 		if e, ok := err.(*Error); ok {
@@ -553,7 +567,7 @@ func Codes(err error) []BizCode {
 	var walk func(error, int) bool
 	walk = func(err error, depth int) bool {
 		for err != nil {
-			if depth > maxErrorChainDepth {
+			if depth >= maxErrorChainDepth {
 				return true
 			}
 			if e, ok := err.(*Error); ok {

@@ -1,6 +1,7 @@
 package errorx_test
 
 import (
+	"encoding/json"
 	"fmt"
 
 	errorx "github.com/keron-8620/go-pkg/errorx"
@@ -12,7 +13,15 @@ var exampleRegistry = errorx.NewRegistry(errorx.Options{})
 type exampleResponseContext struct{}
 
 func (exampleResponseContext) AbortWithStatusJSON(status int, obj any) {
-	body := obj.(map[string]any)
+	// ResponseContext 只约定 obj 可序列化；示例按真实框架的行为解码后展示。
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		panic(err)
+	}
+	body := make(map[string]any)
+	if err := json.Unmarshal(raw, &body); err != nil {
+		panic(err)
+	}
 	fmt.Printf("%d %v %v\n", status, body["code"], body["msg"])
 }
 
