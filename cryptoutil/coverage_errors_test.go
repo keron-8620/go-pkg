@@ -287,16 +287,18 @@ func TestPassword_ErrorPaths(t *testing.T) {
 }
 
 func TestBcryptHasher_ErrorPaths(t *testing.T) {
-	_, err := NewBcryptHasher(3).Hash([]byte("pw"))
+	_, err := NewBcryptHasher(3)
 	require.Error(t, err)
-	_, err = NewBcryptHasher(32).Hash([]byte("pw"))
+	assert.ErrorIs(t, err, ErrInvalidParameter)
+	_, err = NewBcryptHasher(32)
 	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidParameter)
 
 	var nilHasher *BcryptHasher
 	_, err = nilHasher.Hash([]byte("pw"))
 	require.Error(t, err)
 
-	h := NewBcryptHasher(4)
+	h := mustBcryptHasher(t, 4)
 	hash, err := h.HashString("secret")
 	require.NoError(t, err)
 

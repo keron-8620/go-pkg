@@ -151,11 +151,11 @@ func TestSign_RejectsInvalidEd25519KeyLength(t *testing.T) {
 // TestBcryptHasher_RejectsInvalidCost ensures out-of-range costs are rejected
 // with an error rather than being passed to bcrypt.
 func TestBcryptHasher_RejectsInvalidCost(t *testing.T) {
-	_, err := NewBcryptHasher(99).Hash([]byte("password"))
+	_, err := NewBcryptHasher(99)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid bcrypt cost")
 
-	hashed, err := NewBcryptHasher(0).Hash([]byte("password"))
+	hashed, err := mustBcryptHasher(t, 0).Hash([]byte("password"))
 	require.NoError(t, err)
 	assert.NotEmpty(t, hashed)
 }

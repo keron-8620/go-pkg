@@ -164,7 +164,10 @@ func BenchmarkArgon2id16MiB(b *testing.B) {
 }
 
 func BenchmarkBcryptCost10(b *testing.B) {
-	h := NewBcryptHasher(10)
+	h, err := NewBcryptHasher(10)
+	if err != nil {
+		b.Fatal(err)
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

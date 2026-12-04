@@ -5,6 +5,23 @@
 供已经固定到某个 commit 的使用者升级时参考。v0.1.0 之前没有旧的正式 release，也不保留
 向后兼容层：升级时请按下面的对照表直接改调用点。
 
+## v0.2.0 API 调整（破坏性）
+
+v0.2.0 是一次安全加固重构，不保留旧行为。升级时需调整：
+
+| 旧 API | 新 API | 说明 |
+| --- | --- | --- |
+| `NewBcryptHasher(cost) *BcryptHasher` | `(*BcryptHasher, error)` | 构造时校验 cost 范围（`bcrypt.MinCost`..`MaxBcryptCost`），不再延迟到 `Hash` 报错 |
+| `NewBcryptHasherWithLegacyTruncation(cost) *BcryptHasher` | `(*BcryptHasher, error)` | 同上；旧数据验证仍可用，但必须显式处理错误 |
+| `VerifySignature(..., nil)` 接受 PSS→PKCS#1 v1.5 双 scheme | 仅接受 PSS（自动盐长） | 验证 PKCS#1 v1.5 必须传 `&RSASignatureOptions{Scheme: RSASchemePKCS1v15}`；`VerifyMessageSignature` / `VerifyStringSignature` 同理 |
+| `DeriveKeyFromBytes(password, salt)` 接受任意非空 salt | salt 长度必须为 `[8, 1024]` | scrypt 与 Argon2id 路径现在一致；短/超长 salt 返回 `ErrInvalidParameter` |
+
+新增哨兵 `ErrTooManyChunks`：解密流超过 `chunkLimit`（默认 2^32 帧）时返回，
+避免对不可信输入做无界工作。加密路径的 `ErrNonceExhausted` 保持不变。
+
+`EncryptStream` 在流中途出错时可能已向 `dst` 写出部分“已认证但未完成”的密文前缀；
+需要原子落盘请用 `EncryptFile`。
+
 ## v0.1.1 API 调整
 
 v0.1.1 修复了评估中发现的 API 不对称与边界问题，以下调用点需要调整：
@@ -13,7 +30,7 @@ v0.1.1 修复了评估中发现的 API 不对称与边界问题，以下调用�
 | --- | --- | --- |
 | `NewKeyManagerWithParams(...) *KeyManager` | `(*KeyManager, error)` | 构造时立即 `Validate`，非法参数不再延迟到派生时报错 |
 | `km.Zero(key)` | `ZeroBytes(key)` | `KeyManager` 不持有密钥，方法移除，直接擦除切片 |
-| `Sign(priv, hash, digest, &RSASignatureOptions{})` | 传 `nil` 或显式 `Scheme: "PSS"`/`"PKCS1v15"` | 非 nil options 在签名和验证两端都必须精确指定 scheme；nil 保留原来的签名 PSS 默认与验证双 scheme 回退 |
+| `Sign(priv, hash, digest, &RSASignatureOptions{})` | 传 `nil` 或显式 `Scheme: "PSS"`/`"PKCS1v15"` | 非 nil options 在签名和验证两端都必须精确指定 scheme；nil 在签名与验证两端均使用 PSS（验证自动盐长），验证 PKCS#1 v1.5 必须显式指定 scheme |
 | `PadRight`/`PadLeft` 按字节补齐 | 按 rune 计数补齐 | 与 `TruncateString` 一致；纯 ASCII 行为不变 |
 | `GenerateRandomBytes`/`GenerateRandomBase64`/`GenerateRandomAlphanumeric` 无长度上限 | 上限 `MaxRandomBytes`（16 MiB） | 超出返回 `ErrInvalidParameter` |
 | `HMACHasher{}.DigestSize()` 返回 32 | 返回 0 | 与零值 `Hash` 的报错行为对齐 |

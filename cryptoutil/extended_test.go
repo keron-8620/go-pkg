@@ -157,7 +157,7 @@ func TestHashFormatSentinels(t *testing.T) {
 	_, err = hmacHasher.VerifyHex("data", "zz")
 	assert.ErrorIs(t, err, ErrInvalidHashFormat)
 
-	_, err = NewBcryptHasher(0).VerifyString("password", "not-a-bcrypt-hash")
+	_, err = mustBcryptHasher(t, 0).VerifyString("password", "not-a-bcrypt-hash")
 	assert.ErrorIs(t, err, ErrInvalidHashFormat)
 
 	_, err = NewScryptHasher().VerifyString("password", "$scrypt$ln=15,r=8,p=1$bad!salt$aGFzaA")

@@ -113,8 +113,9 @@ type AESFileEncryptor struct {
 	checkKeyID    bool
 	expectedKeyID [FileKeyIDLen]byte
 
-	// chunkLimit bounds how many chunks one stream may encrypt; zero means maxFileChunksPerStream.
-	// It is unexported so tests can lower it to exercise the bound without writing 256 TiB.
+	// chunkLimit bounds how many chunks one stream may encrypt or decrypt; zero
+	// means maxFileChunksPerStream. It is unexported so tests can lower it to
+	// exercise the bound without writing 256 TiB.
 	chunkLimit uint64
 }
 
@@ -254,6 +255,10 @@ func writeFull(w io.Writer, p []byte) error {
 // It generates a fresh salt and base nonce, derives an ephemeral 256-bit file key via HKDF-SHA256, and
 // authenticates the stream header together with every chunk. It uses pre-allocated buffers inside the
 // stream context to achieve zero per-chunk heap allocations.
+//
+// On a mid-stream error dst may already contain a partial authenticated prefix of the
+// stream; the final frame and terminator are never emitted. Callers writing to a file
+// should discard the output on error, or use EncryptFile, which installs atomically.
 func (fe *AESFileEncryptor) EncryptStream(ctx context.Context, src io.Reader, dst io.Writer) error {
 	return fe.EncryptStreamWithAAD(ctx, src, dst, nil)
 }
@@ -399,7 +404,11 @@ func (fe *AESFileEncryptor) encryptStream(ctx context.Context, src io.Reader, ds
 
 		chunkIndex++
 		nA = nB
-		copy(bufA, bufB[:nB])
+		// Swap the buffers instead of copying: bufB holds the chunk just read and
+		// becomes the plaintext buffer for the next frame, while the old bufA is
+		// reused as the read buffer. Both backing arrays are still wiped by the
+		// deferred ZeroBytes calls above.
+		bufA, bufB = bufB, bufA
 	}
 
 	return nil
@@ -414,6 +423,9 @@ func (fe *AESFileEncryptor) encryptStream(ctx context.Context, src io.Reader, ds
 // ciphertext or closing the connection). Frame headers are validated before authentication: isLast must be
 // 0 or 1, and every non-final chunk must carry exactly FileChunkSize bytes of plaintext (FileChunkSize plus
 // the AEAD overhead on the wire).
+//
+// A stream may contain at most chunkLimit chunks (2^32 by default). Longer streams are rejected
+// with ErrTooManyChunks before the excess chunks are authenticated or written.
 //
 // Security & Partial Data Flush Notice:
 // DecryptStream operates incrementally: as each 64 KiB block passes AEAD authentication, it is immediately
@@ -505,10 +517,17 @@ func (fe *AESFileEncryptor) DecryptStreamWithAAD(ctx context.Context, src io.Rea
 	defer ZeroBytes(plainBuf[:cap(plainBuf)])
 
 	var chunkIndex uint64
+	limit := fe.chunkLimit
+	if limit == 0 {
+		limit = maxFileChunksPerStream
+	}
 
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if chunkIndex >= limit {
+			return sentinelf(ErrTooManyChunks, "stream exceeds the %d-chunk decryption limit", limit)
 		}
 
 		_, err := io.ReadFull(src, frameHeader)

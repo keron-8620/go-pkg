@@ -391,10 +391,10 @@ func rejectRSAOptions(opts *RSASignatureOptions) error {
 }
 
 // validateRSAOptions enforces that a non-nil options value pins an exact,
-// supported scheme. nil opts keeps the documented defaults (PSS for signing,
-// dual-scheme verification). An empty or misspelled Scheme is rejected instead
-// of silently defaulting, so a caller can never believe a scheme constraint was
-// applied when it was not.
+// supported scheme. nil opts keeps the documented default (RSA-PSS covers both
+// signing and verification); PKCS#1 v1.5 must be requested explicitly. An empty
+// or misspelled Scheme is rejected instead of silently defaulting, so a caller
+// can never believe a scheme constraint was applied when it was not.
 func validateRSAOptions(opts *RSASignatureOptions) error {
 	if opts == nil {
 		return nil
@@ -567,7 +567,8 @@ type RSASignatureOptions struct {
 	// Scheme selects PSS or PKCS#1 v1.5. When opts is non-nil this field must be
 	// exactly RSASchemePSS or RSASchemePKCS1v15 for both signing and verification;
 	// an empty or unknown value is rejected with ErrInvalidParameter. Pass nil opts
-	// to get the defaults (PSS for signing, dual-scheme for verification).
+	// to get RSA-PSS for both signing and verification; verifying a PKCS#1 v1.5
+	// signature requires an explicit Scheme.
 	Scheme RSAScheme
 	// SaltLength controls the PSS salt length when signing. The zero value means
 	// DefaultRSASaltLength (salt length equals hash length). A positive value selects an
@@ -732,14 +733,14 @@ func SignMessage(priv crypto.PrivateKey, hash crypto.Hash, message []byte, opts 
 }
 
 // VerifySignature is a high-level digital signature verification function supporting RSA, ECDSA, and Ed25519.
-// For RSA, nil opts performs dual-verification: RSA-PSS is attempted first with auto-detected salt length;
-// if PSS verification fails, it seamlessly falls back to PKCS#1 v1.5 verification.
-// Non-nil opts must pin Scheme to exactly RSASchemePSS or RSASchemePKCS1v15; an empty or unknown
-// Scheme is rejected with ErrInvalidParameter instead of falling back.
+// For RSA, nil opts verifies RSA-PSS only, with an auto-detected salt length. Pass
+// RSASignatureOptions{Scheme: RSASchemePKCS1v15} explicitly to verify a legacy PKCS#1 v1.5
+// signature. Non-nil opts must pin Scheme to exactly RSASchemePSS or RSASchemePKCS1v15; an
+// empty or unknown Scheme is rejected with ErrInvalidParameter.
 //
-// Security Notice: the implicit PSS→PKCS#1 v1.5 fallback accepts two signature schemes for the same
-// RSA key. New protocols should pass RSASignatureOptions{Scheme: RSASchemePSS} explicitly; only use the
-// default fallback when verifying heterogeneous or legacy data where the scheme is genuinely unknown.
+// Security Notice: nil opts never falls back between schemes, so a signature cannot be
+// downgraded from PSS to PKCS#1 v1.5 by choosing its wire format. A caller that genuinely
+// must accept both schemes should verify twice with explicit options and combine the results.
 // The hash selector is validated with ValidateSignatureHash except for Ed25519 public keys.
 func VerifySignature(pub crypto.PublicKey, hash crypto.Hash, digest, sig []byte, opts *RSASignatureOptions) (bool, error) {
 	if pub == nil {
@@ -753,35 +754,26 @@ func VerifySignature(pub crypto.PublicKey, hash crypto.Hash, digest, sig []byte,
 
 	switch k := pub.(type) {
 	case *rsa.PublicKey:
-		if opts != nil {
-			switch opts.Scheme {
-			case RSASchemePKCS1v15:
-				return VerifyPKCS1v15(k, hash, digest, sig)
-			case RSASchemePSS:
-				saltLen := rsa.PSSSaltLengthAuto
-				if opts.SaltLength != 0 {
-					saltLen = opts.SaltLength
-				}
-				return VerifyPSS(k, hash, digest, sig, &rsa.PSSOptions{SaltLength: saltLen, Hash: hash})
-			default:
-				// An explicitly supplied options value must not silently fall back to
-				// dual verification: callers pass options to pin a scheme. Requiring a
-				// non-empty, exactly matching Scheme keeps &RSASignatureOptions{} from
-				// weakening policy.
-				return false, validateRSAOptions(opts)
+		if opts == nil {
+			// The nil-options default is RSA-PSS only: no scheme fallback, so a
+			// PKCS#1 v1.5 signature can never be accepted by a PSS-pinned caller.
+			return VerifyPSS(k, hash, digest, sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: hash})
+		}
+		switch opts.Scheme {
+		case RSASchemePKCS1v15:
+			return VerifyPKCS1v15(k, hash, digest, sig)
+		case RSASchemePSS:
+			saltLen := rsa.PSSSaltLengthAuto
+			if opts.SaltLength != 0 {
+				saltLen = opts.SaltLength
 			}
+			return VerifyPSS(k, hash, digest, sig, &rsa.PSSOptions{SaltLength: saltLen, Hash: hash})
+		default:
+			// An explicitly supplied options value must pin a scheme. Requiring a
+			// non-empty, exactly matching Scheme keeps &RSASignatureOptions{} from
+			// weakening policy.
+			return false, validateRSAOptions(opts)
 		}
-		// Dual verification: attempt PSS first, fall back to PKCS#1 v1.5 only on a
-		// clean signature mismatch. Configuration errors (weak key, unavailable hash)
-		// must not be silently converted into a scheme fallback.
-		valid, err := VerifyPSS(k, hash, digest, sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: hash})
-		if err != nil {
-			return false, err
-		}
-		if valid {
-			return true, nil
-		}
-		return VerifyPKCS1v15(k, hash, digest, sig)
 	case *ecdsa.PublicKey:
 		if err := rejectRSAOptions(opts); err != nil {
 			return false, err

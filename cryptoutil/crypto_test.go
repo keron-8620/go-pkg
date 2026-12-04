@@ -234,7 +234,7 @@ func TestScryptHasher(t *testing.T) {
 
 // Test BcryptHasher
 func TestBcryptHasher(t *testing.T) {
-	hasher := NewBcryptHasher(0)
+	hasher := mustBcryptHasher(t, 0)
 
 	password := "bcrypt-super-secret"
 	hashStr, err := hasher.HashString(password)
@@ -1047,14 +1047,16 @@ func TestKeyManager_Argon2id(t *testing.T) {
 	assert.Len(t, keyStr, 32)
 	assert.Len(t, saltStr, 16)
 
-	// 3. Error cases: empty salt, oversized salt
+	// 3. Error cases: empty/undersized salt, oversized salt
 	_, err = km.DeriveKeyArgon2idFromBytes(pwd, nil)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "salt cannot be empty")
+	assert.ErrorIs(t, err, ErrInvalidParameter)
+
+	_, err = km.DeriveKeyArgon2idFromBytes(pwd, []byte("short"))
+	assert.ErrorIs(t, err, ErrInvalidParameter)
 
 	oversizedSalt := make([]byte, MaxArgon2MaterialLen+1)
 	_, err = km.DeriveKeyArgon2idFromBytes(pwd, oversizedSalt)
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidParameter)
 
 	// 4. Custom Argon2 parameters constructor
 	customKM, err := NewKeyManagerWithArgon2Params(16, 16*1024, 2, 2, 32)

@@ -35,7 +35,7 @@ func TestPasswordVerifiersConcurrent(t *testing.T) {
 	}{
 		{"argon2id", argon},
 		{"scrypt", scryptHasher},
-		{"bcrypt", NewBcryptHasher(bcrypt.MinCost)},
+		{"bcrypt", mustBcryptHasher(t, bcrypt.MinCost)},
 	}
 
 	for _, tc := range cases {
@@ -85,7 +85,7 @@ func TestBcryptMaxCostConcurrent(t *testing.T) {
 	require.NoError(t, err)
 	legacyCost15 := "$2a$15$" + string(bytes.Repeat([]byte("A"), 22)) + string(bytes.Repeat([]byte("B"), 31))
 
-	defaultHasher := NewBcryptHasher(bcrypt.DefaultCost)
+	defaultHasher := mustBcryptHasher(t, bcrypt.DefaultCost)
 	migrating, err := NewBcryptHasherWithMaxCost(bcrypt.DefaultCost, 15)
 	require.NoError(t, err)
 

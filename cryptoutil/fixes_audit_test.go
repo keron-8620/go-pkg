@@ -64,8 +64,8 @@ func TestECDSAKeyAndDigestPolicy(t *testing.T) {
 }
 
 // TestVerifySignatureZeroOptionsRejected verifies that an explicitly supplied but
-// empty options value cannot silently weaken verification to the PSS→PKCS#1 v1.5
-// fallback: callers that pass options must pin a scheme.
+// empty options value cannot silently fall back to the nil-options default:
+// callers that pass options must pin a scheme.
 func TestVerifySignatureZeroOptionsRejected(t *testing.T) {
 	priv, pub, err := GenerateRSAKeyPair(2048)
 	require.NoError(t, err)
@@ -234,7 +234,7 @@ func TestBcryptVerificationCeiling(t *testing.T) {
 	// without performing key expansion, so the default policy rejects it immediately.
 	legacyCost15 := "$2a$15$" + strings.Repeat("A", 22) + strings.Repeat("B", 31)
 
-	defaultHasher := NewBcryptHasher(bcrypt.DefaultCost)
+	defaultHasher := mustBcryptHasher(t, bcrypt.DefaultCost)
 	_, err := defaultHasher.Verify([]byte("password"), []byte(legacyCost15))
 	require.ErrorIs(t, err, ErrInvalidParameter)
 

@@ -15,11 +15,11 @@ import (
 // TestBcryptCostCeilingEnforced covers the CPU-DoS fix: a stored hash with a
 // cost above MaxBcryptCost must be rejected without running the KDF.
 func TestBcryptCostCeilingEnforced(t *testing.T) {
-	h := NewBcryptHasher(bcryptDefaultCostForTest)
+	h := mustBcryptHasher(t, bcryptDefaultCostForTest)
 
-	// Hash-time: a configured cost above the ceiling is rejected up front.
-	if _, err := NewBcryptHasher(MaxBcryptCost + 1).Hash([]byte("secret")); !errors.Is(err, ErrInvalidParameter) {
-		t.Fatalf("Hash with cost %d: want ErrInvalidParameter, got %v", MaxBcryptCost+1, err)
+	// Construction-time: a configured cost above the ceiling is rejected up front.
+	if _, err := NewBcryptHasher(MaxBcryptCost + 1); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("NewBcryptHasher with cost %d: want ErrInvalidParameter, got %v", MaxBcryptCost+1, err)
 	}
 
 	// Verify-time: take a genuine hash and relabel its embedded cost as 31.

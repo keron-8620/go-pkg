@@ -138,9 +138,11 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
 - 口令/密钥请使用 `[]byte` 并在用完后调用 `ZeroBytes`；Go 的 `string` 不可擦除。
   `ZeroBytes` 是 best-effort：它只清除传入的切片，无法覆盖 `string` 转换副本、
   运行时数据或已展开的 AES 轮密钥。
-- bcrypt 只接受 `[bcrypt.MinCost, MaxBcryptCost]`（=14）范围内的 cost；验证时若
-  哈希中的 cost 超过上限会直接返回 `ErrInvalidParameter`，避免 cost=31 的哈希
-  造成 CPU 拒绝服务。需要验证 cost 15–31 的存量库时，用
+- bcrypt 只接受 `[bcrypt.MinCost, MaxBcryptCost]`（=14）范围内的 cost；
+  `NewBcryptHasher` / `NewBcryptHasherWithLegacyTruncation` 在构造时校验并返回
+  `ErrInvalidParameter`；验证时若哈希中的 cost 超过上限也会直接返回
+  `ErrInvalidParameter`，避免 cost=31 的哈希造成 CPU 拒绝服务。需要验证 cost 15–31
+  的存量库时，用
   `NewBcryptHasherWithMaxCost` 显式放宽验证上限并尽快重新哈希，默认上限保持 14。
   bcrypt 只消费前 72 字节，`Hash`/`Verify` 对更长输入返回 `ErrInvalidParameter`
   而不是静默截断（`MaxBcryptPasswordLength`）。存量库若已包含被截断口令的哈希，
@@ -151,9 +153,9 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
   P-256/P-384/P-521（生成器也按实现身份校验，自报标准曲线名的包装类型会被拒绝）；
   `Sign`/`VerifySignature` 要求 digest 长度等于所选哈希长度，底层 `SignECDSA`/
   `VerifyECDSA` 没有 hash 参数，按 FIPS 186-4 允许任意非空 digest 并截断。
-  `RSASignatureOptions` 传 `nil` 时签名默认 PSS、验证使用 PSS→PKCS#1 v1.5 双
-  scheme；显式传入时 `Scheme` 必须精确为 `"PSS"` 或 `"PKCS1v15"`，空值或拼写
-  错误在签名和验证两端都会被拒绝。
+  `RSASignatureOptions` 传 `nil` 时签名与验证均使用 PSS（验证自动盐长）；
+  验证 PKCS#1 v1.5 必须显式传 `Scheme: "PKCS1v15"`。显式传入时 `Scheme` 必须
+  精确为 `"PSS"` 或 `"PKCS1v15"`，空值或拼写错误在签名和验证两端都会被拒绝。
 - 哈希字符串编码约定：`HashHex` / `HashBase64` 显式指定编码；`HashStringAuto`
   对 password hasher 返回 PHC/bcrypt 字符串、其余返回 base64。password hasher 的
   `HashString`/`VerifyString` 处理 PHC/bcrypt 字符串；HMAC/SHA 等原始哈希不再提供

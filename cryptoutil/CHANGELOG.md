@@ -6,6 +6,48 @@ module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (with `cryptoutil/vX.Y.Z` tags, as required by Go modules in a multi-module
 repository).
 
+## [0.2.0] - 2026-12-04
+
+Security-hardening refactor based on a full evaluation. Breaking changes are
+intentional (pre-1.0); see `MIGRATION.md` for call-site updates.
+
+### Changed (breaking)
+
+- `NewBcryptHasher` and `NewBcryptHasherWithLegacyTruncation` now return
+  `(*BcryptHasher, error)` and validate the cost at construction time
+  (`bcrypt.MinCost`..`MaxBcryptCost`) instead of producing a hasher that fails
+  on first `Hash` call.
+- Verification helpers with nil `RSASignatureOptions` now verify RSA-PSS only.
+  The previous PSS→PKCS#1 v1.5 verification fallback (and its downgrade surface)
+  is removed; PKCS#1 v1.5 verification requires an explicit
+  `Scheme: RSASchemePKCS1v15`.
+- scrypt and Argon2id derivation now both require salts in `[8, 1024]` bytes;
+  `DeriveKeyFromBytes` previously accepted any non-empty salt.
+
+### Added
+
+- `ErrTooManyChunks` and a decryption-side chunk ceiling (same 2^32 default as
+  encryption), preventing unbounded work on attacker-supplied streams.
+- Tests for bcrypt constructor validation, scrypt/Argon2id salt bounds,
+  nil-opts PSS-only verification, and encryption/decryption chunk limits.
+
+### Fixed
+
+- AES-GCM nonce generation now happens before the usage counter is incremented,
+  so a `crypto/rand` failure does not consume the per-key 2^32 budget.
+
+### Performance
+
+- Stream encryption swaps its two chunk buffers instead of copying 64 KiB per
+  chunk.
+
+### Documentation
+
+- `EncryptStream` now warns that a mid-stream error leaves a partial but
+  authenticated ciphertext prefix in `dst`; use `EncryptFile` for atomic install.
+- Fixed `NewKeyManagerWithParams` doc (no nil parameter exists).
+- Clarified that nil RSA options select PSS on both signing and verification.
+
 ## [0.1.2] - 2026-12-04
 
 Sentinel-precision release based on a re-evaluation. No file-format change and

@@ -16,9 +16,9 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// TestRSAOptionsMustPinScheme locks the post-0.1.1 contract: a non-nil
+// TestRSAOptionsMustPinScheme locks the options contract: a non-nil
 // RSASignatureOptions must pin an exact scheme for both signing and verification,
-// while nil opts keeps the documented PSS default / dual-verification fallback.
+// while nil opts selects RSA-PSS only and never falls back to PKCS#1 v1.5.
 func TestRSAOptionsMustPinScheme(t *testing.T) {
 	priv, pub, err := GenerateRSAKeyPair(2048)
 	require.NoError(t, err)
@@ -146,7 +146,7 @@ func TestPadRuneSemantics(t *testing.T) {
 
 // TestBcryptPasswordLengthLimit rejects input that bcrypt would silently truncate.
 func TestBcryptPasswordLengthLimit(t *testing.T) {
-	hasher := NewBcryptHasher(bcrypt.MinCost)
+	hasher := mustBcryptHasher(t, bcrypt.MinCost)
 
 	atLimit := bytes.Repeat([]byte("a"), MaxBcryptPasswordLength)
 	hash, err := hasher.Hash(atLimit)
@@ -163,7 +163,7 @@ func TestBcryptPasswordLengthLimit(t *testing.T) {
 
 	// Legacy compatibility is opt-in: it truncates to the bcrypt limit so a
 	// legacy store can keep verifying, while new passwords stay protected.
-	legacy := NewBcryptHasherWithLegacyTruncation(bcrypt.MinCost)
+	legacy := mustBcryptLegacyHasher(t, bcrypt.MinCost)
 	longer := bytes.Repeat([]byte("a"), MaxBcryptPasswordLength+8)
 	legacyHash, err := legacy.Hash(longer)
 	require.NoError(t, err)

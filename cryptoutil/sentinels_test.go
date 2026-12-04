@@ -64,7 +64,7 @@ func TestSentinel_HMACEmptyKey(t *testing.T) {
 // TestSentinel_PasswordHasherParameters ensures hasher parameter and cost
 // validation is classifiable.
 func TestSentinel_PasswordHasherParameters(t *testing.T) {
-	_, err := NewBcryptHasher(99).Hash([]byte("password"))
+	_, err := NewBcryptHasher(99)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrInvalidParameter)
 

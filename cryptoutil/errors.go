@@ -49,6 +49,10 @@ var (
 	// ErrNonceExhausted is returned when AES-GCM has reached its per-key invocation
 	// budget (MaxGCMEncryptionsPerKey). Retire the key and continue with a fresh one.
 	ErrNonceExhausted = errors.New("cryptoutil: AES-GCM nonce budget exhausted")
+	// ErrTooManyChunks is returned when a stream contains more chunks than the configured
+	// per-stream limit (default 2^32). It bounds the work and memory an attacker-supplied
+	// stream can force a decryptor to perform, mirroring the encryption-side nonce budget.
+	ErrTooManyChunks = errors.New("cryptoutil: stream chunk limit exceeded")
 	// ErrUnsupportedFormat is returned when a container or stream uses an unknown format version.
 	ErrUnsupportedFormat = errors.New("cryptoutil: unsupported format")
 	// ErrKeyIDMismatch is returned when a stream's embedded key ID does not match the

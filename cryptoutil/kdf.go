@@ -134,6 +134,10 @@ const (
 	defaultDerivedKeyLen = 32 // AES-256
 	minDerivedKeyLen     = 16
 	maxDerivedKeyLen     = 1024
+	// minKDFSaltLen is the smallest salt accepted by key derivation. Eight bytes
+	// matches the Argon2id minimum and keeps salts unambiguous even for short
+	// password-derived keys.
+	minKDFSaltLen = 8
 )
 
 // KeyManager manages cryptographic keys and key derivation.
@@ -166,9 +170,9 @@ func NewKeyManager() *KeyManager {
 }
 
 // NewKeyManagerWithParams creates a KeyManager instance with custom scrypt parameters.
-// The parameters are validated immediately: out-of-range values (including a nil or
-// invalid combination) return ErrInvalidParameter or ErrInvalidKeySize rather than
-// producing a manager that fails on first use.
+// The parameters are validated immediately: out-of-range or inconsistent values return
+// ErrInvalidParameter or ErrInvalidKeySize rather than producing a manager that fails on
+// first use.
 func NewKeyManagerWithParams(saltLen, n, r, p, keyLen int) (*KeyManager, error) {
 	km := &KeyManager{
 		saltLen:       saltLen,
@@ -301,10 +305,11 @@ func (km *KeyManager) argon2Params() (saltLen int, memory, timeCost uint32, thre
 
 // DeriveKeyFromBytes derives a cryptographic key from a byte-slice password and an existing salt.
 // Callers can pass byte slices that can be securely sanitized with ZeroBytes immediately after invocation.
-// Salt must be non-empty so the derived key can be reproduced.
+// Salt must be between 8 and MaxScryptMaterialLen (1024) bytes so the derived key can be
+// reproduced and the input matches the manager's own salt-size policy.
 func (km *KeyManager) DeriveKeyFromBytes(password, salt []byte) ([]byte, error) {
-	if len(salt) == 0 {
-		return nil, sentinelf(ErrInvalidParameter, "salt cannot be empty: salt must be retained to re-derive key")
+	if len(salt) < minKDFSaltLen || len(salt) > MaxScryptMaterialLen {
+		return nil, sentinelf(ErrInvalidParameter, "scrypt salt length %d out of acceptable range [%d, %d]", len(salt), minKDFSaltLen, MaxScryptMaterialLen)
 	}
 
 	_, n, r, p, keyLen, err := km.scryptParams()
@@ -358,13 +363,11 @@ func (km *KeyManager) DeriveKeyWithNewSalt(password string) ([]byte, []byte, err
 
 // DeriveKeyArgon2idFromBytes derives a cryptographic key from a byte-slice password and an existing salt
 // using Argon2id (RFC 9106 / PHC winner).
-// Callers can wipe the password byte slice with ZeroBytes after invocation.
+// Salt must be between 8 and MaxArgon2MaterialLen (1024) bytes so the derived key can be
+// reproduced. Callers can wipe the password byte slice with ZeroBytes after invocation.
 func (km *KeyManager) DeriveKeyArgon2idFromBytes(password, salt []byte) ([]byte, error) {
-	if len(salt) == 0 {
-		return nil, sentinelf(ErrInvalidParameter, "salt cannot be empty: salt must be retained to re-derive key")
-	}
-	if len(salt) < 8 || len(salt) > MaxArgon2MaterialLen {
-		return nil, sentinelf(ErrInvalidParameter, "argon2 salt length %d out of acceptable range [8, %d]", len(salt), MaxArgon2MaterialLen)
+	if len(salt) < minKDFSaltLen || len(salt) > MaxArgon2MaterialLen {
+		return nil, sentinelf(ErrInvalidParameter, "argon2 salt length %d out of acceptable range [%d, %d]", len(salt), minKDFSaltLen, MaxArgon2MaterialLen)
 	}
 
 	_, memory, timeCost, threads, keyLen, err := km.argon2Params()
@@ -417,11 +420,8 @@ func (km *KeyManager) DeriveKeyArgon2idWithNewSalt(password string) ([]byte, []b
 // DeriveKeyArgon2id is a package-level helper to derive a key from password and salt with custom Argon2id parameters.
 // Parameters are validated against the same DoS bounds as NewKeyManagerWithArgon2Params.
 func DeriveKeyArgon2id(password, salt []byte, memory, time uint32, threads uint8, keyLen uint32) ([]byte, error) {
-	if len(salt) == 0 {
-		return nil, sentinelf(ErrInvalidParameter, "salt cannot be empty")
-	}
-	if len(salt) < 8 || len(salt) > MaxArgon2MaterialLen {
-		return nil, sentinelf(ErrInvalidParameter, "argon2 salt length %d out of acceptable range [8, %d]", len(salt), MaxArgon2MaterialLen)
+	if len(salt) < minKDFSaltLen || len(salt) > MaxArgon2MaterialLen {
+		return nil, sentinelf(ErrInvalidParameter, "argon2 salt length %d out of acceptable range [%d, %d]", len(salt), minKDFSaltLen, MaxArgon2MaterialLen)
 	}
 	if memory < MinArgon2Memory || memory > MaxArgon2Memory {
 		return nil, sentinelf(ErrInvalidParameter, "argon2 memory %d KiB out of acceptable range [%d, %d]", memory, MinArgon2Memory, MaxArgon2Memory)

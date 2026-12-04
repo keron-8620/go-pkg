@@ -484,29 +484,32 @@ func TestDigitalSignatures_RSAPSSDefaultAndDualVerification(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, validHigh)
 
-	// 2. Dual verification backward compatibility: legacy PKCS#1 v1.5 signature
+	// 2. A legacy PKCS#1 v1.5 signature must not be accepted by nil opts: the
+	// default is PSS-only and PKCS#1 v1.5 requires an explicit scheme.
 	legacySig, err := SignPKCS1v15(priv, hash, digest)
 	require.NoError(t, err)
 
-	// Direct PSS fails on PKCS#1 v1.5
 	validPSSLegacy, err := VerifyPSS(pub, hash, digest, legacySig, nil)
 	require.NoError(t, err)
 	assert.False(t, validPSSLegacy)
 
-	// High-level VerifySignature automatically falls back to PKCS#1 v1.5
-	validDual, err := VerifySignature(pub, hash, digest, legacySig, nil)
+	validDefault, err := VerifySignature(pub, hash, digest, legacySig, nil)
 	require.NoError(t, err)
-	assert.True(t, validDual, "Dual verification should verify legacy PKCS#1 v1.5 signatures")
+	assert.False(t, validDefault, "nil opts must not fall back to PKCS#1 v1.5")
 
-	validMsgDual, err := VerifyMessageSignature(pub, hash, message, legacySig, nil)
+	pkcs1 := &RSASignatureOptions{Scheme: RSASchemePKCS1v15}
+	validExplicit, err := VerifySignature(pub, hash, digest, legacySig, pkcs1)
 	require.NoError(t, err)
-	assert.True(t, validMsgDual)
+	assert.True(t, validExplicit)
 
-	// String dual verification
+	validMsgExplicit, err := VerifyMessageSignature(pub, hash, message, legacySig, pkcs1)
+	require.NoError(t, err)
+	assert.True(t, validMsgExplicit)
+
 	legacyB64 := EncodeBase64(legacySig)
-	validStrDual, err := VerifyStringSignature(pub, hash, string(message), legacyB64, nil)
+	validStrExplicit, err := VerifyStringSignature(pub, hash, string(message), legacyB64, pkcs1)
 	require.NoError(t, err)
-	assert.True(t, validStrDual)
+	assert.True(t, validStrExplicit)
 
 	// 3. Explicit options
 	// Explicit PKCS#1 v1.5 option for Sign

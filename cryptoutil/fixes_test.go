@@ -268,7 +268,7 @@ func TestSyncDir(t *testing.T) {
 }
 
 func TestFormattedHasherMarkers(t *testing.T) {
-	require.True(t, NewBcryptHasher(0).HashIsFormatted())
+	require.True(t, mustBcryptHasher(t, 0).HashIsFormatted())
 	require.True(t, NewScryptHasher().HashIsFormatted())
 	require.True(t, NewArgon2idHasher().HashIsFormatted())
 

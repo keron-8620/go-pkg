@@ -38,6 +38,8 @@ reasonable disclosure window while a fix is prepared.
   and would otherwise expand 2^cost Blowfish rounds. A deployment that must verify a
   legacy store with a higher cost can raise the verification ceiling explicitly with
   `NewBcryptHasherWithMaxCost` and re-hash on successful login; the default remains 14.
+  Both bcrypt constructors validate the requested cost immediately and return
+  `ErrInvalidParameter` for out-of-range values.
   bcrypt consumes only the first 72 bytes of a password, so `Hash` and `Verify` reject
   longer input with `ErrInvalidParameter` (`MaxBcryptPasswordLength`) instead of
   silently truncating. A legacy store that already contains hashes of truncated
@@ -64,8 +66,9 @@ reasonable disclosure window while a fix is prepared.
   rejected for ECDSA/Ed25519 keys. When `RSASignatureOptions` is non-nil its
   `Scheme` must be exactly `"PSS"` or `"PKCS1v15"` on both the signing and the
   verification path: an empty, mis-cased, or misspelled scheme is rejected rather
-  than silently defaulting. Passing nil options keeps the documented PSS default
-  for signing and the PSS-then-PKCS#1 v1.5 fallback for verification.
+  than silently defaulting. Passing nil options selects RSA-PSS for signing and
+  verification (automatic salt length); PKCS#1 v1.5 must be requested explicitly
+  with `Scheme: RSASchemePKCS1v15`.
 - AES-GCM with a 96-bit random nonce must rotate keys near 2^32 invocations
   (NIST SP 800-38D). `AESGCMCipher` enforces this per instance and returns
   `ErrNonceExhausted` after `MaxGCMEncryptionsPerKey` encryptions. The counter is

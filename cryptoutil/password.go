@@ -124,13 +124,12 @@ type BcryptHasher struct {
 	legacyTruncate bool
 }
 
-// NewBcryptHasher creates a BcryptHasher instance with the specified cost (defaults to bcrypt.DefaultCost if 0).
-// Costs outside [bcrypt.MinCost, MaxBcryptCost] are rejected at Hash time with an error.
-func NewBcryptHasher(cost int) *BcryptHasher {
-	if cost == 0 {
-		cost = bcrypt.DefaultCost
-	}
-	return &BcryptHasher{cost: cost, maxCost: MaxBcryptCost}
+// NewBcryptHasher creates a BcryptHasher instance with the specified cost (0 selects
+// bcrypt.DefaultCost). The cost is validated immediately against
+// [bcrypt.MinCost, MaxBcryptCost]; out-of-range values return ErrInvalidParameter
+// instead of producing a hasher that fails on first use.
+func NewBcryptHasher(cost int) (*BcryptHasher, error) {
+	return NewBcryptHasherWithMaxCost(cost, MaxBcryptCost)
 }
 
 // NewBcryptHasherWithLegacyTruncation creates a BcryptHasher that truncates input
@@ -142,11 +141,14 @@ func NewBcryptHasher(cost int) *BcryptHasher {
 //
 // cost defaults to bcrypt.DefaultCost when 0 and must be within
 // [bcrypt.MinCost, MaxBcryptCost]; verification accepts hashes up to MaxBcryptCost.
-func NewBcryptHasherWithLegacyTruncation(cost int) *BcryptHasher {
-	if cost == 0 {
-		cost = bcrypt.DefaultCost
+// Out-of-range costs return ErrInvalidParameter.
+func NewBcryptHasherWithLegacyTruncation(cost int) (*BcryptHasher, error) {
+	hasher, err := NewBcryptHasher(cost)
+	if err != nil {
+		return nil, err
 	}
-	return &BcryptHasher{cost: cost, maxCost: MaxBcryptCost, legacyTruncate: true}
+	hasher.legacyTruncate = true
+	return hasher, nil
 }
 
 // NewBcryptHasherWithMaxCost creates a BcryptHasher that hashes with cost and accepts

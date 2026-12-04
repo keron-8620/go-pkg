@@ -96,16 +96,18 @@ func (a *AESGCMCipher) EncryptWithAAD(plaintext, aad []byte) ([]byte, error) {
 	if a == nil || a.aead == nil {
 		return nil, sentinelf(ErrInvalidParameter, "AES-GCM cipher is not initialized")
 	}
+	// Generate the nonce before charging the budget: a failure of the random source
+	// must not consume an encryption from the per-key budget.
+	nonce := make([]byte, a.aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, wrapIf(err, "failed to generate random nonce")
+	}
 	limit := a.limit
 	if limit == 0 {
 		limit = MaxGCMEncryptionsPerKey
 	}
 	if a.uses.Add(1) > limit {
 		return nil, sentinelf(ErrNonceExhausted, "AES-GCM key has performed %d encryptions (limit %d): rotate the key", a.uses.Load(), limit)
-	}
-	nonce := make([]byte, a.aead.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, wrapIf(err, "failed to generate random nonce")
 	}
 	return a.aead.Seal(nonce, nonce, plaintext, aad), nil
 }

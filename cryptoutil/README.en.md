@@ -135,8 +135,10 @@ The byte-level format, layout, and known-answer vectors are defined in
 - Use `[]byte` for passwords/keys and wipe them with `ZeroBytes`. Go strings
   are immutable. Wiping is best-effort: it cannot reach `string` copies,
   runtime-held data, or expanded AES key schedules.
-- bcrypt accepts `[bcrypt.MinCost, MaxBcryptCost]` (=14). Verification rejects
-  a hash whose embedded cost exceeds the limit with `ErrInvalidParameter`,
+- bcrypt accepts `[bcrypt.MinCost, MaxBcryptCost]` (=14). The constructors
+  (`NewBcryptHasher`, `NewBcryptHasherWithLegacyTruncation`) validate the cost
+  and return `ErrInvalidParameter`; verification also rejects a hash whose
+  embedded cost exceeds the limit with `ErrInvalidParameter`,
   preventing a cost=31 hash from burning CPU. To verify a legacy store with a
   higher cost, raise the verification ceiling explicitly with
   `NewBcryptHasherWithMaxCost` and re-hash on successful login; the default
@@ -155,7 +157,8 @@ The byte-level format, layout, and known-answer vectors are defined in
   `VerifyECDSA` have no hash selector and accept any non-empty digest per
   FIPS 186-4 truncation. Non-nil `RSASignatureOptions` must pin `Scheme` to
   exactly `"PSS"` or `"PKCS1v15"` for both signing and verification; nil opts
-  keeps the PSS default and the documented dual-scheme fallback.
+  selects PSS on both paths (automatic salt length), so PKCS#1 v1.5 verification
+  must be requested explicitly.
 - Hash-string encoding: use `HashHex`/`HashBase64` explicitly; `HashStringAuto`
   returns PHC/bcrypt strings for password hashers and base64 otherwise. The
   password hashers' `HashString`/`VerifyString` handle PHC/bcrypt strings;
