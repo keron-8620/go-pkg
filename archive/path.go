@@ -165,6 +165,7 @@ func createDirAllSecure(root, rel string, mode os.FileMode) error {
 				return fmt.Errorf("%w: %s is not a directory", ErrInvalidPath, current)
 			}
 		case errors.Is(err, os.ErrNotExist):
+			created := false
 			if err := os.Mkdir(current, mode); err != nil {
 				if !errors.Is(err, os.ErrExist) {
 					return fmt.Errorf("archive: create directory %q: %w", current, err)
@@ -180,10 +181,17 @@ func createDirAllSecure(root, rel string, mode os.FileMode) error {
 				if !info.IsDir() {
 					return fmt.Errorf("%w: %s is not a directory", ErrInvalidPath, current)
 				}
+			} else {
+				created = true
 			}
-			// Mkdir 受 umask 影响，显式 chmod 以落实配置的权限。
-			if err := os.Chmod(current, mode); err != nil {
-				return fmt.Errorf("archive: chmod %q: %w", current, err)
+			// 只对本次创建的目录 chmod。若 Mkdir 竞争失败，目录由他人创建，
+			// 再 chmod 会形成“先校验、后改权限”的 TOCTOU 窗口，可能放宽
+			// 已被替换目录的权限。
+			if created {
+				// Mkdir 受 umask 影响，显式 chmod 以落实配置的权限。
+				if err := os.Chmod(current, mode); err != nil {
+					return fmt.Errorf("archive: chmod %q: %w", current, err)
+				}
 			}
 		default:
 			return fmt.Errorf("archive: lstat %q: %w", current, err)

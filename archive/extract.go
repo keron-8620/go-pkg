@@ -77,6 +77,13 @@ func decompress(src, dst string, read archiveFormatReader, opts ...ArchiveOption
 		return fmt.Errorf("archive: stat destination %q: %w", dst, statErr)
 	}
 
+	// commitDir 会先 rename 目标目录。若目标等于当前工作目录或包含它，
+	// rename 会让进程 cwd 失效：解压本身“成功”，后续 open(".") 才报
+	// ENOENT。这里提前拒绝，给出可诊断的错误。
+	if cwd, cwdErr := os.Getwd(); cwdErr == nil && withinRoot(absDst, cwd) {
+		return fmt.Errorf("%w: destination %q is (or contains) the process working directory; change directory first", ErrUnsafeDestination, dst)
+	}
+
 	parent := filepath.Dir(absDst)
 	// #nosec G301 -- 0755 is intentional for user-facing destination directories;
 	// extracted entries keep their own recorded permissions.
@@ -90,17 +97,13 @@ func decompress(src, dst string, read archiveFormatReader, opts ...ArchiveOption
 	release, err := createStagingMarkerWithHeartbeat(tempRoot, StagingExtract, options.StagingLeaseHeartbeat)
 	if err != nil {
 		// 标记可能已创建（或截断），一并清理。
-		_ = removeStagingMarker(tempRoot)
-		_ = os.RemoveAll(tempRoot)
+		cleanupStagingArtifacts(tempRoot)
 		return err
 	}
 	// release 必须最后执行：先删除标记与目录，再释放租约，避免清理流程在
 	// 收尾期间取得锁并重复删除。
 	defer release()
-	defer func() {
-		_ = removeStagingMarker(tempRoot)
-		_ = os.RemoveAll(tempRoot)
-	}()
+	defer cleanupStagingArtifacts(tempRoot)
 
 	ex := newExtractor(tempRoot, options)
 	if err := read(f, info.Size(), options, ex.handle); err != nil {
@@ -114,6 +117,16 @@ func decompress(src, dst string, read archiveFormatReader, opts ...ArchiveOption
 		return fmt.Errorf("archive: chmod extraction root: %w", err)
 	}
 	return commitDir(tempRoot, absDst)
+}
+
+// cleanupStagingArtifacts 删除暂存目录，并且只在目录确实删除后才移除标记。
+// 若先删标记再删目录，RemoveAll 失败会留下一个没有标记的 .extract-* 目录，
+// 清理流程无法识别它，只能永久残留（Windows 上目录被占用时最容易触发）。
+func cleanupStagingArtifacts(dir string) {
+	if err := os.RemoveAll(dir); err != nil {
+		return
+	}
+	_ = removeStagingMarker(dir)
 }
 
 type extractor struct {

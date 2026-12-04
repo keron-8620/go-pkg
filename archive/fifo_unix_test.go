@@ -60,3 +60,25 @@ func TestDecompressFIFOSourceDoesNotBlock(t *testing.T) {
 		t.Fatal("Unzip blocked on a FIFO source")
 	}
 }
+
+// 校验路径也必须使用非阻塞打开：FIFO 源在 os.Open 上会永久阻塞。
+func TestValidateFIFOSourceDoesNotBlock(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ValidateSingleDirZip(fifo)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("err = %v, want ErrInvalidPath", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ValidateSingleDirZip blocked on a FIFO source")
+	}
+}

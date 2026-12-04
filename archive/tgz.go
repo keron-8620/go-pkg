@@ -15,6 +15,9 @@ func TarGz(src, dst string, opts ...ArchiveOption) error {
 }
 
 // UntarGz 把 tar.gz 归档 src 解压到 dst。
+//
+// dst 不能是当前工作目录（也不能包含当前工作目录），否则返回
+// ErrUnsafeDestination，原因同 Unzip。
 func UntarGz(src, dst string, opts ...ArchiveOption) error {
 	return decompress(src, dst, readTarGzArchive, opts...)
 }
@@ -100,6 +103,7 @@ func readTarGzArchive(f *os.File, _ int64, o ArchiveOptions, consume func(archiv
 	gz.Multistream(false)
 
 	tr := tar.NewReader(gz)
+	headers := 0
 	for {
 		header, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -107,6 +111,13 @@ func readTarGzArchive(f *os.File, _ int64, o ArchiveOptions, consume func(archiv
 		}
 		if err != nil {
 			return fmt.Errorf("archive: read tar: %w", err)
+		}
+		// 每个 tar 头都计入 MaxFiles，包括不产生条目的 pax 全局头。
+		// 只在 consume 中计数会漏掉 `TypeXGlobalHeader`（它在 consume 前
+		// 被 continue），一个极小的归档即可用大量全局头耗尽 CPU/内存。
+		headers++
+		if o.MaxFiles > 0 && headers > o.MaxFiles {
+			return fmt.Errorf("%w: %d", ErrEntryCountExceeded, o.MaxFiles)
 		}
 		name, err := normalizeEntryName(header.Name)
 		if err != nil {

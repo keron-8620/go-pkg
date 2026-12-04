@@ -2,7 +2,6 @@ package archive
 
 import (
 	"fmt"
-	"os"
 	"path"
 	"sort"
 	"strings"
@@ -108,9 +107,9 @@ func validateSingleDirFile(src string, read archiveFormatReader, opts ...Archive
 	if err := checkContext(options.Context); err != nil {
 		return "", err
 	}
-	// #nosec G304 -- src is the archive path supplied by the library caller; it
-	// is a path-based API and the opened file is validated with Stat below.
-	f, err := os.Open(src)
+	// 与解压路径共用非阻塞打开逻辑：源在检查后若被替换成 FIFO，打开
+	// 不会阻塞，随后的 fstat 类型检查会拒绝它。
+	f, err := openArchiveSource(src)
 	if err != nil {
 		return "", fmt.Errorf("archive: open archive %q: %w", src, err)
 	}
@@ -121,6 +120,9 @@ func validateSingleDirFile(src string, read archiveFormatReader, opts ...Archive
 	}
 	if info.IsDir() {
 		return "", fmt.Errorf("%w: archive %q is a directory", ErrInvalidPath, src)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: archive %q is not a regular file", ErrInvalidPath, src)
 	}
 
 	metas := make([]entryMeta, 0, 16)

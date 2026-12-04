@@ -15,7 +15,9 @@ import (
 const platformStagingLockSupported = true
 
 // lockStagingFile 对已打开的标记文件做非阻塞 POSIX 记录锁（整文件首字节）。
-// acquired 为 false 表示锁被其他进程持有。
+// acquired 为 false 表示锁被其他进程持有。调用方必须用可写描述符打开文件
+// （创建路径 O_WRONLY、清理路径 O_RDWR）：POSIX 对 F_WRLCK 要求 fd 可写，
+// 只读描述符会返回 EBADF 而不是"加锁失败"。
 func lockStagingFile(f *os.File) (acquired bool, err error) {
 	lk := syscall.Flock_t{
 		Type:   syscall.F_WRLCK,

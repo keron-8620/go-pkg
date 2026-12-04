@@ -215,7 +215,9 @@ func lockStagingMarker(marker string) (busy bool, release func(), err error) {
 	if _, ok := stagingMarkersInUse.Load(marker); ok {
 		return true, nil, nil
 	}
-	f, err := openFileNoFollow(marker, os.O_RDONLY, 0)
+	// 以 O_RDWR 打开：Solaris/AIX 的记录锁实现（staging_lock_fcntl.go）用
+	// F_WRLCK，而 POSIX 要求 F_WRLCK 的 fd 可写，O_RDONLY 会直接 EBADF。
+	f, err := openFileNoFollow(marker, os.O_RDWR, 0)
 	if err != nil {
 		return false, nil, err
 	}
@@ -328,7 +330,9 @@ func StagingDirs(parent string) ([]StagingDir, error) {
 // CleanupStaging 删除 parent 目录中判定为可安全删除的暂存目录，并清理孤儿
 // 标记文件（没有对应目录，或原路径已被符号链接/普通文件取代），返回删除的
 // 目录与标记数量（同一暂存单元只计一次）。SafeToDelete 为 false 的备份
-// 目录会被保留，调用方可先通过 StagingDirs 检查再决定是否手工处理。
+// 目录会被保留，调用方可先通过 StagingDirs 检查再决定是否手工处理。孤儿
+// 标记同样遵守 mtime 宽限期（无文件锁平台使用 grace，有文件锁的平台使用
+// DefaultStagingLeaseGrace），避免误删并发提交流程预留的标记文件。
 //
 // 在支持文件锁的平台上，正在被压缩/解压使用的暂存目录会被跳过。没有文件
 // 锁的平台（plan9、js/wasm 等）使用 mtime 租约：只删除标记静默超过
@@ -345,7 +349,7 @@ func CleanupStaging(parent string) (removed int, err error) {
 
 // CleanupStagingWithGrace 与 CleanupStaging 相同，但在没有文件锁的平台上
 // 使用 grace 作为 mtime 静默宽限期；grace <= 0 返回 ErrInvalidOption。
-// 在支持文件锁的平台上 grace 被忽略。
+// 在支持文件锁的平台上 grace 用于孤儿标记的宽限期（目录清理依靠锁）。
 func CleanupStagingWithGrace(parent string, grace time.Duration) (removed int, err error) {
 	if grace <= 0 {
 		return 0, fmt.Errorf("%w: staging lease grace must be positive, got %v", ErrInvalidOption, grace)
@@ -388,7 +392,7 @@ func cleanupStaging(parent string, lockSupported, unsafe bool, grace time.Durati
 			countedMarkers[stagingMarkerPath(dir.Path)] = struct{}{}
 		}
 	}
-	orphans, err := orphanStagingMarkers(parent)
+	orphans, err := orphanStagingMarkers(parent, grace)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -443,7 +447,7 @@ func cleanupStagingByLease(parent string, grace time.Duration) (removed int, err
 			errs = append(errs, fmt.Errorf("archive: remove staging marker %q: %w", marker, rmErr))
 		}
 	}
-	orphans, orphanErr := orphanStagingMarkers(parent)
+	orphans, orphanErr := orphanStagingMarkers(parent, grace)
 	if orphanErr != nil {
 		errs = append(errs, orphanErr)
 	}
@@ -488,7 +492,11 @@ func cleanupStagingDir(dir string, unsafe bool) (removed bool, err error) {
 
 // orphanStagingMarkers 返回 parent 中没有对应暂存目录、但内容确实是本包
 // 标记的标记文件路径，用于清理崩溃或标记删除失败留下的孤儿标记。
-func orphanStagingMarkers(parent string) ([]string, error) {
+//
+// grace > 0 时跳过修改时间在宽限期内的标记：提交流程会先写备份目录的标记
+// 再把目标 rename 成备份目录，这中间存在"标记已存在、目录尚未出现"的短暂
+// 窗口，立即清扫会把并发提交正在使用的标记误当孤儿删除。
+func orphanStagingMarkers(parent string, grace time.Duration) ([]string, error) {
 	entries, err := os.ReadDir(parent)
 	if err != nil {
 		return nil, fmt.Errorf("archive: read staging parent %q: %w", parent, err)
@@ -514,7 +522,14 @@ func orphanStagingMarkers(parent string) ([]string, error) {
 		if !hasStagingMarker(dir, kind) {
 			continue
 		}
-		markers = append(markers, filepath.Join(parent, name))
+		marker := filepath.Join(parent, name)
+		if grace > 0 {
+			info, statErr := os.Lstat(marker)
+			if statErr != nil || stagingNow().Sub(info.ModTime()) < grace {
+				continue
+			}
+		}
+		markers = append(markers, marker)
 	}
 	sort.Strings(markers)
 	return markers, nil

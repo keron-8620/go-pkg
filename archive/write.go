@@ -233,7 +233,14 @@ func commitDirWith(tempRoot, dst string, ops commitFSOps) (err error) {
 	if err := os.Remove(backup); err != nil {
 		return fmt.Errorf("archive: prepare backup directory: %w", err)
 	}
+	// 先写标记再移走目标：若在两者之间崩溃，旧目标会变成没有标记的孤儿备份
+	// 目录，清理流程既不会识别也不会删除它。反过来预先多写一个标记是无害的
+	// （清理流程按标记删除整个备份目录），rename 失败时再撤掉。
+	if err := writeStagingMarker(backup, StagingBackup); err != nil {
+		return err
+	}
 	if err := ops.rename(dst, backup); err != nil {
+		_ = removeStagingMarker(backup)
 		return fmt.Errorf("archive: backup destination %q: %w", dst, err)
 	}
 	restored := false
@@ -260,12 +267,13 @@ func commitDirWith(tempRoot, dst string, ops commitFSOps) (err error) {
 		}
 	}()
 
-	if err := writeStagingMarker(backup, StagingBackup); err != nil {
-		return err
-	}
-
 	if err := ops.rename(tempRoot, dst); err != nil {
 		return fmt.Errorf("archive: commit extraction: %w", err)
+	}
+	// 提交窗口内并发的 CleanupStaging 可能把预留的标记当作孤儿删掉，这里补写
+	// 一次，保证备份目录在合并/清理期间始终可被识别。已存在时忽略。
+	if err := writeStagingMarker(backup, StagingBackup); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
 	}
 	moves := make([]mergeMove, 0, 8)
 	if err := mergeMissing(backup, dst, &moves, ops.rename); err != nil {

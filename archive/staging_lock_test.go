@@ -5,6 +5,7 @@ package archive
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -87,4 +88,14 @@ func TestCleanupStagingRefusesWhenLockUnavailable(t *testing.T) {
 	}
 	assertNotExist(t, live)
 	assertNotExist(t, stale)
+}
+
+// 加锁失败（如只读文件系统）必须作为普通错误返回，而不是静默降级。
+func TestCreateStagingMarkerLockError(t *testing.T) {
+	old := flockFn
+	flockFn = func(int, int) error { return syscall.EACCES }
+	defer func() { flockFn = old }()
+	if _, err := createStagingMarker(t.TempDir(), StagingExtract); err == nil || !strings.Contains(err.Error(), "lock staging marker") {
+		t.Fatalf("expected lock error, got %v", err)
+	}
 }

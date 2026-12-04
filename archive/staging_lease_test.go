@@ -204,6 +204,10 @@ func TestCleanupStagingByLeaseSweepsOrphans(t *testing.T) {
 	if err := writeStagingMarker(orphan, StagingExtract); err != nil {
 		t.Fatalf("marker: %v", err)
 	}
+	old := time.Now().Add(-DefaultStagingLeaseGrace - time.Second)
+	if err := os.Chtimes(stagingMarkerPath(orphan), old, old); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
 	removed, err := cleanupStaging(parent, false, false, DefaultStagingLeaseGrace)
 	if err != nil {
 		t.Fatalf("cleanup: %v", err)

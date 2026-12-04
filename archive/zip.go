@@ -21,6 +21,9 @@ func Zip(src, dst string, opts ...ArchiveOption) error {
 //
 // 解压先在 dst 同级临时目录完成，全部条目成功后才合并到 dst；失败时 dst
 // 不会出现半成品。条目路径始终被限制在 dst 之内，符号链接逃逸会被拒绝。
+// dst 不能是当前工作目录（也不能包含当前工作目录），否则返回
+// ErrUnsafeDestination：提交阶段需要 rename 目标目录，重命名正在使用的
+// cwd 会让进程的相对路径失效。
 func Unzip(src, dst string, opts ...ArchiveOption) error {
 	return decompress(src, dst, readZipArchive, opts...)
 }
@@ -148,20 +151,37 @@ func zipDeclaredEntryCount(f *os.File, size int64) (count int64, known bool, err
 		return 0, false, fmt.Errorf("%w: zip comment exceeds archive size", ErrUnsupportedFormat)
 	}
 	declared := int64(binary.LittleEndian.Uint16(eocd[10:12]))
-	if declared != 0xFFFF {
+	eocdAbs := offset + pos
+	// EOCD 之后必须正好是文件结尾。archive/zip 本身允许末尾存在被忽略的数据，
+	// 但本模块把"归档后追加内容"统一视为尾随数据（与 tar.gz 的行为一致），
+	// 避免把拼接/夹带文件当作合法归档。zip64 记录与 locator 都在 EOCD 之前。
+	if end := eocdAbs + zipEOCDLen + commentLen; end != size {
+		return 0, false, fmt.Errorf("%w: %d trailing byte(s) after zip end of central directory", ErrTrailingData, size-end)
+	}
+	cdSize := int64(binary.LittleEndian.Uint32(eocd[12:16]))
+	cdOffset := int64(binary.LittleEndian.Uint32(eocd[16:20]))
+	if declared != 0xFFFF && cdSize != 0xFFFFFFFF && cdOffset != 0xFFFFFFFF {
+		// 中央目录必须正好结束在 EOCD 起点：SFX 前缀或夹在中央目录与 EOCD
+		// 之间的数据会被 archive/zip 的 baseOffset 静默吸收，这里主动拒绝，
+		// 避免把"合法 zip + 任意前后缀"当作合法归档。
+		if cdOffset+cdSize != eocdAbs {
+			return 0, false, fmt.Errorf("%w: zip central directory ends at %d, EOCD starts at %d (prepended or intervening data is not supported)", ErrUnsupportedFormat, cdOffset+cdSize, eocdAbs)
+		}
 		return declared, true, nil
 	}
-	// zip64：定位记录紧挨在 EOCD 之前，指向 zip64 EOCD 记录。
+	// zip64：定位记录紧挨在 EOCD 之前，指向 zip64 EOCD 记录；该记录又必须
+	// 紧挨在 locator 之前。前缀数据会让 locator 中的相对偏移小于记录的实际
+	// 位置，据此识别并拒绝。
 	locatorPos := pos - zip64LocatorLen
 	if locatorPos < 0 || binary.LittleEndian.Uint32(tail[locatorPos:]) != zip64LocatorSignature {
 		return 0, false, nil
 	}
 	z64Offset := binary.LittleEndian.Uint64(tail[locatorPos+8:])
-	if z64Offset > uint64(size) || uint64(size)-z64Offset < zip64EOCDLen {
-		return 0, false, nil
+	if expected := eocdAbs - zip64LocatorLen - zip64EOCDLen; expected < 0 || z64Offset != uint64(expected) {
+		return 0, false, fmt.Errorf("%w: zip64 end of central directory is not adjacent to its locator (prepended or intervening data is not supported)", ErrUnsupportedFormat)
 	}
 	var record [zip64EOCDLen]byte
-	if _, err := f.ReadAt(record[:], int64(z64Offset)); err != nil { //nolint:gosec // 已校验 z64Offset 位于文件范围内
+	if _, err := f.ReadAt(record[:], int64(z64Offset)); err != nil { //nolint:gosec // 上面的等式保证 z64Offset 等于文件内的绝对偏移
 		return 0, false, nil
 	}
 	if binary.LittleEndian.Uint32(record[:]) != zip64EOCDSignature {

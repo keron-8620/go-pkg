@@ -525,9 +525,13 @@ func TestCreateHardlinkReplaceRemoveError(t *testing.T) {
 
 func TestCleanupStagingSweepsOrphanMarkers(t *testing.T) {
 	parent := t.TempDir()
-	// 有效孤儿标记：没有对应目录，应被清理。
+	// 有效孤儿标记：没有对应目录，应被清理；先做旧以满足 mtime 宽限期。
 	orphanDir := filepath.Join(parent, ".extract-gone")
 	if err := os.WriteFile(stagingMarkerPath(orphanDir), []byte(stagingMarkerContent(StagingExtract)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-DefaultStagingLeaseGrace - time.Second)
+	if err := os.Chtimes(stagingMarkerPath(orphanDir), old, old); err != nil {
 		t.Fatal(err)
 	}
 	// 内容不符的标记不应被删除。
@@ -617,6 +621,13 @@ func TestCleanupStagingSweepsReplacedPathMarkers(t *testing.T) {
 	if err := os.WriteFile(stagingMarkerPath(file), []byte(stagingMarkerContent(StagingBackup)), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// 两个孤儿标记都做旧，绕过 mtime 宽限期。
+	old := time.Now().Add(-DefaultStagingLeaseGrace - time.Second)
+	for _, marker := range []string{stagingMarkerPath(link), stagingMarkerPath(file)} {
+		if err := os.Chtimes(marker, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	removed, err := CleanupStaging(parent)
 	if err != nil {
@@ -646,7 +657,7 @@ func TestOrphanStagingMarkersReadError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = os.Chmod(parent, 0o750) }()
-	if _, err := orphanStagingMarkers(parent); err == nil {
+	if _, err := orphanStagingMarkers(parent, DefaultStagingLeaseGrace); err == nil {
 		t.Fatal("expected read error for unreadable parent")
 	}
 }

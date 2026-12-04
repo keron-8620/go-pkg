@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -357,18 +356,6 @@ func TestCreateStagingMarkerExistingMarker(t *testing.T) {
 	}
 	if _, err := createStagingMarker(dir, StagingExtract); err == nil {
 		t.Fatal("expected O_EXCL error for existing marker")
-	}
-}
-
-func TestCreateStagingMarkerLockError(t *testing.T) {
-	if !stagingLockSupported {
-		t.Skip("platform has no staging lock")
-	}
-	old := flockFn
-	flockFn = func(int, int) error { return syscall.EACCES }
-	defer func() { flockFn = old }()
-	if _, err := createStagingMarker(t.TempDir(), StagingExtract); err == nil || !strings.Contains(err.Error(), "lock staging marker") {
-		t.Fatalf("expected lock error, got %v", err)
 	}
 }
 
