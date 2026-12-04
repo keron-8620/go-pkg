@@ -133,6 +133,8 @@ func IsCheckConstraintViolated(err error) bool {
 // IsDBErrorCode 是 Registry 作用域的数据库错误判断：与包级 IsRecordNotFound 等
 // 辅助函数不同，它先执行该 Registry 的 Options.DBErrorMappers，再回退到内置映射
 // 规则，因此能识别自定义 mapper 接管的方言错误。code 可为任意业务错误码。
+// 注意：若 err 已包含 *Error，则只比较最外层 Code()，不会执行 DBErrorMappers；
+// 需要 mapper 语义时请传入原始数据库错误。
 func (r *Registry) IsDBErrorCode(err error, code BizCode) bool {
 	if e, ok := FromError(err); ok {
 		// FromDBError 对已有的 *Error 原样返回，不会被 mapper 改写错误码；

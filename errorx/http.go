@@ -125,7 +125,12 @@ func responseMessage(e *Error) string {
 		return publicServerErrorMessage
 	}
 	if d.msg == "" {
-		return builtinMessage(d.code)
+		if msg := builtinMessage(d.code); msg != "" {
+			return msg
+		}
+		// UnmarshalJSON 只恢复错误码；未知自定义码没有内置文案时，
+		// 仍需按分类给出安全兜底，避免客户端收到空 msg。
+		return fallbackMessage(d.code, e.HTTPStatus())
 	}
 	return d.msg
 }

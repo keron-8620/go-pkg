@@ -74,8 +74,8 @@
   不再有挂死风险。
 - 敏感错误（2xxxx、3xxxx、未知码、最终映射为 5xx 的错误）使用固定安全文案
   `系统繁忙，请稍后重试`（未设置 `PublicMsg()` 时），不再使用错误码内置文案或 `Msg()`；
-  敏感错误的 `Data` 恒为 `null`，`Details()` 只在非敏感错误返回。即使把敏感码自定义
-  映射为 4xx，也不会泄漏 Msg/Details。
+  敏感错误的响应 `Data` 恒为 `null`；`Details()`/`Metadata()` 访问器本身不做敏感判断，
+  仍返回内部明细，请勿放入敏感数据。即使把敏感码自定义映射为 4xx，也不会泄漏响应 msg/Data。
 - 3xxxx 中的缓存/消息队列错误（`CodeCacheError`/`CodeMQError`）由 502 改为 503；
   其余外部依赖错误仍为 502，超时类仍为 504。
 - `RespondWithError` 对非 `*Error` 的 `context.Canceled` / `context.DeadlineExceeded`
@@ -94,6 +94,11 @@
 
 ### 修复
 
+- 修复 `UnmarshalJSON` 恢复未知非敏感自定义码（如 `45000`/`19999`）后再次序列化时 `msg` 为空的问题：
+  无内置文案时回退到 `fallbackMessage` 的分类兜底文案。
+- 文档修正：`Details()` 访问器不做敏感判断（脱敏只作用于响应 `data`）、5xx 自动日志的 stack 表述、
+  `1xxxx` 抓栈例外（`CodeDeadlineExceeded` 与 `CodeNoContext`）、`IsDBErrorCode` 对已有 `*Error`
+  只比较最外层码的语义，以及未导出字段深拷贝的 `DeepCopier` 提示。
 - `(*Error).UnmarshalJSON` 在 nil 接收者上返回明确错误
   （`errorx: UnmarshalJSON called on nil *Error`），不再 panic，也不再静默成功。
 - 修复深拷贝对同一底层数组切片的记忆键冲突：此前
@@ -158,6 +163,8 @@
   `map[string]any` 断言：它现在是 `errorx.ErrorResponse`，可直接交给框架序列化或按
   该类型断言；Gin 等适配器无需改动。
 - `FromDBError` 收到 typed-nil 错误时现在返回 `nil`；此前会得到 `CodeDBError`。
+- `(*Registry).IsDBErrorCode` 对已含 `*Error` 的错误只比较最外层 `Code()`，不会执行
+  `DBErrorMappers`；需要自定义 mapper 语义时请传入原始数据库错误。
 
 ### 测试与工程
 

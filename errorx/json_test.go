@@ -149,6 +149,27 @@ func TestError_UnmarshalJSON(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(`{"code":98765}`), &got))
 		assert.Equal(t, BizCode(98765), got.Code())
 	})
+
+	t.Run("empty msg falls back to builtin or category message", func(t *testing.T) {
+		// UnmarshalJSON 只恢复错误码，不会恢复 msg；再次序列化时，已登记码
+		// 使用内置文案，未知自定义码按分类兜底，不能返回空 msg。
+		for _, tc := range []struct {
+			code BizCode
+			want string
+		}{
+			{code: CodeResourceNotFound, want: "请求的资源不存在"},
+			{code: 45000, want: "操作失败"},
+			{code: 19999, want: "请求参数有误"},
+		} {
+			var got Error
+			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{"code":%d}`, tc.code)), &got))
+			data, err := json.Marshal(&got)
+			require.NoError(t, err)
+			assert.JSONEq(t,
+				fmt.Sprintf(`{"code":%d,"msg":%q,"data":null}`, tc.code, tc.want),
+				string(data))
+		}
+	})
 }
 
 // FuzzUnmarshalJSON 保证任意输入都不会 panic；合法响应只恢复正数码值。

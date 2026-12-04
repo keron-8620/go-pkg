@@ -100,7 +100,8 @@ package errorx
 // Msg() 用于日志与内部诊断，可以通过 WithPublicMessage 设置回给客户端的
 // 公开文案。响应文案优先级为 PublicMsg() > 敏感错误固定安全文案 > 非敏感错误的 Msg()；
 // 敏感错误包括 2xxxx、3xxxx、未知码与最终映射为 5xx 的错误，即使自定义成 4xx
-// 也会抑制 Details()（data 恒为 null），避免内部细节泄漏。
+// 也会抑制响应中的 Details（data 恒为 null），避免内部细节泄漏；但 Details()/Metadata()
+// 访问器本身不做敏感判断，仍返回内部明细，请勿放入敏感数据。
 // Details()/Metadata() 返回深拷贝，WithDetails/WithField/WithMetadata 也会在写入时
 // 深拷贝调用方传入的容器，避免外部修改反向影响错误内部状态；克隆切片的容量会收缩
 // 为 len。实现了 DeepCopier（DeepCopy() any）的值由自身决定复制方式；error 值保持
