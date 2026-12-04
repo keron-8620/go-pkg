@@ -46,6 +46,17 @@ func linkCount(info os.FileInfo) uint64 {
 	return uint64(st.Nlink)
 }
 
+// chownIDs 把 stat 中的 uid/gid 转为 os.Chown 接受的 int。32 位平台上
+// 超过 MaxInt 的值会被 int 转换成语义为“不修改”的 -1，这里显式报错，
+// 避免属主/属组静默保留错误值。
+func chownIDs(st *syscall.Stat_t) (int, int, error) {
+	maxInt := uint64(^uint(0) >> 1)
+	if uint64(st.Uid) > maxInt || uint64(st.Gid) > maxInt {
+		return 0, 0, fmt.Errorf("uid/gid out of range for this platform: uid=%d gid=%d", st.Uid, st.Gid)
+	}
+	return int(st.Uid), int(st.Gid), nil
+}
+
 // copyOwnership 把 info 的属主/属组应用到 dst。
 // follow 为 true 时使用 chown（跟随符号链接），false 时使用 lchown。
 func copyOwnership(dst string, info os.FileInfo, follow bool) error {
@@ -53,11 +64,15 @@ func copyOwnership(dst string, info os.FileInfo, follow bool) error {
 	if st == nil {
 		return nil
 	}
+	uid, gid, convErr := chownIDs(st)
+	if convErr != nil {
+		return fmt.Errorf("preserve owner, dst=%s: %w", dst, convErr)
+	}
 	var err error
 	if follow {
-		err = os.Chown(dst, int(st.Uid), int(st.Gid))
+		err = os.Chown(dst, uid, gid)
 	} else {
-		err = os.Lchown(dst, int(st.Uid), int(st.Gid))
+		err = os.Lchown(dst, uid, gid)
 	}
 	if err != nil {
 		return fmt.Errorf("preserve owner, dst=%s: %w", dst, err)

@@ -11,8 +11,9 @@ import (
 
 func openPrivateKey(path string) (*os.File, error) {
 	// #nosec G304 -- caller-validated private key path; O_NOFOLLOW closes the
-	// final-component symlink race.
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	// final-component symlink race, and O_NONBLOCK prevents a FIFO swapped in
+	// between Lstat and Open from blocking the caller indefinitely.
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 
 func checkPrivateKeyOwner(info os.FileInfo) error {
@@ -39,12 +40,19 @@ func tightenPrivateKeyDir(dir string) error {
 }
 
 func syncDir(dir string) error {
+	return syncDirWith(dir, func(f *os.File) error { return f.Sync() })
+}
+
+// syncDirWith 是 syncDir 的可测试内核：syncFn 通常为目录 fsync。测试用它注入
+// EINVAL 等错误，锁定与 serializer/syncDirWith 相同的契约——EINVAL 表示文件
+// 系统不支持目录 fsync，应视为成功；其余错误上抛。
+func syncDirWith(dir string, syncFn func(*os.File) error) error {
 	f, err := os.Open(dir) // #nosec G304 -- dir 由调用方校验/本包创建
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	if err := f.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
+	if err := syncFn(f); err != nil && !errors.Is(err, syscall.EINVAL) {
 		return err
 	}
 	return nil

@@ -51,6 +51,31 @@ func TestMove(t *testing.T) {
 	assert.True(t, movedExists)
 }
 
+func TestMoveFromUnreadableSourceDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can open directories regardless of mode")
+	}
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	dstDir := filepath.Join(root, "dst")
+	require.NoError(t, os.Mkdir(srcDir, 0o700))
+	require.NoError(t, os.Mkdir(dstDir, 0o700))
+	src := filepath.Join(srcDir, "f.txt")
+	dst := filepath.Join(dstDir, "f.txt")
+	require.NoError(t, os.WriteFile(src, []byte("data"), 0o600))
+	require.NoError(t, os.Chmod(srcDir, 0o300))
+	t.Cleanup(func() { _ = os.Chmod(srcDir, 0o700) })
+
+	// rename 只需源目录写+执行权限；目录 fsync 需要读权限。源目录不可读时
+	// 应跳过源侧同步，而不是在文件已经移动后返回 EACCES。
+	require.NoError(t, Move(context.Background(), src, dst))
+	data, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	assert.Equal(t, "data", string(data))
+	_, err = os.Lstat(src)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestMoveDirectory(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

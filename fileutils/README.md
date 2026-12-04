@@ -102,11 +102,12 @@ GOWORK=off go test -bench 'BenchmarkCopy(File|Dir)$' -run '^$' ./...
 
 - 错误文案为英文，底层原因通过 `%w` 保留。可用 `errors.Is` 判断的错误包括：
   - `context.Canceled` / `context.DeadlineExceeded`；
-  - `os.ErrExist` 与 `ErrPathExist`：`CopyFile`/`WriteReaderToFile` 声明不覆盖
+  - `os.ErrExist` 与 `ErrPathExist`：`WriteReaderToFile` 在 `overwrite=false`
     且目标已存在（普通文件）时，错误同时满足两者，消息为单行
-    `file already exists: <path>`；`Mkdir`/`MkdirAll` 目标已存在但非目录、
-    `WriteReaderToFile` 任意模式下目标是目录时返回 `ErrPathExist`（并说明
-    `destination path is a directory`）；
+    `file already exists: <path>`；`CopyFile` 没有覆盖开关（始终覆盖），只有
+    拼接后的同名目标是目录时返回 `ErrTypeConflict` 与 `ErrPathExist`；
+    `Mkdir`/`MkdirAll` 目标已存在但非目录、`WriteReaderToFile` 任意模式下
+    目标是目录时返回 `ErrPathExist`（并说明 `destination path is a directory`）；
   - `ErrDestinationInsideSource`（目标位于源内部）；
   - `ErrIsDirectory` / `ErrNotRegular` / `ErrSymlink` / `ErrTypeConflict` /
     `ErrDirectoryNotEmpty`（见 `doc.go` 中的说明）；
@@ -121,8 +122,10 @@ GOWORK=off go test -bench 'BenchmarkCopy(File|Dir)$' -run '^$' ./...
   仍保留，函数返回满足 `ErrPartialMove` 的错误，消息中说明“目标已写入”；调用方
   可据此决定是否重试清理源。`Move` 在目标位置已存在文件时是覆盖语义（`rename` 原子替换）。
 - 同一文件系统上的 `Move`、`CopyFile`/`WriteReaderToFile` 的 `rename`、
-  `WriteReaderToFile` 的临时文件写入完成后都会 `fsync` 目标目录。若 `fsync`
-  本身失败，数据文件已经可见但函数返回错误（可能被视为“部分成功”）；调用方
+  `WriteReaderToFile` 的临时文件写入完成后都会 `fsync` 目标目录；`Move` 的
+  源/目标父目录不同时还会尽力同步源父目录：源目录不可读（`rename` 只需写+执行
+  权限）时跳过该同步，避免移动已生效后因 `EACCES` 报错；其余 `fsync`
+  失败时，数据文件已经可见但函数返回错误（可能被视为“部分成功”）；调用方
   应以目标文件内容与错误同时判断。`Remove`/`RemoveAll` 不 `fsync` 父目录，
   崩溃后删除操作可能回滚。
 - `CopyDir` / `SyncNewFiles` 在复制过程中失败时：若目标目录是本次调用新建的，
@@ -168,7 +171,7 @@ GOWORK=off go test -bench 'BenchmarkCopy(File|Dir)$' -run '^$' ./...
 
 ## 约束与不适用场景
 
-- **Go 版本**：模块 `go.mod` 声明 `go 1.27.4`，需要 Go 1.27.4 或更高版本构建；
+- **Go 版本**：模块 `go.mod` 声明 `go 1.27.0`，需要 Go 1.27.0 或更高版本构建；
 - **平台**：仅类 Unix（`//go:build unix`），依赖 POSIX 权限位、符号链接与
   `O_NOFOLLOW` 语义；
 - **元数据**：默认不保留属主、ACL、xattr、setuid/setgid 位、硬链接关系与稀疏

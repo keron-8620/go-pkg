@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### 复审修复（第四批）
+
+- 同设备 `Move` 在源父目录与目标父目录不同时同步两侧目录项；源目录不可读
+  （仅写+执行权限，`rename` 本身允许）时跳过源侧同步，避免 `rename` 已生效、
+  文件已移动后因打开目录做 fsync 报 `EACCES`；其余 fsync 错误仍返回。
+- 补契约测试锁定目录 fsync 的 `EINVAL` 容忍（与 `serializer` 相同）以及私钥
+  `open` 的 `O_NONBLOCK` 行为。
+
+### 复审修复（第三批）
+
+- `SafeRemoveAllWithOptions` 新增“受保护路径的祖先”判定：`AdditionalProtected`
+  同时拒绝删除保护路径本身、其子路径与祖先目录，避免 `SafeRemoveAll(parent)`
+  连带删除受保护树；与挂载点保护的双向语义一致。
+- `CopyFile` 的 `chmod` 移到数据复制完成之后：临时文件以 `0600` 创建，复制
+  期间崩溃也不会留下带源文件宽权限的半写文件。
+- 跨设备 `Move` 在删除源后同时同步源父目录与目标父目录，避免崩溃后源条目
+  “复活”造成重复数据。
+
 ### 复审修复（第二批）
 
 - 单文件复制改用 `ctxReader` 逐块检查 `context.Context`：`CopyFile`/`CopyDir`

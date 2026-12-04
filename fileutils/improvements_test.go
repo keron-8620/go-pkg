@@ -307,3 +307,18 @@ func TestSyncStatsDoNotDoubleStat(t *testing.T) {
 	assert.Equal(t, 1, stats.Skipped)
 	assert.Empty(t, stats.Conflicts)
 }
+
+// 删除受保护路径的祖先目录会连带删除受保护路径，必须一并拒绝。
+func TestSafeRemoveAllRejectsAncestorOfProtectedPath(t *testing.T) {
+	root := t.TempDir()
+	protected := filepath.Join(root, "keep")
+	require.NoError(t, os.MkdirAll(protected, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(protected, "data.txt"), []byte("keep"), 0o600))
+
+	err := SafeRemoveAllWithOptions(context.Background(), root, SafeRemoveOptions{
+		AdditionalProtected: []string{protected},
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrProtectedPath)
+	assert.FileExists(t, filepath.Join(protected, "data.txt"), "protected file must survive")
+}

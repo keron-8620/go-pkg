@@ -214,7 +214,9 @@ func rejectUnsafeRemovePathForOpts(absPath, goos string, opts SafeRemoveOptions)
 		// 解析符号链接后再比较：保护 /tmp/alias 时，实际删除路径可能已经
 		// 被解析为 /tmp/real，字面比较会漏判。
 		cmp := compare(resolveProtectedPath(p))
-		if samePath(checked, cmp) || isPathWithin(cmp, checked) {
+		// 保护路径本身、其子路径，以及它的祖先目录：删除祖先会连带删除
+		// 受保护路径。挂载点保护（sync.go）已是双向语义，这里保持一致。
+		if samePath(checked, cmp) || isPathWithin(cmp, checked) || isPathWithin(checked, cmp) {
 			return fmt.Errorf("safety check failed, refusing to remove a protected path, abs_path=%s, protected=%s: %w", absPath, p, ErrProtectedPath)
 		}
 	}

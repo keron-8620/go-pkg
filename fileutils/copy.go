@@ -103,20 +103,19 @@ func copyFileOpts(ctx context.Context, src, dst string, overwrite bool, opts Cop
 		return fmt.Errorf("ensure parent directory: %w", err)
 	}
 
-	// 与 serializer 的原子写入（serializer/utils.go writeFileAtomic）模式一致：
-	// 临时文件 -> Chmod -> Sync -> Rename。两者是独立模块，无法共享实现；
-	// 改动其中一处时请同步检查另一处。
+	// 与 serializer 的原子写入（serializer/utils.go writeFileAtomic）共享
+	// “临时文件（0600）-> 写入 -> Chmod -> Sync -> Rename”骨架，但语义有意
+	// 不同：CopyFile 替换符号链接本身（不跟随目标），serializer.WriteFile 跟随
+	// 符号链接写穿；CopyFile 只保留 os.ModePerm。两者是独立模块，无法共享
+	// 实现；改动其中一处时请同步检查另一处。
+	// Chmod 放在写入之后：CreateTemp 默认 0600，复制期间即使进程崩溃，
+	// 临时文件也不会带着源文件的宽权限暴露半写内容。
 	tempFile, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temporary destination file, dst=%s: %w", dst, err)
 	}
 	tempPath := tempFile.Name()
 	defer func() { _ = os.Remove(tempPath) }()
-
-	if err := tempFile.Chmod(srcInfo.Mode().Perm()); err != nil {
-		_ = tempFile.Close()
-		return fmt.Errorf("set temporary file permissions, temp=%s: %w", tempPath, err)
-	}
 
 	// 目标判定完成后再打开源：源与目标相同（no-op）时不必要求读权限。
 	// 打开后用 fstat 确认仍是 Stat 看到的同一个 inode（TOCTOU）；若源在
@@ -141,6 +140,10 @@ func copyFileOpts(ctx context.Context, src, dst string, overwrite bool, opts Cop
 	if err := copyFileData(ctx, tempFile, srcFile, opts); err != nil {
 		_ = tempFile.Close()
 		return err
+	}
+	if err := tempFile.Chmod(srcInfo.Mode().Perm()); err != nil {
+		_ = tempFile.Close()
+		return fmt.Errorf("set temporary file permissions, temp=%s: %w", tempPath, err)
 	}
 	if opts.PreserveXattrs {
 		if err := copyFileXattrs(src, tempPath); err != nil {

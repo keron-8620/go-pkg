@@ -3,7 +3,9 @@ package fileutils
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -102,4 +104,29 @@ func TestWritePrivateKeyFileNewDirTightened(t *testing.T) {
 	info, err := os.Stat(dir)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+}
+
+// Lstat 与 Open 之间路径被换成 FIFO 时，O_NONBLOCK 必须让 open 立即返回；
+// 否则 ReadPrivateKeyFile 会无限挂起。真正的 TOCTOU 难以稳定复现，这里直接
+// 锁定 openPrivateKey 的打开标志契约。
+func TestOpenPrivateKeyNonBlockingOnFIFO(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	done := make(chan error, 1)
+	go func() {
+		f, err := openPrivateKey(fifo)
+		if f != nil {
+			_ = f.Close()
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err, "opening an empty FIFO read-only with O_NONBLOCK succeeds")
+	case <-time.After(3 * time.Second):
+		t.Fatal("openPrivateKey blocked on a FIFO; O_NONBLOCK regression")
+	}
 }

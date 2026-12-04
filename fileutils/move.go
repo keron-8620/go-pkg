@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -14,8 +15,10 @@ import (
 //
 // 目标是已存在目录时移动到该目录下；否则重命名为目标路径。只有真正的
 // 跨文件系统错误才会降级为“复制 + 删除”，权限等错误会原样返回，避免把
-// 失败误报成跨设备问题。降级过程直接在目标位置写入，不会留下额外的临时
-// 文件，也不会删除调用方已有的同名 ".tmp" 文件。
+// 失败误报成跨设备问题。降级过程会先在目标目录内创建临时文件（目录移动
+// 为临时目录），完成后以 rename 原子替换目标；正常失败会清理临时文件，
+// 进程被强杀时可能残留，但不会留下半写的目标文件，也不会删除调用方已有
+// 的同名 ".tmp" 文件。
 //
 // 跨文件系统移动分为“写入目标”和“删除源”两步。若目标已经写入成功而删除
 // 源失败，函数会返回错误，但源路径仍然存在（目标也已存在），调用方需要按
@@ -38,9 +41,9 @@ func Move(ctx context.Context, src, dst string) error {
 	return MoveWithOptions(ctx, src, dst, CopyOptions{})
 }
 
-// MoveWithOptions 与 Move 相同，但允许控制持久化行为。NoSync 只影响跨文件
-// 系统降级路径中的 fsync 与目录同步；同一文件系统内的 rename 本身就是原子
-// 操作。
+// MoveWithOptions 与 Move 相同，但允许控制持久化行为。NoSync 会跳过同文件
+// 系统 rename 后的目录同步，以及跨文件系统降级路径中的 fsync 与目录同步；
+// rename 本身仍是原子操作。
 func MoveWithOptions(ctx context.Context, src, dst string, opts CopyOptions) error {
 	if err := checkContext(ctx); err != nil {
 		return err
@@ -109,7 +112,21 @@ func MoveWithOptions(ctx context.Context, src, dst string, opts CopyOptions) err
 		if opts.NoSync {
 			return nil
 		}
-		return syncDir(filepath.Dir(dst))
+		// 源与目标父目录不同时两边都要落盘：只同步目标时，崩溃后源条目
+		// 可能“复活”，同一份数据出现两次。
+		dstDir := filepath.Dir(dst)
+		if err := syncDir(dstDir); err != nil {
+			return err
+		}
+		if srcDir := filepath.Dir(src); !samePathExact(srcDir, dstDir) {
+			// rename 只要求源目录有写+执行权限，而打开目录做 fsync 还需要
+			// 读权限。源目录不可读时跳过源侧同步，避免在移动已经生效后
+			// 返回 EACCES；其余 fsync 错误仍然上抛。
+			if err := syncDir(srcDir); err != nil && !errors.Is(err, fs.ErrPermission) {
+				return err
+			}
+		}
+		return nil
 	}
 	// 只有真正的跨文件系统错误才降级；权限、共享冲突等错误原样返回。
 	if !isCrossDevice(renameErr) {
@@ -168,7 +185,12 @@ func moveDirCrossDevice(ctx context.Context, src, dst string, opts CopyOptions, 
 	if opts.NoSync {
 		return nil
 	}
-	return syncDir(parent)
+	// 目标父目录与源父目录都要落盘：只同步目标时，崩溃后源条目可能
+	// “复活”，同一份数据出现两次（不丢数据，但语义错误）。
+	if err := syncDir(parent); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(src))
 }
 
 // moveSymlinkCrossDevice 通过原子创建临时链接 → 替换目标完成跨文件系统
@@ -194,11 +216,14 @@ func moveSymlinkCrossDevice(ctx context.Context, src, dst string, opts CopyOptio
 	if opts.NoSync {
 		return nil
 	}
-	return syncDir(filepath.Dir(dst))
+	if err := syncDir(filepath.Dir(dst)); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(src))
 }
 
-// moveFileCrossDevice 直接复制到目标路径（覆盖），再删除源文件；只写一次
-// 数据，不会先写临时文件再复制一遍。
+// moveFileCrossDevice 复制到目标目录内的临时文件后 rename 覆盖，再删除源
+// 文件；数据只写一次。
 func moveFileCrossDevice(ctx context.Context, src, dst string, opts CopyOptions) error {
 	if err := copyFileOpts(ctx, src, dst, true, opts); err != nil {
 		return fmt.Errorf("cross-device copy file: %w", err)
@@ -206,5 +231,8 @@ func moveFileCrossDevice(ctx context.Context, src, dst string, opts CopyOptions)
 	if err := Remove(src); err != nil {
 		return newJoinedError(fmt.Sprintf("destination written, but removing cross-device source file failed: %v", err), ErrPartialMove, err)
 	}
-	return nil
+	if opts.NoSync {
+		return nil
+	}
+	return syncDir(filepath.Dir(src))
 }
