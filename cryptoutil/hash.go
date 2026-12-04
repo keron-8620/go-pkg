@@ -217,6 +217,8 @@ func (h *HMACHasher) Zero() {
 }
 
 // DigestSize returns the length in bytes of the HMAC output for the configured algorithm.
+// It returns 0 for a nil, zero-value, or unconfigured hasher (whose Hash also fails), so
+// callers cannot mistake a default guess for the configured algorithm's output size.
 func (h *HMACHasher) DigestSize() int {
 	if h == nil {
 		return 0
@@ -224,10 +226,12 @@ func (h *HMACHasher) DigestSize() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	switch h.hmacType {
+	case HMACSHA256:
+		return sha256.Size
 	case HMACSHA512:
 		return sha512.Size
 	default:
-		return sha256.Size
+		return 0
 	}
 }
 

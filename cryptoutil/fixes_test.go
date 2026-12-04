@@ -133,9 +133,12 @@ func TestKeyManagerValidate(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, km.Validate())
 
-	// N must be a power of two.
-	invalid := NewKeyManagerWithParams(16, 3, 8, 1, 32)
-	require.Error(t, invalid.Validate())
+	// N must be a power of two; the constructor validates eagerly.
+	_, err = NewKeyManagerWithParams(16, 3, 8, 1, 32)
+	require.Error(t, err)
+
+	// Validate still catches a manager assembled as a struct literal.
+	require.Error(t, (&KeyManager{n: 3}).Validate())
 
 	var nilKM *KeyManager
 	require.Error(t, nilKM.Validate())

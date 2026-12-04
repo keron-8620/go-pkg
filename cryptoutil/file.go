@@ -45,6 +45,12 @@ const (
 	fileHeaderKeyIDOffset = 6
 	fileHeaderSaltOffset  = fileHeaderKeyIDOffset + FileKeyIDLen
 	fileHeaderNonceOffset = fileHeaderSaltOffset + FileSaltLen
+
+	// maxFileChunksPerStream bounds the number of chunks a single stream may contain.
+	// Each stream derives a fresh 256-bit file key, and AES-GCM with 96-bit nonces must
+	// not encrypt more than 2^32 messages under one key (NIST SP 800-38D). At 64 KiB per
+	// chunk that is 2^48 bytes (256 TiB) per file.
+	maxFileChunksPerStream uint64 = 1 << 32
 )
 
 // StreamEncryptor defines streaming encryption across io.Reader and io.Writer.
@@ -91,10 +97,10 @@ type FileEncryptor interface {
 // multiple streams may run concurrently on the same encryptor.
 //
 // AES-GCM Usage Limit:
-// A fresh file key is derived for every stream, so each file's chunk count must stay below 2^32
-// (about 256 TiB at 64 KiB per chunk) to respect the 2^32-invocation limit that NIST SP 800-38D
-// sets for 96-bit nonces under a single key. The per-stream key also isolates files from one
-// another; rotate the master key according to its own volume/retention policy.
+// A fresh file key is derived for every stream, so a single stream must not exceed 2^32 chunks
+// (256 TiB at 64 KiB per chunk); EncryptStream enforces that bound with ErrNonceExhausted before the
+// limit can be crossed. The per-stream key also isolates files from one another; rotate the master
+// key according to its own volume/retention policy.
 type AESFileEncryptor struct {
 	mu sync.RWMutex
 
@@ -106,6 +112,10 @@ type AESFileEncryptor struct {
 	// checkKeyID requires decrypted streams to carry expectedKeyID.
 	checkKeyID    bool
 	expectedKeyID [FileKeyIDLen]byte
+
+	// chunkLimit bounds how many chunks one stream may encrypt; zero means maxFileChunksPerStream.
+	// It is unexported so tests can lower it to exercise the bound without writing 256 TiB.
+	chunkLimit uint64
 }
 
 // Compile-time checks that AESFileEncryptor satisfies the exported interfaces.
@@ -121,7 +131,10 @@ func NewAESFileEncryptor(key []byte) (*AESFileEncryptor, error) {
 	if err := ValidateKeySize(key, "aes"); err != nil {
 		return nil, err
 	}
-	fe := &AESFileEncryptor{masterKey: append([]byte(nil), key...)}
+	fe := &AESFileEncryptor{
+		masterKey:  append([]byte(nil), key...),
+		chunkLimit: maxFileChunksPerStream,
+	}
 	copy(fe.keyID[:], DeriveKeyID(fe.masterKey))
 	return fe, nil
 }
@@ -335,9 +348,16 @@ func (fe *AESFileEncryptor) encryptStream(ctx context.Context, src io.Reader, ds
 	encBuf := make([]byte, 0, FileChunkSize+activeAEAD.Overhead())
 
 	var chunkIndex uint64
+	limit := fe.chunkLimit
+	if limit == 0 {
+		limit = maxFileChunksPerStream
+	}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if chunkIndex >= limit {
+			return sentinelf(ErrNonceExhausted, "file stream would exceed the %d-chunk AES-GCM limit; split the input across multiple files", limit)
 		}
 
 		nB, errB := io.ReadFull(src, bufB)
@@ -400,6 +420,7 @@ func (fe *AESFileEncryptor) encryptStream(ctx context.Context, src io.Reader, ds
 // written to dst. If decryption encounters an authentication failure, corrupted chunk, mid-stream truncation,
 // trailing data, or context cancellation, previously authenticated chunks remain written in dst. Callers writing to non-rollback
 // destinations should buffer plaintext or ensure transactional guarantees.
+// Context cancellation is only observed between chunks: a blocked src.Read or dst.Write is not interrupted.
 // For files, DecryptFile is strongly recommended as it writes to an atomic temporary file and cleans up on failure.
 func (fe *AESFileEncryptor) DecryptStream(ctx context.Context, src io.Reader, dst io.Writer) error {
 	return fe.DecryptStreamWithAAD(ctx, src, dst, nil)

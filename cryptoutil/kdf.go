@@ -166,10 +166,11 @@ func NewKeyManager() *KeyManager {
 }
 
 // NewKeyManagerWithParams creates a KeyManager instance with custom scrypt parameters.
-// It cannot return a construction error; call Validate (or use
-// NewKeyManagerWithArgon2Params) before deriving key material.
-func NewKeyManagerWithParams(saltLen, n, r, p, keyLen int) *KeyManager {
-	return &KeyManager{
+// The parameters are validated immediately: out-of-range values (including a nil or
+// invalid combination) return ErrInvalidParameter or ErrInvalidKeySize rather than
+// producing a manager that fails on first use.
+func NewKeyManagerWithParams(saltLen, n, r, p, keyLen int) (*KeyManager, error) {
+	km := &KeyManager{
 		saltLen:       saltLen,
 		n:             n,
 		r:             r,
@@ -179,6 +180,10 @@ func NewKeyManagerWithParams(saltLen, n, r, p, keyLen int) *KeyManager {
 		argon2Time:    DefaultArgon2Time,
 		argon2Threads: DefaultArgon2Threads,
 	}
+	if err := km.Validate(); err != nil {
+		return nil, err
+	}
+	return km, nil
 }
 
 // NewKeyManagerWithArgon2Params creates a KeyManager instance with custom Argon2id parameters.
@@ -212,10 +217,10 @@ func NewKeyManagerWithArgon2Params(saltLen int, memory, time uint32, threads uin
 }
 
 // Validate reports whether the KeyManager's parameters are usable by the scrypt and
-// Argon2id derivation paths. NewKeyManagerWithParams cannot return an error at
-// construction time, so callers building custom scrypt parameters should call Validate
-// before deriving keys. A zero-value KeyManager validates successfully because every
-// derivation path maps zero values to the package defaults.
+// Argon2id derivation paths. Constructors validate their parameters, so Validate is only
+// a safety net for a KeyManager assembled as a struct literal. A zero-value KeyManager
+// validates successfully because every derivation path maps zero values to the package
+// defaults.
 func (km *KeyManager) Validate() error {
 	if km == nil {
 		return sentinelf(ErrInvalidParameter, "key manager cannot be nil")
@@ -463,11 +468,6 @@ func (km *KeyManager) GenerateRandomKey() ([]byte, error) {
 		return nil, sentinelf(ErrInvalidKeySize, "key length %d out of acceptable range [%d, %d]", keyLen, minDerivedKeyLen, maxDerivedKeyLen)
 	}
 	return GenerateRandomKeyWithSize(keyLen)
-}
-
-// Zero wipes a key slice from memory using ZeroBytes to prevent credential leakage.
-func (km *KeyManager) Zero(key []byte) {
-	ZeroBytes(key)
 }
 
 // GenerateRandomKeyWithSize generates a random key of the specified size.

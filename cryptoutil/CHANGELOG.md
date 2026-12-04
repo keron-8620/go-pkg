@@ -6,6 +6,90 @@ module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (with `cryptoutil/vX.Y.Z` tags, as required by Go modules in a multi-module
 repository).
 
+## [0.1.1] - 2026-12-04
+
+Security/API-consistency release based on a package evaluation. No file-format
+change; ciphertext and KAT vectors remain compatible with 0.1.0.
+
+### Added
+
+- `ErrNonceExhausted` sentinel and `MaxGCMEncryptionsPerKey` (2^32).
+  `AESGCMCipher` counts encryptions per instance and refuses to exceed the
+  NIST SP 800-38D random-nonce budget instead of only documenting it.
+- `MaxBcryptPasswordLength` (72) and `MaxRandomBytes` (16 MiB) bounds, both
+  returning `ErrInvalidParameter`.
+- `NewBcryptHasherWithLegacyTruncation` as an explicit opt-in for verifying a
+  legacy store whose hashes were produced from silently truncated passwords;
+  the default hasher still rejects over-length input. New passwords must use
+  `NewBcryptHasher`.
+- `TestFileFormatKnownAnswers` stays untouched; new regression tests in
+  `fixes_v011_test.go` cover the fixed behaviors (RSA option matrix, spoofed
+  curve name, nonce budget under concurrency, bcrypt length, PEM detection,
+  random bounds, rune padding, key manager constructor, AEAD authentication
+  sentinels for both cipher families, nil-receiver guards, the formatted-hasher
+  short-circuit in `VerifyStringAuto`, `IsValidHex` whitespace, and the
+  per-stream chunk budget).
+
+### Changed
+
+- **Breaking:** `Sign` now requires a non-nil `*RSASignatureOptions` to carry an
+  exact `Scheme` (`"PSS"` or `"PKCS1v15"`), matching `VerifySignature`; nil
+  options keep the PSS default. `RSASignatureOptions.Scheme` docs updated.
+- **Breaking:** `NewKeyManagerWithParams` returns `(*KeyManager, error)` and
+  validates immediately; `KeyManager.Zero(key)` was removed (`ZeroBytes`).
+- **Breaking:** `PadRight`/`PadLeft` count runes instead of bytes, matching
+  `TruncateString`.
+- **Breaking:** `GenerateECDSAKeyPair` uses the same implementation-identity
+  curve check as signing, so a wrapper type reporting `P-256` no longer sneaks
+  through.
+- `HMACHasher.DigestSize` returns 0 for the zero value instead of 32.
+- `ResolveKeyBytes` treats a value as inline PEM only when `pem.Decode`
+  succeeds; ordinary paths containing `-----BEGIN` are read from disk, and a
+  malformed inline value that is not an existing file now returns
+  `ErrInvalidParameter` instead of a misleading "no such file" error.
+
+### Fixed
+
+- AEAD decryption now wraps `ErrInvalidCiphertext` for every authentication
+  failure (corrupted tag, wrong key, wrong AAD) and the decrypt-string helpers
+  wrap it for base64 decoding errors, matching the documented contract;
+  previously only the "ciphertext too short" branch carried the sentinel.
+  Regression tests cover both cipher families and both string helpers.
+- Nil `*AESGCMCipher` / `*XChaCha20Poly1305Cipher` receivers return
+  `ErrInvalidParameter` instead of panicking in `EncryptWithAAD`,
+  `DecryptWithAAD`, and `Decrypt`.
+- `VerifyStringAuto` rejects a raw digest with `ErrInvalidHashFormat` when the
+  hasher reports `HashIsFormatted` (the PHC password hashers), instead of
+  falling through to a digest-length probe that ran an expensive KDF.
+- `EncryptStream` enforces the AES-GCM 2^32-chunk bound and fails with
+  `ErrNonceExhausted` before a nonce can be reused within one stream.
+- `IsValidHex` trims surrounding whitespace, matching `DecodeHex`.
+- `ParsePrivateKeyPEM` now reports encrypted legacy PEM (`Proc-Type:
+  4,ENCRYPTED`/`DEK-Info`) with `ErrUnsupportedAlgorithm` instead of a generic
+  parse error.
+- `ResolveKeyBytes` reports a PEM decoding problem for malformed inline key
+  material instead of falling through to a file lookup. The diagnostic does not
+  change the return type for valid paths or valid inline PEM.
+
+### Documentation
+
+- Corrected the empty/partial `RSASignatureOptions` wording (both directions
+  reject), documented ECDSA low-level digest handling, the AES-GCM budget
+  being per instance (one instance per key, do not copy the cipher), Windows
+  `Chmod` not expressing `0600`, bcrypt's 72-byte limit and the legacy
+  truncation opt-in, KDF interop bounds, encrypted-PEM rejection, malformed
+  inline PEM diagnostics, and the fact that whole-file replay requires
+  `*WithAAD` context. Aligned the README install example with the v0.1.1
+  release line and documented `KeyManager` constructor validation ranges. Updated `README.md`,
+  `README.en.md`, `SECURITY.md`, `MIGRATION.md`, and package docs.
+- Clarified the sentinel contract in `errors.go`: predictable validation and
+  authentication failures carry sentinels, AEAD and encrypted-stream
+  authentication failures (including base64 decoding in the decrypt helpers)
+  return `ErrInvalidCiphertext`, a non-matching signature returns `(false, nil)`,
+  and I/O errors keep their underlying error chain.
+- Documented that `VerifyStringAuto` accepts only the formatted form for a
+  `HashIsFormatted` hasher, and that `IsValidHex` ignores surrounding whitespace.
+
 ## [0.1.0] - 2026-12-03
 
 First tagged release.

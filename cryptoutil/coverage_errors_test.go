@@ -373,18 +373,19 @@ func TestKeyManager_ValidationErrorPaths(t *testing.T) {
 	_, err = NewKeyManagerWithArgon2Params(16, 64*1024, 3, 4, 8)
 	require.Error(t, err)
 
-	badScrypt := []*KeyManager{
-		NewKeyManagerWithParams(7, 16384, 8, 1, 32),
-		NewKeyManagerWithParams(16, 16385, 8, 1, 32),
-		NewKeyManagerWithParams(16, 16384, 17, 1, 32),
-		NewKeyManagerWithParams(16, 16384, 8, 17, 32),
-		NewKeyManagerWithParams(16, 16384, 8, 1, 8),
+	badScrypt := [][5]int{
+		{7, 16384, 8, 1, 32},
+		{16, 16385, 8, 1, 32},
+		{16, 16384, 17, 1, 32},
+		{16, 16384, 8, 17, 32},
+		{16, 16384, 8, 1, 8},
 	}
-	for i, km := range badScrypt {
-		_, err := km.DeriveKeyFromBytes([]byte("pwd"), nil)
+	for i, p := range badScrypt {
+		_, err := NewKeyManagerWithParams(p[0], p[1], p[2], p[3], p[4])
 		require.Errorf(t, err, "case %d", i)
 	}
-	_, err = NewKeyManagerWithParams(16, 16384, 8, 1, 8).GenerateRandomKey()
+	// Derivation still rejects an out-of-range manager assembled directly.
+	_, err = (&KeyManager{keyLen: 8}).GenerateRandomKey()
 	require.Error(t, err)
 
 	badArgon2 := &KeyManager{saltLen: 16, argon2Memory: 1, argon2Time: 3, argon2Threads: 4, keyLen: 32}

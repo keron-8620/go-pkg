@@ -7,7 +7,7 @@ derivation, message authentication, asymmetric keys/signatures, and secure helpe
 - AEAD: AES-GCM (128/192/256-bit keys) and XChaCha20-Poly1305 (`NewAESGCMCipher`,
   `NewXChaCha20Poly1305Cipher`).
 - Streaming file/data encryption: `AESFileEncryptor` (64 KiB chunks, STREAM
-  construction, atomic replace, `0600` permissions).
+  construction, atomic replace, `0600` on POSIX).
 - Password hashing: Argon2id, scrypt, and bcrypt, in PHC format with
   constant-time comparison.
 - Key derivation: HKDF-SHA256 and `KeyManager` (scrypt / Argon2id).
@@ -22,10 +22,11 @@ derivation, message authentication, asymmetric keys/signatures, and secure helpe
 This repository is a multi-module repository (module path
 `github.com/keron-8620/go-pkg/cryptoutil`). Sub-modules in such a repository must
 be tagged with a module-prefixed tag (`cryptoutil/vX.Y.Z`) to resolve via
-`go get`. The first tagged release is `cryptoutil/v0.1.0`:
+`go get`. The current release line is `cryptoutil/v0.1.1` (the first tagged
+release was `cryptoutil/v0.1.0`):
 
 ```bash
-go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.0
+go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.1
 ```
 
 Pinning a commit (pseudo-version) also works for reproducible builds. The
@@ -92,8 +93,8 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
 
 Sentinels: `ErrInvalidKey`, `ErrInvalidKeySize`, `ErrInvalidParameter`,
 `ErrUnsupportedAlgorithm`, `ErrEmptyKey`, `ErrInvalidHashFormat`,
-`ErrInvalidCiphertext`, `ErrUnsupportedFormat`, `ErrKeyIDMismatch`,
-`ErrNotRegularFile`, `ErrDirSyncAfterRename`.
+`ErrInvalidCiphertext`, `ErrNonceExhausted`, `ErrUnsupportedFormat`,
+`ErrKeyIDMismatch`, `ErrNotRegularFile`, `ErrDirSyncAfterRename`.
 
 ## Streaming file format
 
@@ -109,7 +110,9 @@ The byte-level format, layout, and known-answer vectors are defined in
   any KDF work, and defaults to the derived value unless `SetKeyID` overrides it.
 - Chunks are 64 KiB; the per-chunk nonce is the base nonce XOR the chunk index,
   and each chunk's AAD carries the header, chunk index, and an is-final flag, so
-  reordering, insertion, truncation, and replay are rejected.
+  chunk reordering, insertion, within-stream chunk replay, and truncation are
+  rejected. Whole-file substitution or rollback under one master key is not
+  detectable from the format alone: bind context with the `*WithAAD` APIs.
 - A frame is `isLast(1) | chunkLen(4) | ciphertext`, where `chunkLen` is the
   ciphertext length including the 16-byte GCM tag; every non-final frame must
   hold exactly the ciphertext of a full 64 KiB plaintext chunk.
@@ -137,12 +140,22 @@ The byte-level format, layout, and known-answer vectors are defined in
   preventing a cost=31 hash from burning CPU. To verify a legacy store with a
   higher cost, raise the verification ceiling explicitly with
   `NewBcryptHasherWithMaxCost` and re-hash on successful login; the default
-  stays 14.
+  stays 14. bcrypt consumes only the first 72 bytes, so `Hash`/`Verify` reject
+  longer input with `ErrInvalidParameter` instead of truncating
+  (`MaxBcryptPasswordLength`). A legacy store that already holds hashes of
+  truncated passwords can opt in to truncation with
+  `NewBcryptHasherWithLegacyTruncation` (verification of old data only;
+  re-hash with `NewBcryptHasher` on successful login).
 - Signature hashing uses `ValidateSignatureHash`: MD5, SHA-1, and RIPEMD-160
   are refused; SHA-224 and the SHA-2 family are accepted (Ed25519 signs the
-  message directly). ECDSA is restricted to P-256/P-384/P-521, and the digest
-  length must match the declared hash. An explicit empty `RSASignatureOptions{}`
-  is rejected instead of silently using dual-scheme verification.
+  message directly). ECDSA accepts only the standard-library P-256/P-384/P-521
+  instances (the generator now uses the same identity check, so a wrapper that
+  reports a standard name is rejected). `Sign`/`VerifySignature` require the
+  digest length to match the declared hash; the low-level `SignECDSA`/
+  `VerifyECDSA` have no hash selector and accept any non-empty digest per
+  FIPS 186-4 truncation. Non-nil `RSASignatureOptions` must pin `Scheme` to
+  exactly `"PSS"` or `"PKCS1v15"` for both signing and verification; nil opts
+  keeps the PSS default and the documented dual-scheme fallback.
 - Hash-string encoding: use `HashHex`/`HashBase64` explicitly; `HashStringAuto`
   returns PHC/bcrypt strings for password hashers and base64 otherwise. The
   password hashers' `HashString`/`VerifyString` handle PHC/bcrypt strings;
@@ -153,7 +166,24 @@ The byte-level format, layout, and known-answer vectors are defined in
   reject short writes (`n < len(p)` with a nil error) with `io.ErrShortWrite`,
   and `EncryptStream` wipes its internal plaintext buffers on return.
 - AES-GCM with a 96-bit random nonce should rotate keys after roughly 2^32
-  encryptions, or use XChaCha20-Poly1305's 192-bit nonce.
+  encryptions, or use XChaCha20-Poly1305's 192-bit nonce. `AESGCMCipher` enforces
+  this budget per instance: once `MaxGCMEncryptionsPerKey` encryptions have been
+  performed it returns `ErrNonceExhausted`. The counter is per instance: use
+  exactly one instance per key, do not copy the cipher value after first use,
+  and retire it when the key rotates.
+- On POSIX, encrypted files are created with `Chmod(0600)`. On Windows,
+  `os.Chmod` can only toggle the read-only bit, so the temp file inherits the
+  destination directory's ACL; protect that directory instead.
+- Interop bounds for password hashing/KDFs: bcrypt cost <=14 (raisable
+  explicitly) and passwords <=72 bytes; Argon2id requires `v=19` with
+  m in [1 MiB,256 MiB], t in [1,10], p in [1,16]; scrypt requires N<=2^20,
+  r<=16, p<=16 and 128*N*r<=128 MiB; PHC parsing rejects duplicate/unknown
+  parameters. Hashes produced outside these bounds cannot be verified; this is
+  deliberate DoS hardening.
+- Encrypted PEM private keys (RFC 1423 `Proc-Type: 4,ENCRYPTED` or PKCS#8
+  `ENCRYPTED PRIVATE KEY`) are rejected by `ParsePrivateKeyPEM` with
+  `ErrUnsupportedAlgorithm`: the package never prompts for or accepts a
+  passphrase, so decrypt the key first.
 - See [SECURITY.md](SECURITY.md) for the full policy, and
   [MIGRATION.md](MIGRATION.md) for breaking changes.
 
@@ -167,7 +197,7 @@ make check    # all of the above
 ```
 
 The module keeps statement coverage at 90% or higher; the test suite includes
-161 tests, fuzz targets (including an encrypt/decrypt round-trip fuzz), and failure-injection tests for the file format.
+171 tests, fuzz targets (including an encrypt/decrypt round-trip fuzz), and failure-injection tests for the file format.
 Format conformance is checked against independent vectors:
 `testdata/gen_kat.py` (Python `cryptography`) writes
 `testdata/fileformat_kat.json`, which `TestFileFormatKnownAnswers` compares

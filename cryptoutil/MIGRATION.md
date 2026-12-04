@@ -5,6 +5,32 @@
 供已经固定到某个 commit 的使用者升级时参考。v0.1.0 之前没有旧的正式 release，也不保留
 向后兼容层：升级时请按下面的对照表直接改调用点。
 
+## v0.1.1 API 调整
+
+v0.1.1 修复了评估中发现的 API 不对称与边界问题，以下调用点需要调整：
+
+| 旧 API | 新 API | 说明 |
+| --- | --- | --- |
+| `NewKeyManagerWithParams(...) *KeyManager` | `(*KeyManager, error)` | 构造时立即 `Validate`，非法参数不再延迟到派生时报错 |
+| `km.Zero(key)` | `ZeroBytes(key)` | `KeyManager` 不持有密钥，方法移除，直接擦除切片 |
+| `Sign(priv, hash, digest, &RSASignatureOptions{})` | 传 `nil` 或显式 `Scheme: "PSS"`/`"PKCS1v15"` | 非 nil options 在签名和验证两端都必须精确指定 scheme；nil 保留原来的签名 PSS 默认与验证双 scheme 回退 |
+| `PadRight`/`PadLeft` 按字节补齐 | 按 rune 计数补齐 | 与 `TruncateString` 一致；纯 ASCII 行为不变 |
+| `GenerateRandomBytes`/`GenerateRandomBase64`/`GenerateRandomAlphanumeric` 无长度上限 | 上限 `MaxRandomBytes`（16 MiB） | 超出返回 `ErrInvalidParameter` |
+| `HMACHasher{}.DigestSize()` 返回 32 | 返回 0 | 与零值 `Hash` 的报错行为对齐 |
+| 含 `-----BEGIN` 的字符串一律按内联 PEM | 先按 PEM 解码；解码失败且不是现存文件时返回 `ErrInvalidParameter` | 包含该子串的普通文件路径仍可读；畸形内联内容不再报“文件不存在” |
+
+行为变化（非签名变更）：
+
+- `BcryptHasher.Hash`/`Verify` 对超过 72 字节的输入返回 `ErrInvalidParameter`，
+  不再把输入交给 bcrypt 静默截断（`MaxBcryptPasswordLength`）。需要继续验证已按
+  旧行为截断的存量哈希时，用 `NewBcryptHasherWithLegacyTruncation` 显式开启
+  截断（仅验证旧数据；登录成功后用 `NewBcryptHasher` 重哈希）。
+- `AESGCMCipher` 每实例强制 2^32 次加密预算，超限返回新增哨兵
+  `ErrNonceExhausted`；该计数是实例级的，同一密钥只能对应一个实例，首次使用后
+  不要复制该值，密钥轮换时应丢弃旧实例。
+- `GenerateECDSAKeyPair` 与签名路径一样按曲线实现身份校验，自报标准名的包装曲线
+  现在会被拒绝。
+
 ## 文件格式：只保留 v1
 
 - 旧版本曾写入 V1、V2、V3 三种流格式，并通过 `SetVersion` 切换。
@@ -40,8 +66,8 @@ password hasher（Argon2id/scrypt/bcrypt）的 `HashString`/`VerifyString` **保
 - 所有可预期失败现在都包装哨兵错误，`errors.Is` 在全部入口一致可用：
   `ErrInvalidKey`、`ErrInvalidKeySize`、`ErrInvalidParameter`、
   `ErrUnsupportedAlgorithm`、`ErrEmptyKey`、`ErrInvalidHashFormat`、
-  `ErrInvalidCiphertext`、`ErrUnsupportedFormat`、`ErrKeyIDMismatch`、
-  `ErrNotRegularFile`、`ErrDirSyncAfterRename`。
+  `ErrInvalidCiphertext`、`ErrNonceExhausted`、`ErrUnsupportedFormat`、
+  `ErrKeyIDMismatch`、`ErrNotRegularFile`、`ErrDirSyncAfterRename`。
 - 空密钥由 `ErrInvalidKeySize` 改为 `ErrEmptyKey`；未知算法由
   `ErrInvalidKeySize` 改为 `ErrUnsupportedAlgorithm`。
 - 未知文件版本返回 `ErrUnsupportedFormat`；头部/key ID/密文认证失败返回

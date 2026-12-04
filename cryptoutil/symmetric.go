@@ -6,9 +6,16 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"io"
+	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
+
+// MaxGCMEncryptionsPerKey is the invocation budget enforced by each AESGCMCipher
+// instance (one instance per key; the counter is not shared between instances).
+// NIST SP 800-38D Section 8.3 limits a single key to 2^32 random-96-bit-nonce
+// encryptions; EncryptWithAAD fails with ErrNonceExhausted once the budget is spent.
+const MaxGCMEncryptionsPerKey uint64 = 1 << 32
 
 // AESGCMCipher implements authenticated symmetric encryption (AEAD) using AES in Galois/Counter Mode (GCM).
 // Ciphertexts prepend a randomly generated nonce: [Nonce (12 bytes)][Ciphertext][Tag (16 bytes)].
@@ -21,6 +28,12 @@ import (
 //
 // NIST SP 800-38D Section 8.3 explicitly mandates that for a given key, the total number of encryption
 // operations with random 96-bit nonces SHALL NOT exceed 2^32 (approx 4.29 billion messages).
+// AESGCMCipher enforces this budget: each instance counts its encryptions and returns
+// ErrNonceExhausted instead of silently exceeding MaxGCMEncryptionsPerKey. The counter is
+// per instance, so sharing one key across multiple AESGCMCipher values (or copying a
+// cipher value) gives each copy its own budget and silently violates the NIST bound
+// in aggregate. Construct exactly one cipher per key, do not copy it after first use,
+// and retire it when the key is rotated.
 //
 // Recommendations for High-Throughput & Production Deployments:
 //  1. Key Rotation: Automate periodic key rotation (e.g. every 90 days or after message volume limits).
@@ -30,6 +43,12 @@ import (
 type AESGCMCipher struct {
 	block cipher.Block
 	aead  cipher.AEAD
+
+	// uses counts encryptions performed under this key; the call that would exceed
+	// limit fails with ErrNonceExhausted. limit is MaxGCMEncryptionsPerKey for
+	// constructors and is only lowered by tests.
+	uses  atomic.Uint64
+	limit uint64
 }
 
 var (
@@ -60,6 +79,7 @@ func NewAESGCMCipher(key []byte) (*AESGCMCipher, error) {
 	return &AESGCMCipher{
 		block: block,
 		aead:  aead,
+		limit: MaxGCMEncryptionsPerKey,
 	}, nil
 }
 
@@ -70,7 +90,19 @@ func (a *AESGCMCipher) Encrypt(plaintext []byte) ([]byte, error) {
 }
 
 // EncryptWithAAD encrypts plaintext bytes with additional authenticated data (AAD).
+// It returns ErrNonceExhausted once the key has performed MaxGCMEncryptionsPerKey
+// encryptions; retire the key (and cipher) and continue with a fresh one.
 func (a *AESGCMCipher) EncryptWithAAD(plaintext, aad []byte) ([]byte, error) {
+	if a == nil || a.aead == nil {
+		return nil, sentinelf(ErrInvalidParameter, "AES-GCM cipher is not initialized")
+	}
+	limit := a.limit
+	if limit == 0 {
+		limit = MaxGCMEncryptionsPerKey
+	}
+	if a.uses.Add(1) > limit {
+		return nil, sentinelf(ErrNonceExhausted, "AES-GCM key has performed %d encryptions (limit %d): rotate the key", a.uses.Load(), limit)
+	}
 	nonce := make([]byte, a.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, wrapIf(err, "failed to generate random nonce")
@@ -84,7 +116,12 @@ func (a *AESGCMCipher) Decrypt(ciphertext []byte) ([]byte, error) {
 }
 
 // DecryptWithAAD decrypts and authenticates ciphertext bytes with additional authenticated data (AAD).
+// A truncated ciphertext, a corrupted tag, the wrong key, or the wrong AAD all fail with
+// ErrInvalidCiphertext, so callers can classify authentication failures with errors.Is.
 func (a *AESGCMCipher) DecryptWithAAD(ciphertext, aad []byte) ([]byte, error) {
+	if a == nil || a.aead == nil {
+		return nil, sentinelf(ErrInvalidParameter, "AES-GCM cipher is not initialized")
+	}
 	nonceSize := a.aead.NonceSize()
 	minLen := nonceSize + a.aead.Overhead()
 	if len(ciphertext) < minLen {
@@ -96,7 +133,7 @@ func (a *AESGCMCipher) DecryptWithAAD(ciphertext, aad []byte) ([]byte, error) {
 
 	plainBytes, err := a.aead.Open(nil, nonce, encryptedData, aad)
 	if err != nil {
-		return nil, wrapIf(err, "failed to decrypt or authenticate GCM")
+		return nil, wrapSentinel(err, ErrInvalidCiphertext, "failed to decrypt or authenticate GCM")
 	}
 
 	return plainBytes, nil
@@ -112,10 +149,11 @@ func (a *AESGCMCipher) EncryptString(plaintext string) (string, error) {
 }
 
 // DecryptString decodes a base64-encoded ciphertext and returns the decrypted plaintext string.
+// Invalid base64 and authentication failures are both reported as ErrInvalidCiphertext.
 func (a *AESGCMCipher) DecryptString(ciphertext string) (string, error) {
 	cipherBytes, err := base64.StdEncoding.DecodeString(ciphertext)
 	if err != nil {
-		return "", wrapIf(err, "failed to decode base64 for AES-GCM decryption")
+		return "", wrapSentinel(err, ErrInvalidCiphertext, "failed to decode base64 for AES-GCM decryption")
 	}
 	plainBytes, err := a.Decrypt(cipherBytes)
 	if err != nil {
@@ -181,6 +219,9 @@ func (c *XChaCha20Poly1305Cipher) Encrypt(plaintext []byte) ([]byte, error) {
 // EncryptWithAAD encrypts plaintext bytes with additional authenticated data (AAD).
 // Returns [24-byte Nonce][Ciphertext + 16-byte Poly1305 Tag].
 func (c *XChaCha20Poly1305Cipher) EncryptWithAAD(plaintext, aad []byte) ([]byte, error) {
+	if c == nil || c.aead == nil {
+		return nil, sentinelf(ErrInvalidParameter, "XChaCha20-Poly1305 cipher is not initialized")
+	}
 	nonce := make([]byte, c.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, wrapIf(err, "failed to generate random nonce")
@@ -194,7 +235,12 @@ func (c *XChaCha20Poly1305Cipher) Decrypt(ciphertext []byte) ([]byte, error) {
 }
 
 // DecryptWithAAD decrypts and authenticates ciphertext bytes with additional authenticated data (AAD).
+// A truncated ciphertext, a corrupted tag, the wrong key, or the wrong AAD all fail with
+// ErrInvalidCiphertext, so callers can classify authentication failures with errors.Is.
 func (c *XChaCha20Poly1305Cipher) DecryptWithAAD(ciphertext, aad []byte) ([]byte, error) {
+	if c == nil || c.aead == nil {
+		return nil, sentinelf(ErrInvalidParameter, "XChaCha20-Poly1305 cipher is not initialized")
+	}
 	nonceSize := c.aead.NonceSize()
 	minLen := nonceSize + c.aead.Overhead()
 	if len(ciphertext) < minLen {
@@ -206,7 +252,7 @@ func (c *XChaCha20Poly1305Cipher) DecryptWithAAD(ciphertext, aad []byte) ([]byte
 
 	plainBytes, err := c.aead.Open(nil, nonce, encryptedData, aad)
 	if err != nil {
-		return nil, wrapIf(err, "failed to decrypt or authenticate XChaCha20-Poly1305")
+		return nil, wrapSentinel(err, ErrInvalidCiphertext, "failed to decrypt or authenticate XChaCha20-Poly1305")
 	}
 
 	return plainBytes, nil
@@ -222,10 +268,11 @@ func (c *XChaCha20Poly1305Cipher) EncryptString(plaintext string) (string, error
 }
 
 // DecryptString decodes a base64-encoded ciphertext and returns the decrypted plaintext string.
+// Invalid base64 and authentication failures are both reported as ErrInvalidCiphertext.
 func (c *XChaCha20Poly1305Cipher) DecryptString(ciphertext string) (string, error) {
 	cipherBytes, err := base64.StdEncoding.DecodeString(ciphertext)
 	if err != nil {
-		return "", wrapIf(err, "failed to decode base64 for XChaCha20-Poly1305 decryption")
+		return "", wrapSentinel(err, ErrInvalidCiphertext, "failed to decode base64 for XChaCha20-Poly1305 decryption")
 	}
 	plainBytes, err := c.Decrypt(cipherBytes)
 	if err != nil {

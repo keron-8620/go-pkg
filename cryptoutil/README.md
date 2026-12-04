@@ -3,7 +3,7 @@
 `cryptoutil` 提供 Go 项目常用的密码学原语、流式文件加解密与安全辅助函数：
 
 - AEAD 对称加密：AES-GCM（128/192/256 位密钥）、XChaCha20-Poly1305（`NewAESGCMCipher`、`NewXChaCha20Poly1305Cipher`）。
-- 流式文件/数据加密：`AESFileEncryptor`（64 KiB 分块 + STREAM 构造、原子替换、0600 权限）。
+- 流式文件/数据加密：`AESFileEncryptor`（64 KiB 分块 + STREAM 构造、原子替换、POSIX 上 0600 权限）。
 - 口令哈希：Argon2id、scrypt、bcrypt（PHC 格式 + 常量时间比较）。
 - 密钥派生：HKDF-SHA256、`KeyManager`（scrypt/Argon2id）。
 - 消息认证：HMAC-SHA256 / HMAC-SHA512、SHA-256 / SHA-512。
@@ -16,10 +16,10 @@ English version: [README.en.md](README.en.md).
 
 本仓库是多模块仓库，模块路径为 `github.com/keron-8620/go-pkg/cryptoutil`。多模块仓库中的
 子模块必须使用带模块前缀的 tag（形如 `cryptoutil/vX.Y.Z`）才能被 `go get` 解析。
-首次正式发布为 `cryptoutil/v0.1.0`：
+当前发布版本为 `cryptoutil/v0.1.1`（首版为 `cryptoutil/v0.1.0`）：
 
 ```bash
-go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.0
+go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.1
 ```
 
 也可以固定到某个 commit（伪版本）以保证可复现。最低 Go 版本为 `go 1.26.0`，该下限来自
@@ -87,8 +87,8 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
 
 可用哨兵：`ErrInvalidKey`、`ErrInvalidKeySize`、`ErrInvalidParameter`、
 `ErrUnsupportedAlgorithm`、`ErrEmptyKey`、`ErrInvalidHashFormat`、
-`ErrInvalidCiphertext`、`ErrUnsupportedFormat`、`ErrKeyIDMismatch`、
-`ErrNotRegularFile`、`ErrDirSyncAfterRename`。
+`ErrInvalidCiphertext`、`ErrNonceExhausted`、`ErrUnsupportedFormat`、
+`ErrKeyIDMismatch`、`ErrNotRegularFile`、`ErrDirSyncAfterRename`。
 
 ## 流式文件格式
 
@@ -100,7 +100,8 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
   `SHA-256("grain-file-key-id-v1" || 0x00 || master)` 截断 16 字节得到，用于在解密前
   路由/拒绝错误的主密钥。不传 `SetKeyID` 时自动取派生值。
 - 分块 64 KiB，nonce 由 base nonce 与块序号异或得到；每块 AAD 携带头、块序号与
-  “是否终止块”标志，因此重排、插入、截断、重放都会被拒绝。
+  “是否终止块”标志，因此块重排、插入、块级重放、截断都会被拒绝。整文件替换/回滚
+  在单一主密钥下无法只靠格式区分，需要用 `*WithAAD` 绑定路径、记录 ID 或版本。
 - 帧结构为 `isLast(1) + chunkLen(4) + ciphertext`，`chunkLen` 是密文长度（含 16 字节
   GCM tag）；非终止帧必须恰好是 64 KiB 明文对应的密文长度。
 - `DecryptStream` 的尾部多余字节、缺失终止块、帧头/帧体损坏均返回
@@ -125,7 +126,7 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
 | 消息认证 | `HMACHasher` | 并发安全、可 `Zero`、有 `DigestSize` |
 | 文件加密 | `NewAESFileEncryptor` + `EncryptFile`/`DecryptFile` | 单版本 v1 格式，见 [FORMAT.md](FORMAT.md)；`EncryptStream` 用于流式场景 |
 | 上下文绑定 | `EncryptStreamWithAAD` / `EncryptFileWithAAD` | 额外认证路径/记录 ID；解密端必须提供相同上下文 |
-| 密钥派生 | `KeyManager` | 统一 scrypt/Argon2id 参数与 DoS 上限 |
+| 密钥派生 | `KeyManager` | 统一 scrypt/Argon2id 参数与 DoS 上限；构造时校验（saltLen 8–1024、N≤2^20、r/p≤16、128·N·r≤128 MiB） |
 | 哈希/编码 | `h.HashHex` / `h.HashBase64` / `HashStringAuto` | 显式编码优先，避免隐式约定 |
 | 非对称 | `Generate*KeyPair` + `Sign*`/`Verify*` + PEM 函数 | 签名哈希受 `ValidateSignatureHash` 约束 |
 
@@ -141,10 +142,18 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
   哈希中的 cost 超过上限会直接返回 `ErrInvalidParameter`，避免 cost=31 的哈希
   造成 CPU 拒绝服务。需要验证 cost 15–31 的存量库时，用
   `NewBcryptHasherWithMaxCost` 显式放宽验证上限并尽快重新哈希，默认上限保持 14。
+  bcrypt 只消费前 72 字节，`Hash`/`Verify` 对更长输入返回 `ErrInvalidParameter`
+  而不是静默截断（`MaxBcryptPasswordLength`）。存量库若已包含被截断口令的哈希，
+  可用 `NewBcryptHasherWithLegacyTruncation` 显式启用截断兼容（仅用于验证旧数据，
+  登录成功后用 `NewBcryptHasher` 重哈希）。
 - 签名哈希使用 `ValidateSignatureHash`：拒绝 MD5 / SHA-1 / RIPEMD-160，仅接受
   SHA-224 及以上的 SHA-2 家族（与 OAEP 的哈希策略一致）。ECDSA 仅接受
-  P-256/P-384/P-521；`Sign`/`VerifySignature` 要求 digest 长度等于所选哈希长度。
-  显式传入空的 `RSASignatureOptions{}` 会被拒绝，不会静默回退到双 scheme 验证。
+  P-256/P-384/P-521（生成器也按实现身份校验，自报标准曲线名的包装类型会被拒绝）；
+  `Sign`/`VerifySignature` 要求 digest 长度等于所选哈希长度，底层 `SignECDSA`/
+  `VerifyECDSA` 没有 hash 参数，按 FIPS 186-4 允许任意非空 digest 并截断。
+  `RSASignatureOptions` 传 `nil` 时签名默认 PSS、验证使用 PSS→PKCS#1 v1.5 双
+  scheme；显式传入时 `Scheme` 必须精确为 `"PSS"` 或 `"PKCS1v15"`，空值或拼写
+  错误在签名和验证两端都会被拒绝。
 - 哈希字符串编码约定：`HashHex` / `HashBase64` 显式指定编码；`HashStringAuto`
   对 password hasher 返回 PHC/bcrypt 字符串、其余返回 base64。password hasher 的
   `HashString`/`VerifyString` 处理 PHC/bcrypt 字符串；HMAC/SHA 等原始哈希不再提供
@@ -154,7 +163,19 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
   必须以 `v=` 开头）。流式写入遇到短写（`n < len(p)` 且无错误）返回
   `io.ErrShortWrite`；`EncryptStream` 返回时会擦除内部明文缓冲区。
 - 96 位随机 nonce 的 AES-GCM 在大约 2^32 次加密后需要轮换密钥，或使用
-  XChaCha20-Poly1305 的 192 位 nonce。
+  XChaCha20-Poly1305 的 192 位 nonce。`AESGCMCipher` 会强制该预算：同一实例
+  超过 `MaxGCMEncryptionsPerKey` 次加密后返回 `ErrNonceExhausted`；该计数是
+  实例级的，同一密钥只能对应一个实例，首次使用后不要复制该值，轮换后应丢弃
+  旧实例。
+- 加密文件的临时文件在 POSIX 上用 `Chmod(0600)` 收紧；Windows 的 `os.Chmod` 只能
+  控制只读位，无法表达 0600，临时文件继承目标目录 ACL，请改为保护目录权限。
+- 口令哈希/KDF 的外部互操作边界：bcrypt cost ≤14（可显式放宽）、密码 ≤72 字节；
+  Argon2id 要求 `v=19` 且 m∈[1 MiB,256 MiB]、t∈[1,10]、p∈[1,16]；scrypt 要求
+  N≤2^20、r≤16、p≤16 且 128·N·r≤128 MiB；PHC 解析拒绝重复/未知参数。超出这些
+  边界的外部哈希无法验证，这是有意的 DoS 防护。
+- 加密的 PEM 私钥（RFC 1423 `Proc-Type: 4,ENCRYPTED` 或 PKCS#8
+  `ENCRYPTED PRIVATE KEY`）会被 `ParsePrivateKeyPEM` 以 `ErrUnsupportedAlgorithm`
+  拒绝；本包不接受口令，请先解密再加载。
 - 文件格式的字节级正确性由 `testdata/gen_kat.py`（独立使用 Python `cryptography`）
   生成 `testdata/fileformat_kat.json`，再由 `TestFileFormatKnownAnswers` 逐字节比对；
   重新生成向量请运行 `python3 testdata/gen_kat.py`。

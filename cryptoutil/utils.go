@@ -9,12 +9,24 @@ import (
 	"math/big"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 )
 
+// MaxRandomBytes caps the size of a single GenerateRandomBytes (and therefore
+// GenerateRandomBase64/GenerateRandomHex/GenerateRandomAlphanumeric) request.
+// Random material is usually a key, token, or salt; multi-megabyte requests are
+// almost always a caller bug or an attempt to exhaust memory, so they are rejected
+// with ErrInvalidParameter instead of allocating.
+const MaxRandomBytes = 16 << 20 // 16 MiB
+
 // GenerateRandomBytes generates cryptographically secure random bytes of the specified length.
+// Negative lengths and lengths above MaxRandomBytes are rejected.
 func GenerateRandomBytes(length int) ([]byte, error) {
 	if length < 0 {
 		return nil, sentinelf(ErrInvalidParameter, "length cannot be negative: %d", length)
+	}
+	if length > MaxRandomBytes {
+		return nil, sentinelf(ErrInvalidParameter, "length %d exceeds maximum random request of %d bytes", length, MaxRandomBytes)
 	}
 	b := make([]byte, length)
 	if _, err := io.ReadFull(rand.Reader, b); err != nil {
@@ -50,9 +62,13 @@ const alphanumericCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY
 // GenerateRandomAlphanumeric generates an alphanumeric string of exactly length characters.
 // It uses batch CSPRNG reading with unbiased rejection sampling (threshold 248 = 62 * 4)
 // to eliminate modulo bias and achieve zero per-character heap allocation.
+// length is expressed in bytes/characters (the output is ASCII) and must not exceed MaxRandomBytes.
 func GenerateRandomAlphanumeric(length int) (string, error) {
 	if length < 0 {
 		return "", sentinelf(ErrInvalidParameter, "length cannot be negative: %d", length)
+	}
+	if length > MaxRandomBytes {
+		return "", sentinelf(ErrInvalidParameter, "length %d exceeds maximum random request of %d bytes", length, MaxRandomBytes)
 	}
 	if length == 0 {
 		return "", nil
@@ -178,34 +194,42 @@ func IsValidBase64(s string) bool {
 	return err == nil
 }
 
-// IsValidHex checks whether the string is valid hexadecimal encoded.
-// The empty string is not considered valid key material.
+// IsValidHex checks whether the string is valid hexadecimal encoded. Surrounding
+// whitespace is ignored, matching DecodeHex. The empty string is not considered
+// valid key material.
 func IsValidHex(s string) bool {
-	if s == "" {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
 		return false
 	}
-	_, err := hex.DecodeString(s)
+	_, err := hex.DecodeString(trimmed)
 	return err == nil
 }
 
-// PadRight pads the string on the right with the specified byte up to length bytes.
+// PadRight pads the string on the right with pad until it contains at least length
+// Unicode characters (runes), matching TruncateString's rune-based semantics. The
+// string is never shortened. pad is appended as a single byte, so use an ASCII pad.
 func PadRight(s string, pad byte, length int) string {
-	if len(s) >= length {
+	n := utf8.RuneCountInString(s)
+	if n >= length {
 		return s
 	}
-	padding := make([]byte, length-len(s))
+	padding := make([]byte, length-n)
 	for i := range padding {
 		padding[i] = pad
 	}
 	return s + string(padding)
 }
 
-// PadLeft pads the string on the left with the specified byte up to length bytes.
+// PadLeft pads the string on the left with pad until it contains at least length
+// Unicode characters (runes), matching TruncateString's rune-based semantics. The
+// string is never shortened. pad is prepended as a single byte, so use an ASCII pad.
 func PadLeft(s string, pad byte, length int) string {
-	if len(s) >= length {
+	n := utf8.RuneCountInString(s)
+	if n >= length {
 		return s
 	}
-	padding := make([]byte, length-len(s))
+	padding := make([]byte, length-n)
 	for i := range padding {
 		padding[i] = pad
 	}

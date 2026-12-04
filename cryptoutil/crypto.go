@@ -9,6 +9,9 @@
 //   - Nonce Boundary & Key Rotation (NIST SP 800-38D): With 96-bit random nonces, birthday
 //     collisions become significant around 2^32 invocations under a single key. Rotate keys
 //     periodically (e.g. every 90 days or after volume caps) or derive ephemeral subkeys via HKDF.
+//     AESGCMCipher enforces this budget per instance: EncryptWithAAD returns ErrNonceExhausted
+//     after MaxGCMEncryptionsPerKey encryptions instead of silently exceeding it. Use one
+//     cipher per key and do not copy it after first use; copies would each get a fresh budget.
 //   - High-Throughput & Stateless Environments: Use XChaCha20-Poly1305 (NewXChaCha20Poly1305Cipher).
 //     Its extended 192-bit nonce permits safe random nonce generation without birthday collisions,
 //     and its ARX construction guarantees constant-time execution on all CPU architectures without AES-NI.
@@ -18,12 +21,16 @@
 // 2. Stream and File Encryption:
 //   - ALWAYS use AESFileEncryptor (NewAESFileEncryptor) for files, blobs, and streams.
 //     It chunks data in 64 KiB blocks using the Rogaway STREAM construction (chunk-index
-//     and termination flag embedded into AAD), completely preventing chunk reordering,
-//     block insertion, replay, and truncation attacks.
+//     and termination flag embedded into AAD), preventing chunk reordering, block insertion,
+//     within-stream chunk replay, and truncation attacks. Whole-file substitution or rollback
+//     under one master key is only detectable when the caller binds context with
+//     EncryptStreamWithAAD/EncryptFileWithAAD; the format alone cannot tell two valid files apart.
 //   - The on-disk format is a single v1: a 50-byte authenticated header carrying a
 //     16-byte key ID (DeriveKeyID, overridable with SetKeyID) plus HKDF salt and base
 //     nonce; see FORMAT.md for the byte layout and known-answer vectors.
-//   - Atomic temp-file swapping and strict 0600 file permissions are enforced by default in EncryptFile/DecryptFile.
+//   - Atomic temp-file swapping and strict 0600 file permissions are enforced by EncryptFile/DecryptFile
+//     on POSIX systems. On Windows os.Chmod cannot express 0600: the temp file only clears the
+//     read-only bit and inherits the destination directory's ACL, so protect that directory.
 //   - DecryptStream writes plaintext incrementally chunk-by-chunk. If the stream fails authentication
 //     midway, dst retains partial plaintext. For files, always prefer DecryptFile for atomic rollback.
 //
@@ -113,13 +120,14 @@ func EncryptString(c Cipher, plaintext string) (string, error) {
 }
 
 // DecryptString decodes a base64-encoded ciphertext string and decrypts it with the cipher.
+// Invalid base64 and authentication failures are both reported as ErrInvalidCiphertext.
 func DecryptString(c Cipher, ciphertext string) (string, error) {
 	if c == nil {
 		return "", sentinelf(ErrInvalidParameter, "cipher cannot be nil")
 	}
 	cipherBytes, err := base64.StdEncoding.DecodeString(ciphertext)
 	if err != nil {
-		return "", wrapIf(err, "failed to decode base64 ciphertext")
+		return "", wrapSentinel(err, ErrInvalidCiphertext, "failed to decode base64 ciphertext")
 	}
 	plainBytes, err := c.Decrypt(cipherBytes)
 	if err != nil {
@@ -223,6 +231,11 @@ func decodeIfPureHex(s string) ([]byte, bool) {
 //
 // Detection of formatted passwords is safe because neither hex nor base64 output can
 // begin with '$'.
+//
+// A hasher that reports HashIsFormatted (such as the PHC password hashers) only
+// accepts the formatted form: raw hexadecimal or Base64 input is rejected with
+// ErrInvalidHashFormat before any digest is derived, so an accidental call cannot
+// trigger an expensive KDF just to discover the input can never match.
 func VerifyStringAuto(h Hasher, data, hash string) (bool, error) {
 	if h == nil {
 		return false, sentinelf(ErrInvalidParameter, "hasher cannot be nil")
@@ -237,7 +250,15 @@ func VerifyStringAuto(h Hasher, data, hash string) (bool, error) {
 		return h.Verify([]byte(data), []byte(trimmed))
 	}
 
-	// 2. Decode both candidate encodings. Only the candidate whose decoded length
+	// 2. A hasher that only produces self-describing hash strings (such as the PHC
+	// password hashers) cannot verify a raw digest. Reject those inputs here so
+	// the length-probe fallback below never derives an expensive digest (for
+	// example a full bcrypt/Argon2id computation) just to discover a mismatch.
+	if fh, ok := h.(FormattedHasher); ok && fh.HashIsFormatted() {
+		return false, sentinelf(ErrInvalidHashFormat, "hash must be a formatted hash string for this hasher")
+	}
+
+	// 3. Decode both candidate encodings. Only the candidate whose decoded length
 	// equals the hasher output length is verified; this avoids misclassifying a
 	// Base64 digest that happens to contain only hexadecimal characters.
 	hexBytes, hexOK := decodeIfPureHex(trimmed)
@@ -247,7 +268,7 @@ func VerifyStringAuto(h Hasher, data, hash string) (bool, error) {
 		return false, sentinelf(ErrInvalidHashFormat, "hash is neither valid hexadecimal nor valid base64")
 	}
 
-	// 3. Prefer the hasher's declared digest size: it avoids computing a digest
+	// 4. Prefer the hasher's declared digest size: it avoids computing a digest
 	// that is thrown away, which matters for expensive custom hashers.
 	if digestLen, ok := hasherDigestSize(h); ok {
 		if hexOK && len(hexBytes) == digestLen {
@@ -259,7 +280,7 @@ func VerifyStringAuto(h Hasher, data, hash string) (bool, error) {
 		return false, nil
 	}
 
-	// 4. Fallback for hashers that cannot report their output size: compute one
+	// 5. Fallback for hashers that cannot report their output size: compute one
 	// digest to learn the length. Built-in SHA-2/HMAC hashers implement
 	// DigestSizer, so this path only applies to custom implementations.
 	digest, err := h.Hash([]byte(data))

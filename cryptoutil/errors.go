@@ -5,12 +5,23 @@ import (
 	"fmt"
 )
 
-// Sentinel errors returned (wrapped) by cryptoutil. Every validation and
-// authentication failure in this package carries one of these sentinels, so
-// callers can classify failures with errors.Is instead of matching message text:
+// Sentinel errors returned (wrapped) by cryptoutil. Predictable, caller-relevant
+// failures are classified with these sentinels so callers can use errors.Is
+// instead of matching message text:
 //
 //	_, err := cryptoutil.NewAESFileEncryptor(key)
 //	if errors.Is(err, cryptoutil.ErrInvalidKeySize) { ... }
+//
+// Which failures carry which sentinel:
+//   - Authentication failures of the AEAD ciphers and of the encrypted file
+//     format (corrupted tag, wrong key, wrong AAD, truncated chunk, trailing
+//     data) wrap ErrInvalidCiphertext. Base64-decoding failures on decrypt
+//     helpers wrap it as well.
+//   - A signature that simply does not match is not an error: the Verify*
+//     functions return (false, nil).
+//   - I/O failures keep their underlying error chain (for example
+//     os.ErrNotExist), optionally annotated with context, so errors.Is on those
+//     sentinels still works.
 //
 // Messages keep the human-readable detail, so errors.Is and error text remain
 // useful at the same time.
@@ -27,8 +38,13 @@ var (
 	ErrEmptyKey = errors.New("cryptoutil: empty key")
 	// ErrInvalidHashFormat is returned when a hash string cannot be parsed.
 	ErrInvalidHashFormat = errors.New("cryptoutil: invalid hash format")
-	// ErrInvalidCiphertext is returned when a ciphertext, stream header, frame, or signature encoding is malformed.
+	// ErrInvalidCiphertext is returned when a ciphertext, nonce, or tag is malformed or
+	// fails authentication, when an encrypted stream header or frame is corrupt, truncated,
+	// or followed by trailing data, and when a base64-encoded ciphertext cannot be decoded.
 	ErrInvalidCiphertext = errors.New("cryptoutil: invalid ciphertext")
+	// ErrNonceExhausted is returned when AES-GCM has reached its per-key invocation
+	// budget (MaxGCMEncryptionsPerKey). Retire the key and continue with a fresh one.
+	ErrNonceExhausted = errors.New("cryptoutil: AES-GCM nonce budget exhausted")
 	// ErrUnsupportedFormat is returned when a container or stream uses an unknown format version.
 	ErrUnsupportedFormat = errors.New("cryptoutil: unsupported format")
 	// ErrKeyIDMismatch is returned when a stream's embedded key ID does not match the

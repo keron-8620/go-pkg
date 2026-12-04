@@ -45,21 +45,21 @@ func GenerateRSAKeyPair(bits int) (*rsa.PrivateKey, *rsa.PublicKey, error) {
 }
 
 // GenerateECDSAKeyPair generates an ECDSA key pair using the specified elliptic curve.
-// If curve is nil, elliptic.P256() is used by default. Only P-256, P-384, and P-521 are
-// accepted; P-224 and custom curves are rejected.
+// If curve is nil, elliptic.P256() is used by default. Only the standard-library
+// P-256, P-384, and P-521 curve instances are accepted (matched by identity); P-224,
+// custom curves, and wrappers that merely report a standard Params().Name are rejected,
+// consistent with the curve policy enforced by Sign and VerifySignature.
 func GenerateECDSAKeyPair(curve elliptic.Curve) (*ecdsa.PrivateKey, *ecdsa.PublicKey, error) {
 	if curve == nil {
 		curve = elliptic.P256()
 	}
 
-	params := curve.Params()
-	if params == nil {
-		return nil, nil, sentinelf(ErrInvalidParameter, "ECDSA curve has no parameters")
-	}
-	switch params.Name {
-	case elliptic.P256().Params().Name, elliptic.P384().Params().Name, elliptic.P521().Params().Name:
-	default:
-		return nil, nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported ECDSA curve %q: use P-256, P-384, or P-521", params.Name)
+	if !isSupportedECDSACurve(curve) {
+		name := "<nil>"
+		if params := curve.Params(); params != nil {
+			name = params.Name
+		}
+		return nil, nil, sentinelf(ErrUnsupportedAlgorithm, "unsupported ECDSA curve %q: use the standard-library P-256, P-384, or P-521 instances", name)
 	}
 
 	priv, err := ecdsa.GenerateKey(curve, rand.Reader)
@@ -126,10 +126,28 @@ func MarshalPrivateKeyPKCS8PEM(key crypto.PrivateKey) ([]byte, error) {
 
 // ParsePrivateKeyPEM parses a PEM-encoded private key.
 // It supports PKCS#8 ("PRIVATE KEY"), PKCS#1 ("RSA PRIVATE KEY"), and SEC1 ("EC PRIVATE KEY").
+// Legacy password-protected PEM (RFC 1423 "Proc-Type: 4,ENCRYPTED" / "DEK-Info") and PKCS#8
+// encrypted keys ("ENCRYPTED PRIVATE KEY") are rejected with ErrUnsupportedAlgorithm; decrypt
+// them before loading. This function never prompts for or accepts a passphrase.
 func ParsePrivateKeyPEM(pemBytes []byte) (crypto.PrivateKey, error) {
 	block, err := DecodePEM(pemBytes)
 	if err != nil {
 		return nil, err
+	}
+
+	encryptedPEM := false
+	for name, value := range block.Headers {
+		if strings.EqualFold(name, "DEK-Info") && value != "" {
+			encryptedPEM = true
+			break
+		}
+		if strings.EqualFold(name, "Proc-Type") && strings.Contains(strings.ToUpper(value), "ENCRYPTED") {
+			encryptedPEM = true
+			break
+		}
+	}
+	if encryptedPEM {
+		return nil, sentinelf(ErrUnsupportedAlgorithm, "encrypted PEM private keys are not supported: decrypt the key before loading")
 	}
 
 	switch block.Type {
@@ -218,16 +236,24 @@ func ParsePublicKeyPEM(pemBytes []byte) (crypto.PublicKey, error) {
 const maxKeyMaterialBytes = 1 << 20 // 1 MiB
 
 // ResolveKeyBytes resolves key material provided either as an inline PEM string or a file path on disk.
-// A value containing "-----BEGIN" is treated as inline PEM; anything else is treated as a path and read
-// from disk (at most maxKeyMaterialBytes). If the material is not PEM and not intended as a path, use
-// ParsePrivateKeyPEM/ParsePublicKeyPEM directly.
+// A value is treated as inline PEM only when encoding/pem can actually decode a block from it; a path
+// that happens to contain "-----BEGIN" is still read from disk when the file exists. A value that
+// contains "-----BEGIN" but cannot be decoded as PEM and does not name an existing file returns
+// ErrInvalidParameter instead of a misleading "file not found" error. Material without a PEM marker is
+// treated as a path and read from disk (at most maxKeyMaterialBytes). Use ParsePrivateKeyPEM or
+// ParsePublicKeyPEM directly when the input is known to be inline PEM.
 func ResolveKeyBytes(material string) ([]byte, error) {
 	trimmed := strings.TrimSpace(material)
 	if trimmed == "" {
 		return nil, sentinelf(ErrEmptyKey, "key material cannot be empty")
 	}
 	if strings.Contains(trimmed, "-----BEGIN") {
-		return []byte(trimmed), nil
+		if block, _ := pem.Decode([]byte(trimmed)); block != nil {
+			return []byte(trimmed), nil
+		}
+		if _, statErr := os.Stat(trimmed); statErr != nil {
+			return nil, sentinelf(ErrInvalidParameter, "key material contains %q but is not a valid PEM block, and does not name an existing file; pass inline PEM or a file path", "-----BEGIN")
+		}
 	}
 	return readKeyFile(trimmed)
 }
@@ -364,6 +390,23 @@ func rejectRSAOptions(opts *RSASignatureOptions) error {
 	return nil
 }
 
+// validateRSAOptions enforces that a non-nil options value pins an exact,
+// supported scheme. nil opts keeps the documented defaults (PSS for signing,
+// dual-scheme verification). An empty or misspelled Scheme is rejected instead
+// of silently defaulting, so a caller can never believe a scheme constraint was
+// applied when it was not.
+func validateRSAOptions(opts *RSASignatureOptions) error {
+	if opts == nil {
+		return nil
+	}
+	switch opts.Scheme {
+	case RSASchemePSS, RSASchemePKCS1v15:
+		return nil
+	default:
+		return sentinelf(ErrInvalidParameter, "invalid RSA signature scheme %q: use %q or %q", opts.Scheme, RSASchemePSS, RSASchemePKCS1v15)
+	}
+}
+
 // SignPKCS1v15 signs a pre-hashed digest using RSA PKCS#1 v1.5.
 // Weak hash selectors (MD5, SHA-1, RIPEMD-160) are rejected by ValidateSignatureHash;
 // use SHA-224 or stronger.
@@ -451,6 +494,9 @@ func VerifyPSS(pub *rsa.PublicKey, hash crypto.Hash, digest, sig []byte, opts *r
 }
 
 // SignECDSA signs a pre-hashed digest using ECDSA, returning an ASN.1 DER-encoded signature.
+// This low-level helper does not take a hash selector, so it accepts any non-empty digest and
+// lets crypto/ecdsa apply the curve's truncation rules (FIPS 186-4 §6.4). Use Sign for ECDSA
+// when you want the digest length to be enforced against the declared hash.
 func SignECDSA(priv *ecdsa.PrivateKey, digest []byte) ([]byte, error) {
 	if priv == nil {
 		return nil, sentinelf(ErrInvalidParameter, "ECDSA private key cannot be nil")
@@ -469,6 +515,8 @@ func SignECDSA(priv *ecdsa.PrivateKey, digest []byte) ([]byte, error) {
 }
 
 // VerifyECDSA verifies an ASN.1 DER-encoded ECDSA signature over a pre-hashed digest.
+// Like SignECDSA it has no hash selector, so any non-empty digest is accepted; use
+// VerifySignature to bind the digest length to a declared hash.
 func VerifyECDSA(pub *ecdsa.PublicKey, digest, sig []byte) (bool, error) {
 	if pub == nil {
 		return false, sentinelf(ErrInvalidParameter, "ECDSA public key cannot be nil")
@@ -516,13 +564,17 @@ const DefaultRSASaltLength = rsa.PSSSaltLengthEqualsHash
 
 // RSASignatureOptions configures RSA signature generation and verification.
 type RSASignatureOptions struct {
-	// Scheme specifies whether to use PSS or PKCS#1 v1.5. If empty, defaults to RSASchemePSS for signing.
+	// Scheme selects PSS or PKCS#1 v1.5. When opts is non-nil this field must be
+	// exactly RSASchemePSS or RSASchemePKCS1v15 for both signing and verification;
+	// an empty or unknown value is rejected with ErrInvalidParameter. Pass nil opts
+	// to get the defaults (PSS for signing, dual-scheme for verification).
 	Scheme RSAScheme
 	// SaltLength controls the PSS salt length when signing. The zero value means
 	// DefaultRSASaltLength (salt length equals hash length). A positive value selects an
 	// explicit salt length. rsa.PSSSaltLengthAuto (0) cannot be requested here because 0
 	// is reserved for the default; call rsa.SignPSS directly for automatic salt length.
 	// Verification uses rsa.PSSSaltLengthAuto unless SaltLength is non-zero.
+	// SaltLength is ignored by PKCS#1 v1.5 (which is deterministic).
 	SaltLength int
 }
 
@@ -537,7 +589,9 @@ func DefaultRSASignatureOptions() *RSASignatureOptions {
 // Sign is a high-level digital signature function supporting RSA (RSA-PSS by default, RFC 8017), ECDSA (ASN.1), Ed25519,
 // and any key implementing crypto.Signer (e.g. cloud KMS, Vault, or hardware HSM).
 // For RSA and ECDSA, digest should be the pre-computed hash. For Ed25519, digest represents the message content.
-// Optional RSASignatureOptions can be supplied to select RSASchemePKCS1v15 or custom PSS salt lengths.
+// Optional RSASignatureOptions select RSASchemePKCS1v15 or custom PSS salt lengths; when opts is non-nil
+// its Scheme must be exactly "PSS" or "PKCS1v15" (empty or unknown values are rejected), and nil opts
+// selects RSA-PSS with DefaultRSASaltLength. Options are rejected for ECDSA/Ed25519 keys.
 // The hash selector is validated with ValidateSignatureHash unless priv is Ed25519, which signs the
 // message directly and ignores the selector.
 func Sign(priv crypto.PrivateKey, hash crypto.Hash, digest []byte, opts *RSASignatureOptions) ([]byte, error) {
@@ -554,6 +608,9 @@ func Sign(priv crypto.PrivateKey, hash crypto.Hash, digest []byte, opts *RSASign
 
 	switch k := priv.(type) {
 	case *rsa.PrivateKey:
+		if err := validateRSAOptions(opts); err != nil {
+			return nil, err
+		}
 		if opts != nil && opts.Scheme == RSASchemePKCS1v15 {
 			return SignPKCS1v15(k, hash, digest)
 		}
@@ -581,6 +638,9 @@ func Sign(priv crypto.PrivateKey, hash crypto.Hash, digest []byte, opts *RSASign
 			switch rpub := pub.(type) {
 			case *rsa.PublicKey:
 				if err := ValidateRSAKeySize(rpub); err != nil {
+					return nil, err
+				}
+				if err := validateRSAOptions(opts); err != nil {
 					return nil, err
 				}
 				var signerOpts crypto.SignerOpts = hash
@@ -672,9 +732,10 @@ func SignMessage(priv crypto.PrivateKey, hash crypto.Hash, message []byte, opts 
 }
 
 // VerifySignature is a high-level digital signature verification function supporting RSA, ECDSA, and Ed25519.
-// For RSA, it performs dual-verification: RSA-PSS is attempted first with auto-detected salt length;
+// For RSA, nil opts performs dual-verification: RSA-PSS is attempted first with auto-detected salt length;
 // if PSS verification fails, it seamlessly falls back to PKCS#1 v1.5 verification.
-// Optional RSASignatureOptions can be supplied to enforce a specific scheme.
+// Non-nil opts must pin Scheme to exactly RSASchemePSS or RSASchemePKCS1v15; an empty or unknown
+// Scheme is rejected with ErrInvalidParameter instead of falling back.
 //
 // Security Notice: the implicit PSS→PKCS#1 v1.5 fallback accepts two signature schemes for the same
 // RSA key. New protocols should pass RSASignatureOptions{Scheme: RSASchemePSS} explicitly; only use the
@@ -705,8 +766,9 @@ func VerifySignature(pub crypto.PublicKey, hash crypto.Hash, digest, sig []byte,
 			default:
 				// An explicitly supplied options value must not silently fall back to
 				// dual verification: callers pass options to pin a scheme. Requiring a
-				// non-empty Scheme keeps &RSASignatureOptions{} from weakening policy.
-				return false, sentinelf(ErrInvalidParameter, "explicit RSA signature options require scheme %q or %q", RSASchemePSS, RSASchemePKCS1v15)
+				// non-empty, exactly matching Scheme keeps &RSASignatureOptions{} from
+				// weakening policy.
+				return false, validateRSAOptions(opts)
 			}
 		}
 		// Dual verification: attempt PSS first, fall back to PKCS#1 v1.5 only on a

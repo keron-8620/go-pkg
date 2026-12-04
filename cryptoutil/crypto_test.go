@@ -150,14 +150,15 @@ func TestKeyManager(t *testing.T) {
 	assert.Error(t, ValidateKeySize(make([]byte, 16), "unsupported-algo"))
 
 	// Custom params
-	kmCustom := NewKeyManagerWithParams(16, 16384, 8, 1, 32)
+	kmCustom, err := NewKeyManagerWithParams(16, 16384, 8, 1, 32)
+	require.NoError(t, err)
 	kCustom, sCustom, err := kmCustom.DeriveKeyWithNewSalt(password)
 	require.NoError(t, err)
 	assert.Len(t, kCustom, 32)
 	assert.Len(t, sCustom, 16)
 
-	// Zero wipes key memory
-	kmCustom.Zero(kCustom)
+	// ZeroBytes wipes key memory
+	ZeroBytes(kCustom)
 	for _, b := range kCustom {
 		assert.Equal(t, byte(0), b)
 	}
@@ -219,7 +220,8 @@ func TestScryptHasher(t *testing.T) {
 
 	// Legacy format (base64 of salt || hash)
 	legacySalt := []byte("1234567890123456")
-	kmLegacy := NewKeyManagerWithParams(16, 32768, 8, 1, 32)
+	kmLegacy, err := NewKeyManagerWithParams(16, 32768, 8, 1, 32)
+	require.NoError(t, err)
 	legacyDerived, err := kmLegacy.DeriveKey(password, legacySalt)
 	require.NoError(t, err)
 	legacyCombined := append(legacySalt, legacyDerived...)

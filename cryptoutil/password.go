@@ -94,6 +94,13 @@ func shuffleBytes(buf []byte) error {
 // requires higher cost values.
 const MaxBcryptCost = 14
 
+// MaxBcryptPasswordLength is bcrypt's fixed input limit: the algorithm only consumes the
+// first 72 bytes of a password, so longer inputs would be silently truncated and two
+// different passwords sharing a 72-byte prefix would verify interchangeably. Hash rejects
+// longer input with ErrInvalidParameter instead of truncating; Verify does the same, so a
+// caller never gets a misleading match for a truncated credential.
+const MaxBcryptPasswordLength = 72
+
 // BcryptHasher implements password hashing using bcrypt.
 //
 // Cost policy: hashes are generated with costs in [bcrypt.MinCost, MaxBcryptCost]
@@ -109,6 +116,12 @@ const MaxBcryptCost = 14
 type BcryptHasher struct {
 	cost    int
 	maxCost int
+
+	// legacyTruncate enables the historical bcrypt behavior of truncating input at
+	// MaxBcryptPasswordLength bytes. It exists only for verifying legacy stores
+	// that already contain hashes of truncated passwords; never use it for new
+	// passwords. See NewBcryptHasherWithLegacyTruncation.
+	legacyTruncate bool
 }
 
 // NewBcryptHasher creates a BcryptHasher instance with the specified cost (defaults to bcrypt.DefaultCost if 0).
@@ -118,6 +131,22 @@ func NewBcryptHasher(cost int) *BcryptHasher {
 		cost = bcrypt.DefaultCost
 	}
 	return &BcryptHasher{cost: cost, maxCost: MaxBcryptCost}
+}
+
+// NewBcryptHasherWithLegacyTruncation creates a BcryptHasher that truncates input
+// longer than MaxBcryptPasswordLength bytes, matching bcrypt's historical silent
+// truncation. Use it only to keep verifying a legacy password store whose hashes
+// were produced from truncated passwords (re-hash on successful login with
+// NewBcryptHasher and migrate users to full-length passwords). New passwords must
+// use NewBcryptHasher, which rejects over-length input with ErrInvalidParameter.
+//
+// cost defaults to bcrypt.DefaultCost when 0 and must be within
+// [bcrypt.MinCost, MaxBcryptCost]; verification accepts hashes up to MaxBcryptCost.
+func NewBcryptHasherWithLegacyTruncation(cost int) *BcryptHasher {
+	if cost == 0 {
+		cost = bcrypt.DefaultCost
+	}
+	return &BcryptHasher{cost: cost, maxCost: MaxBcryptCost, legacyTruncate: true}
 }
 
 // NewBcryptHasherWithMaxCost creates a BcryptHasher that hashes with cost and accepts
@@ -147,10 +176,29 @@ func NewBcryptHasherWithMaxCost(cost, maxCost int) (*BcryptHasher, error) {
 	return &BcryptHasher{cost: cost, maxCost: maxCost}, nil
 }
 
+// preparePassword applies the bcrypt length policy: reject over-length input by
+// default, or truncate it when the hasher was created for legacy compatibility.
+func (h *BcryptHasher) preparePassword(data []byte) ([]byte, error) {
+	if len(data) <= MaxBcryptPasswordLength {
+		return data, nil
+	}
+	if h.legacyTruncate {
+		return data[:MaxBcryptPasswordLength], nil
+	}
+	return nil, sentinelf(ErrInvalidParameter, "password length %d exceeds bcrypt limit of %d bytes", len(data), MaxBcryptPasswordLength)
+}
+
 // Hash hashes the input byte slice using bcrypt.
+// Input longer than MaxBcryptPasswordLength bytes is rejected with ErrInvalidParameter
+// rather than silently truncated. A hasher created by
+// NewBcryptHasherWithLegacyTruncation truncates at the limit instead.
 func (h *BcryptHasher) Hash(data []byte) ([]byte, error) {
 	if h == nil {
 		return nil, errors.New("nil BcryptHasher")
+	}
+	data, err := h.preparePassword(data)
+	if err != nil {
+		return nil, err
 	}
 	limit := h.maxCost
 	if limit == 0 {
@@ -169,9 +217,16 @@ func (h *BcryptHasher) Hash(data []byte) ([]byte, error) {
 // Verify checks whether data matches the bcrypt hash.
 // The cost encoded in the hash is validated against MaxBcryptCost before any key
 // expansion is performed; an over-priced hash is rejected with ErrInvalidParameter.
+// Passwords longer than MaxBcryptPasswordLength are rejected rather than truncated,
+// except on a hasher created by NewBcryptHasherWithLegacyTruncation, which truncates
+// to keep verifying legacy hashes.
 func (h *BcryptHasher) Verify(data, hash []byte) (bool, error) {
 	if h == nil {
 		return false, errors.New("nil BcryptHasher")
+	}
+	data, err := h.preparePassword(data)
+	if err != nil {
+		return false, err
 	}
 	cost, err := bcrypt.Cost(hash)
 	if err != nil {
