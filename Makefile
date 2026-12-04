@@ -4,7 +4,7 @@ GOLANGCI_LINT_CACHE ?= $(CURDIR)/.cache/golangci-lint
 
 # 每个含 go.mod 的目录都是独立模块（含 errorx/internal/gormcontract 这类
 # 多层嵌套模块）；用 find 递归发现，避免通配符的目录深度上限。
-MODULE_DIRS := $(sort $(patsubst %/go.mod,%,$(shell find . -name go.mod -not -path './.git/*')))
+MODULE_DIRS := $(sort $(patsubst %/go.mod,%,$(shell find . -name go.mod -not -path './.git/*' -not -path './.cache/*' -not -path './.tools/*')))
 
 .PHONY: tools lint vuln test check
 
@@ -34,4 +34,6 @@ test:
 		( cd $$m && GOWORK=off $(GO) test -race -count=1 ./... ); \
 	done
 
-check: lint vuln test
+# check 先安装 .tools/bin 中的固定版本工具：全新 clone 直接 make check
+# 不应因缺少 golangci-lint/govulncheck 而失败。
+check: tools lint vuln test

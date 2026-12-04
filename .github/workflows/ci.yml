@@ -9,6 +9,9 @@ on:
       - "errorx/**"
       - "fileutils/**"
       - "serializer/**"
+      - "Makefile"
+      - ".golangci.yml"
+      - "LICENSE"
       - ".github/workflows/ci.yml"
   pull_request:
     paths:
@@ -17,6 +20,9 @@ on:
       - "errorx/**"
       - "fileutils/**"
       - "serializer/**"
+      - "Makefile"
+      - ".golangci.yml"
+      - "LICENSE"
       - ".github/workflows/ci.yml"
 
 permissions:

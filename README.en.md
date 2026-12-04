@@ -10,7 +10,7 @@ A general-purpose Go library, organized as a multi-module repository with severa
 | `cryptoutil` | `github.com/keron-8620/go-pkg/cryptoutil` | Cryptography and security utilities: AES-GCM, XChaCha20-Poly1305, Argon2id, bcrypt, scrypt, HKDF, HMAC, SHA-256/512, RSA/ECDSA asymmetric encryption and signing, key generation, random password generation, streaming file encryption |
 | `errorx` | `github.com/keron-8620/go-pkg/errorx` | Structured business error codes and error handling: code ranges and HTTP status mapping, error wrapping with stack traces, database error mapping, web response rendering and panic recovery; see [errorx/README.md](errorx/README.md) |
 | `fileutils` | `github.com/keron-8620/go-pkg/fileutils` | File and directory utilities: copy, move, remove, mkdir, atomic writes, secure private-key I/O, path validation and recursive listing; see [fileutils/README.md](fileutils/README.md) |
-| `serializer` | `github.com/keron-8620/go-pkg/serializer` | JSON/YAML serialization and file I/O: functional options, atomic writes, size limits, cooperative cancellation, symlink and permission handling, unified Result; see [serializer/README.md](serializer/README.md) |
+| `serializer` | `github.com/keron-8620/go-pkg/serializer` | JSON/YAML serialization and file I/O: functional options, atomic writes, size limits, cooperative cancellation, symlink and permission handling; see [serializer/README.md](serializer/README.md) |
 
 ## Repository layout
 
@@ -28,20 +28,12 @@ go-pkg/
 
 ## Requirements
 
-- Go `1.24.0` or newer: `errorx` and `serializer` declare `go 1.24.0` (`errorx` benchmarks use `testing.B.Loop`, `serializer` uses 1.24 features such as `testing.B.Loop`); `cryptoutil` declares `go 1.26.0` (due to x/crypto); `archive` and `fileutils` declare `1.27.4`.
+- Go `1.24.0` or newer: `errorx` and `serializer` declare `go 1.24.0` (`errorx` benchmarks use `testing.B.Loop`, `serializer` uses 1.24 features such as `testing.B.Loop`); `cryptoutil` declares `go 1.26.0` (due to x/crypto); `archive` and `fileutils` declare `1.27.0`.
 - Static analysis tools must be built with Go 1.27: `golangci-lint` 2.15.0 and similar binaries built with older Go versions cannot load this repository (they fail with `package requires newer Go version`). Use a lint toolchain matching the Go version, or rely on `go vet`.
 
 ## Installation
 
-Every module declares its full import path `github.com/keron-8620/go-pkg/<module>`, so each can be installed on its own:
-
-```bash
-go get github.com/keron-8620/go-pkg/errorx@latest
-go get github.com/keron-8620/go-pkg/cryptoutil@latest
-go get github.com/keron-8620/go-pkg/archive@latest
-go get github.com/keron-8620/go-pkg/fileutils@latest
-go get github.com/keron-8620/go-pkg/serializer@latest
-```
+Every module declares its full import path `github.com/keron-8620/go-pkg/<module>`. Read [RELEASING.md](RELEASING.md) first: `archive`, `fileutils` and `serializer` have no tags yet, and the `errorx`/`cryptoutil` tags have not been pushed to the remote, so `go get ...@latest` cannot resolve these modules today. Until the first release, use a `replace` directive pointing at a local clone (or a `go.work` workspace).
 
 When working inside this repository you can build each module directly; to share code across modules, add them to a `go.work` workspace:
 
@@ -125,7 +117,7 @@ ctx := context.Background()
 err := fileutils.CopyFile(ctx, "src.bin", "dst.bin") // same-directory temp file + atomic rename
 err = fileutils.Move(ctx, "old.bin", "new.bin")      // falls back to copy + delete across filesystems
 err = fileutils.SafeRemoveAll(ctx, "tmp")            // supports context cancellation
-err = fileutils.MkdirAll(ctx, "data/cache", 0o755)   // create directories recursively
+err = fileutils.MkdirAll("data/cache", 0o755)         // create directories recursively
 ```
 
 Behavior and security constraints:
@@ -168,14 +160,14 @@ Behavior and security constraints:
 ```go
 import "github.com/keron-8620/go-pkg/serializer"
 
-result, err := serializer.WriteJSON("config.json", cfg,
+n, err := serializer.WriteJSON("config.json", cfg,
 	serializer.WithAtomic(true),
 	serializer.WithIndent(2),
 )
 if err != nil {
 	log.Fatal(err)
 }
-_ = result // {FilePath, Size, Duration, Success, Error}; never nil, even on failure
+_ = n // number of bytes written
 
 var loaded map[string]any
 if _, err := serializer.ReadJSON("config.json", &loaded, serializer.WithMaxFileSize(1<<20)); err != nil {
@@ -184,14 +176,14 @@ if _, err := serializer.ReadJSON("config.json", &loaded, serializer.WithMaxFileS
 	}
 }
 
-yamlBytes, _, err := serializer.MarshalYAML(map[string]any{"name": "demo"})
+yamlBytes, err := serializer.MarshalYAML(map[string]any{"name": "demo"})
 _ = yamlBytes
 _ = err
 ```
 
 Behavior and security constraints:
 
-- `WithAtomic(true)` uses a unique temp file in the target directory + `fsync` + `rename`, cleaning up on failure; concurrent writes to the same path cannot corrupt each other through a shared temp name, and overwriting preserves the existing mode (including setuid/setgid/sticky bits). The temp file stays `0600` until the write completes; rename creates a new inode: the owner and group change to the current process user/group, ACLs/xattrs are dropped, existing hard links still point at the old inode, and only parent-directory permission is needed, so even a read-only target can be replaced; atomic new files bypass umask.
+- `WithAtomic(true)` uses a unique temp file in the target directory + `fsync` + `rename`, cleaning up on failure; concurrent writes to the same path cannot corrupt each other through a shared temp name, and overwriting preserves the existing plain permission bits (setuid/setgid/sticky are dropped). The temp file stays `0600` until the write completes; rename creates a new inode: the owner and group change to the current process user/group, ACLs/xattrs are dropped, existing hard links still point at the old inode, and only parent-directory permission is needed, so even a read-only target can be replaced; atomic new files bypass umask.
 - Non-atomic writes (the default) encode fully in memory and check `WithMaxFileSize` before opening the destination. Existing targets are opened with `O_WRONLY` (no truncation); only a target known to be missing is created with `O_CREATE|O_EXCL`. The context and regular-file status are re-checked before writing, and the file is truncated to the actual length only after a successful write. Encoding failures or size overruns never truncate the original file, and cancellation before the first chunk leaves existing content untouched and removes an empty file created by this call. Cancellation or a write failure after writing starts truncates back to the bytes actually written on a best-effort basis to avoid stale trailing data; if that truncation itself fails, mixed old/new content may remain.
 - Reads and writes `Stat` first; reads then cap actual I/O with `io.LimitReader` to reduce TOCTOU. Empty or whitespace-only files return an error, and directories, FIFOs and device files are rejected with `ErrNonRegularFile`. On Unix reads and non-atomic writes open with `O_NONBLOCK` (atomic writes only create a temporary file), so a path replaced by a FIFO between `Stat` and `Open` cannot block, and the handle is re-checked after opening; non-Unix platforms still have a tiny replacement window. Missing files preserve the original `*fs.PathError` in the error chain.
 - Business errors are exposed as sentinels: `ErrEmptyFile`, `ErrEmptyData`, `ErrFileTooLarge`, `ErrInvalidPath`, `ErrInvalidReceiver`, `ErrNonRegularFile`, `ErrMultipleDocuments`, all matchable with `errors.Is`.
@@ -200,7 +192,13 @@ Behavior and security constraints:
 - `WithTimeout(0)` and `timeout<=0` in `Read/Write*WithTimeout` both mean no extra timeout; cancellation via `WithContext` is cooperative, checked at key boundaries and again after decoding, after truncating a non-atomic write and before closing it, and before the atomic rename. Over-deadline calls try to report a timeout, but expiry after a checkpoint (during rename/sync/close) can still succeed.
 - YAML files/inputs must be a single document: multiple non-empty data documents return `ErrMultipleDocuments`, while trailing empty documents are accepted; comments-only, `---`-only or `...`-only inputs return `ErrEmptyFile`/`ErrEmptyData`. The input is parsed into an AST once and the node is reused for decoding, avoiding a second parse. JSON decodes `null` into a map/slice as nil and succeeds, while YAML returns an error when decoding `null` into a mapping target; YAML anchor/alias expansion is not bounded by this package, so untrusted YAML must be size-limited by the caller.
 - Defaults: `FileMode=0644`, `DirMode=0755`, `Indent=0`, `Atomic=false`, `MaxFileSize=0`, `EscapeHTML=true`; `DefaultOptions()` returns a safely mutable copy that can be passed as a group with `WithOptions`, which normalizes zero `FileMode`/`DirMode` to the defaults and a nil `Context` to `context.Background()`.
-- `Result.Duration` is a nanosecond integer in JSON and a goccy-encoded readable string (for example `1ms`) in YAML.
+
+## Concurrency semantics
+
+- `errorx.Registry` guards configuration with an RWMutex and can create errors concurrently; configure it during startup (a single error creation may observe different configuration versions).
+- `serializer` atomic writes to the same path are last-`rename`-wins and always complete; non-atomic writes are not concurrency-safe, so callers must serialize them.
+- `archive` concurrent extractions into the same destination use unique staging directories, but the commit step replaces the destination, so callers should not extract into the same target concurrently.
+- `cryptoutil.AESFileEncryptor` file operations are safe for concurrent use (internal RWMutex); password hashers are stateless; an encryptor is unusable after `Zero`.
 
 ## Testing and quality checks
 
