@@ -39,9 +39,10 @@ type SerializerOptions struct {
 	// Atomic 为 true 时使用“同目录临时文件 + fsync + rename”写入，
 	// 避免目标文件出现半写状态，并保证并发写入同一路径时不会互相破坏。
 	//
-	// rename 会创建新的 inode：覆盖已有文件时（Unix）保留权限位（含
-	// setuid/setgid/sticky），但属主和组会变为当前进程用户/组，扩展属性
-	// 与 ACL 不会保留，已有硬链接会指向旧 inode。在 Unix 上写入只需要父
+	// rename 会创建新的 inode：覆盖已有文件时（Unix）只保留普通权限位
+	// （os.ModePerm），不保留 setuid/setgid/sticky；属主和组会变为当前
+	// 进程用户/组，扩展属性与 ACL 不会保留，已有硬链接会指向旧 inode。
+	// 在 Unix 上写入只需要父
 	// 目录权限，目标文件只读也能被替换；Windows 上 MoveFileEx 替换只读
 	// 目标会失败（错误链保留底层 *fs.PathError），需要调用方先清除只读
 	// 属性。依赖这些属性的调用方应在写入后自行恢复；原子写新文件会精确

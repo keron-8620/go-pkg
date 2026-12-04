@@ -31,7 +31,7 @@ import "github.com/keron-8620/go-pkg/serializer"
 | `WithMaxFileSize(int64)` | `0`（不限制） | 读写文件大小上限；读取用 `io.LimitReader` 防 TOCTOU，写入在打开目标前检查 |
 | `WithTimeout(time.Duration)` | `0`（不限制） | 派生带截止时间的 context；取消是协作式的；`0`/负数表示不设置超时 |
 | `WithContext(ctx)` | `context.Background()` | 协作式取消 |
-| `WithFileMode(os.FileMode)` | `0644` | 新建文件权限；Unix 原子写覆盖已有文件时保留原权限位（含特殊位） |
+| `WithFileMode(os.FileMode)` | `0644` | 新建文件权限（原子写精确应用、不受 umask 影响）；Unix 原子写覆盖已有文件时只保留普通权限位，不保留 setuid/setgid/sticky |
 | `WithDirMode(os.FileMode)` | `0755` | 创建父目录的权限 |
 | `WithIndent(int)` | `0` | JSON 缩进空格数，也用于 YAML；YAML 只支持空格，`0` 使用格式默认缩进 |
 | `WithIndentString(string)` | `""` | 自定义缩进字符串；JSON 支持 `"\t"` 等任意字符串，YAML 仅支持纯空格，否则返回 `ErrUnsupportedIndent` |
@@ -46,7 +46,7 @@ import "github.com/keron-8620/go-pkg/serializer"
 
 - 路径允许相对/绝对路径，仅拒绝空路径、纯空白和 NUL 字节。本包不提供沙箱或路径遍历防护，不可信路径需调用方自行校验。
 - 目标不存在时会自动创建父目录。父目录中的 `.`/`..` 只在不会改变内核解析结果时做词法归一化（避免为不存在的中间目录建目录）；`..` 之前含符号链接时保留原路径，由操作系统解析。
-- `WithAtomic(true)` 在 Unix 上覆盖已有文件时保留权限位（含 setuid/setgid/sticky）；临时文件写入完成前保持 `0600`，写入并 `chmod` 后才 `fsync`/`rename`。rename 会创建新 inode，属主和组会变为当前进程用户/组，ACL/xattr 不保留，已有硬链接仍指向旧 inode；Unix 上写入只需父目录权限，目标文件只读也能被替换；原子新文件不受 umask 影响。写入失败会清理临时文件。Windows 的 `MoveFileEx` 替换只读目标会失败，setuid/setgid/sticky 也没有对应语义；目录 `fsync` 为 no-op。
+- `WithAtomic(true)` 在 Unix 上覆盖已有文件时保留普通权限位（不保留 setuid/setgid/sticky）；临时文件写入完成前保持 `0600`，写入并 `chmod` 后才 `fsync`/`rename`。rename 会创建新 inode，属主和组会变为当前进程用户/组，ACL/xattr 不保留，已有硬链接仍指向旧 inode；Unix 上写入只需父目录权限，目标文件只读也能被替换；原子新文件不受 umask 影响。写入失败会清理临时文件。Windows 的 `MoveFileEx` 替换只读目标会失败，setuid/setgid/sticky 也没有对应语义；目录 `fsync` 为 no-op。Unix 上目录 `fsync` 返回 `EINVAL`（文件系统不支持）时忽略该错误，其余同步错误仍返回。
 - 非原子写入（默认）先完整编码到内存；目标已存在时以 `O_WRONLY` 打开（不截断），明确不存在时才以 `O_CREATE|O_EXCL` 创建。复查 context 并确认普通文件后写入，成功写完才截断到实际长度。首块写入前取消不会改动已有文件；若目标原本不存在，会尽力删除本次创建的空文件。开始写入后取消或失败时，会尽量截断到实际写入长度，避免旧尾部残留；若截断本身失败，仍可能留下新旧混合内容。编码失败或大小超限不会截断原文件。非原子写入不调用 `fsync`，成功返回不保证数据已落盘；对持久性敏感时应开启 `WithAtomic(true)`。
 - 目标是符号链接时，原子与非原子写入都跟随链接写入最终目标，链接本身保持不变；悬空链接返回错误。
 - 读取和写入都先 `Stat` 检查目录、普通文件和大小；读取再用 `io.LimitReader` 限制实际读取量。空文件或纯空白内容返回错误。目录、FIFO、设备文件返回 `ErrNonRegularFile`；目标不存在且路径以路径分隔符结尾时返回 `ErrInvalidPath`，不会先创建父目录再失败。Unix 下读取与非原子写都以 `O_NONBLOCK` 打开（原子写只创建临时文件），即使路径在 `Stat` 与 `Open` 之间被替换为 FIFO 也不会阻塞，打开后还会复核；非 Unix 平台仍存在极小的替换窗口。

@@ -455,9 +455,12 @@ func dotDotCrossesSymlink(path string) bool {
 // 独立模块，serializer 不能反向依赖 fileutils，因此实现是重复的；修改其中
 // 一处时请同步检查另一处，并分别运行各自的测试。
 //
-// 在 Unix 上覆盖已有文件时保留其权限位（含 setuid/setgid/sticky）；新文件
-// 使用 options.FileMode。rename 成功后尽力同步父目录，以降低断电后目录项
-// 丢失的概率（Windows 上为 no-op）。
+// 在 Unix 上覆盖已有文件时保留其普通权限位（os.ModePerm）；新文件使用
+// options.FileMode。覆盖已有文件时 setuid/setgid/sticky 不会保留：rename 生成
+// 的是新 inode，内容已完全替换，让特权位静默延续到新内容上没有合理语义
+// （fileutils 的 CopyFile 同样只保留普通权限位）。rename 成功后同步父目录；
+// 文件系统不支持目录 fsync（EINVAL）时视为成功，其余错误返回，避免把已提交
+// 的 rename 误报为失败（Windows 上目录同步为 no-op）。
 func writeFileAtomic(ctx context.Context, target string, data []byte, options SerializerOptions) (int64, error) {
 	if err := checkContext(ctx); err != nil {
 		return 0, err
@@ -474,7 +477,7 @@ func writeFileAtomic(ctx context.Context, target string, data []byte, options Se
 			return 0, fmt.Errorf("target is not a regular file, path=%s, mode=%s: %w",
 				target, info.Mode(), ErrNonRegularFile)
 		}
-		mode = info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+		mode = info.Mode() & os.ModePerm
 	case errors.Is(statErr, fs.ErrNotExist):
 		if hasTrailingSeparator(target) {
 			return 0, fmt.Errorf("target path ends with a separator, path=%s: %w",
@@ -515,7 +518,9 @@ func writeFileAtomic(ctx context.Context, target string, data []byte, options Se
 	}
 	committed = true
 
-	_ = syncDir(dir)
+	if err := syncDir(dir); err != nil {
+		return 0, fmt.Errorf("sync directory after rename, dir=%s: %w", dir, err)
+	}
 
 	return int64(len(data)), nil
 }

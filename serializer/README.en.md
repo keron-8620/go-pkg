@@ -36,7 +36,7 @@ message text.
 | `WithMaxYAMLExpansionBytes(int64)` | `8388608` (8 MiB) | Upper bound on cumulative scalar bytes produced by alias expansion, preventing a few aliases over a huge scalar from amplifying memory. Documents without aliases are unaffected. |
 | `WithTimeout(time.Duration)` | `0` (none) | Derives a context with a deadline. Cancellation is cooperative; `0`/negative means no extra timeout. |
 | `WithContext(ctx)` | `context.Background()` | Cooperative cancellation. |
-| `WithFileMode(os.FileMode)` | `0644` | Mode for new files. On Unix, atomic replacement of an existing file preserves its permission bits, including special bits. |
+| `WithFileMode(os.FileMode)` | `0644` | Mode for new files (applied exactly by atomic writes, ignoring umask). On Unix, atomic replacement of an existing file preserves only its plain permission bits; setuid/setgid/sticky are dropped. |
 | `WithDirMode(os.FileMode)` | `0755` | Mode for created parent directories. |
 | `WithIndent(int)` | `0` | Indent width for JSON, also used for YAML (spaces only). `0` keeps the format default. |
 | `WithIndentString(string)` | `""` | Custom indent string. JSON accepts `"\t"` and arbitrary strings; YAML only accepts spaces and returns `ErrUnsupportedIndent` otherwise. |
@@ -55,8 +55,8 @@ reusable across calls.
   Lexical `.`/`..` components are normalized only when that does not change how
   the OS resolves the path; a `..` preceded by a symlink is left untouched and
   resolved by the OS.
-- `WithAtomic(true)` on Unix preserves existing permission bits (including
-  setuid/setgid/sticky). The temp file stays `0600` until the write succeeds and
+- `WithAtomic(true)` on Unix preserves existing plain permission bits
+  (setuid/setgid/sticky are dropped). The temp file stays `0600` until the write succeeds and
   `chmod` runs, then it is `fsync`ed and renamed. Rename creates a new inode:
   owner/group become the current process user/group, ACLs/xattrs are not
   preserved, and existing hard links keep pointing at the old inode. On Unix the

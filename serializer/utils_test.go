@@ -387,7 +387,9 @@ func TestWriteFileAtomicPreservesMode(t *testing.T) {
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 }
 
-func TestWriteFileAtomicPreservesSpecialMode(t *testing.T) {
+// 内容被整体替换后，setuid/setgid/sticky 不应静默延续到新 inode：
+// 与 fileutils.CopyFile 的“仅保留普通权限位”语义保持一致。
+func TestWriteFileAtomicDropsSpecialMode(t *testing.T) {
 	skipOnWindows(t)
 
 	dir := t.TempDir()
@@ -399,7 +401,8 @@ func TestWriteFileAtomicPreservesSpecialMode(t *testing.T) {
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	require.NotZero(t, info.Mode()&os.ModeSetuid, "原子写应保留 setuid 位")
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	require.Zero(t, info.Mode()&os.ModeSetuid, "原子写不应保留 setuid 位")
 }
 
 func TestWriteFileAtomicCanceled(t *testing.T) {

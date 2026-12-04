@@ -44,20 +44,22 @@
 // # 原子写入
 //
 // WithAtomic(true) 使用目标目录内的唯一临时文件（os.CreateTemp）写入，
-// 依次执行 fsync、close、rename，并尽力同步父目录。它保证：
+// 依次执行 fsync、close、rename，并同步父目录（文件系统不支持目录 fsync
+// 时忽略 EINVAL，其余失败返回错误）。它保证：
 //   - 并发写同一路径不会因为共享临时文件名而互相破坏（最后一个 rename
 //     获胜，每次写入的内容都是完整的）；
 //   - 成功返回后目标文件内容完整；
-//   - 在 Unix 上覆盖已有文件时保留其权限位（含 setuid/setgid/sticky），
-//     新文件使用 FileMode。
+//   - 在 Unix 上覆盖已有文件时只保留其普通权限位（os.ModePerm）；新文件使用
+//     FileMode 且不受 umask 影响；覆盖时 setuid/setgid/sticky 不保留。
 //
 // 临时文件初始权限为 0600，写入完成、fsync 之前才 chmod 到目标权限，避免
-// 半写内容在写入期间被其他用户读取。rename 会创建新 inode：保留权限位
-// （含特殊位），但属主和组会变为当前进程用户/组，扩展属性与 ACL 不会保留，
+// 半写内容在写入期间被其他用户读取。rename 会创建新 inode：保留普通权限位，
+// 但属主和组会变为当前进程用户/组，扩展属性与 ACL 不会保留，
 // 已有硬链接仍指向旧 inode。在 Unix 上写入只需要父目录权限，目标文件只读
 // 也能被替换；Windows 的 MoveFileEx 替换只读目标会失败，且 setuid/setgid/
-// sticky 等 Unix 特殊位没有对应语义。原子写新文件精确应用 FileMode，不受
-// umask 影响；非原子写新文件仍受 umask 影响。
+// sticky 等 Unix 特殊位没有对应语义：覆盖已有文件时不保留；新建文件按
+// FileMode 精确应用（不受 umask 影响），调用方显式设置的特殊位会保留。
+// 非原子写新文件仍受 umask 影响。
 //
 // 非原子写入（默认）先完整编码到内存；目标已存在时以 O_WRONLY 打开
 // （不截断），明确不存在时才以 O_CREATE|O_EXCL 创建。打开后复查 context
