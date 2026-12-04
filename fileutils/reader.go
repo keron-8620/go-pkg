@@ -28,7 +28,7 @@ type fileExistsError struct {
 }
 
 func (e *fileExistsError) Error() string {
-	return fmt.Sprintf("文件已存在: %s", e.path)
+	return fmt.Sprintf("file already exists: %s", e.path)
 }
 
 func (e *fileExistsError) Unwrap() []error {
@@ -37,7 +37,10 @@ func (e *fileExistsError) Unwrap() []error {
 
 // WriteReaderToFile 将 reader 中的内容原子写入 filePath。
 //
-// fileMode 为 0 时使用默认权限 0644；overwrite=false 时通过硬链接实现
+// fileMode 为 0 时使用默认权限 0644；覆盖已存在的普通文件时取原权限位与
+// fileMode 权限位的交集：只可能收紧或保持不变，不会放宽，也允许调用方主动
+// 收紧。新建文件使用 fileMode。父目录以 0755 创建（与 EnsureParentDir 一致，
+// 实际权限受进程 umask 影响）。overwrite=false 时通过硬链接实现
 // “不存在才创建”的原子语义，不会覆盖并发写入的同名文件。目标已存在且是
 // 普通文件时，返回的错误同时满足 errors.Is(err, os.ErrExist) 与
 // errors.Is(err, ErrPathExist)；目标为目录时无论 overwrite 取值都返回
@@ -56,58 +59,70 @@ func WriteReaderToFile(
 		return err
 	}
 	if fileReader == nil {
-		return errors.New("fileReader 不能为空")
+		return errors.New("fileReader cannot be nil")
 	}
 	if strings.TrimSpace(filePath) == "" {
-		return errors.New("filePath 不能为空")
+		return errors.New("filePath cannot be empty")
 	}
-	if err := ValidatePath(ctx, filePath); err != nil {
-		return fmt.Errorf("路径校验失败: %w", err)
+	if err := ValidatePath(filePath); err != nil {
+		return fmt.Errorf("path validation failed: %w", err)
 	}
 	filePath = cleanPath(filePath)
+	requestedMode := fileMode
 	if fileMode == 0 {
 		fileMode = 0o644
 	}
+	targetMode := fileMode
 
 	info, statErr := os.Lstat(filePath)
 	switch {
 	case statErr == nil:
 		if info.IsDir() {
-			return fmt.Errorf("%w: 目标路径是目录，无法覆盖文件: %s", ErrPathExist, filePath)
+			return fmt.Errorf("%w: destination path is a directory, cannot overwrite file: %s", ErrPathExist, filePath)
 		}
 		if !overwrite {
 			return errFileExists(filePath)
 		}
+		// 覆盖已有普通文件时取原权限与请求权限的交集：不因默认值放宽，同时
+		// 允许显式传入更严格的 mode 主动收紧。符号链接不算普通文件，替换
+		// 链接后按新建文件处理，避免继承链接自身的 0777 权限。
+		if info.Mode().IsRegular() {
+			if requestedMode == 0 {
+				targetMode = info.Mode().Perm()
+			} else {
+				targetMode = info.Mode().Perm() & requestedMode.Perm()
+			}
+		}
 	case !errors.Is(statErr, os.ErrNotExist):
-		return fmt.Errorf("检查文件状态失败: %s: %w", filePath, statErr)
+		return fmt.Errorf("inspect file status: %s: %w", filePath, statErr)
 	}
 
 	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("创建目录失败: %s: %w", dir, err)
+	if err := EnsureParentDir(filePath); err != nil {
+		return fmt.Errorf("create directory: %s: %w", dir, err)
 	}
 
 	tempFile, err := os.CreateTemp(dir, "."+filepath.Base(filePath)+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("创建临时文件失败: %s: %w", dir, err)
+		return fmt.Errorf("create temporary file: %s: %w", dir, err)
 	}
 	tempPath := tempFile.Name()
 	defer func() { _ = os.Remove(tempPath) }()
 
 	if _, err := io.Copy(tempFile, ctxReader{ctx: ctx, r: fileReader}); err != nil {
 		_ = tempFile.Close()
-		return fmt.Errorf("复制数据到临时文件失败: %s: %w", tempPath, err)
+		return fmt.Errorf("copy data to temporary file: %s: %w", tempPath, err)
 	}
-	if err := tempFile.Chmod(fileMode); err != nil {
+	if err := tempFile.Chmod(targetMode); err != nil {
 		_ = tempFile.Close()
-		return fmt.Errorf("设置临时文件权限失败: %s: %w", tempPath, err)
+		return fmt.Errorf("set temporary file permissions: %s: %w", tempPath, err)
 	}
 	if err := tempFile.Sync(); err != nil {
 		_ = tempFile.Close()
-		return fmt.Errorf("同步临时文件失败: %s: %w", tempPath, err)
+		return fmt.Errorf("fsync temporary file: %s: %w", tempPath, err)
 	}
 	if err := tempFile.Close(); err != nil {
-		return fmt.Errorf("关闭临时文件失败: %s: %w", tempPath, err)
+		return fmt.Errorf("close temporary file: %s: %w", tempPath, err)
 	}
 
 	if overwrite {
@@ -121,7 +136,7 @@ func WriteReaderToFile(
 		if errors.Is(err, os.ErrExist) {
 			return errFileExists(filePath)
 		}
-		return fmt.Errorf("创建目标文件失败: %s: %w", filePath, err)
+		return fmt.Errorf("create destination file: %s: %w", filePath, err)
 	}
 	return nil
 }

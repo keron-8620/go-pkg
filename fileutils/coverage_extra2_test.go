@@ -27,10 +27,10 @@ func TestMoveErrorBranches(t *testing.T) {
 	require.Error(t, Move(ctx, file, ".."))
 	// 源路径不存在。
 	err := Move(ctx, filepath.Join(root, "missing"), filepath.Join(root, "dst"))
-	require.ErrorContains(t, err, "获取源路径信息失败")
+	require.ErrorContains(t, err, "stat source path")
 	// 目标路径的父级是普通文件，Lstat 返回 ENOTDIR。
 	err = Move(ctx, file, filepath.Join(file, "sub", "dst"))
-	require.ErrorContains(t, err, "检查目标路径失败")
+	require.ErrorContains(t, err, "inspect destination path")
 	// 目标目录拼接后与源相同：no-op。
 	require.NoError(t, Move(ctx, filepath.Join(dir, "file"), dir))
 
@@ -38,25 +38,24 @@ func TestMoveErrorBranches(t *testing.T) {
 	dangling := filepath.Join(root, "dangling")
 	require.NoError(t, os.Symlink(filepath.Join(root, "missing-dir"), dangling))
 	err = Move(ctx, file, filepath.Join(dangling, "dst"))
-	require.ErrorContains(t, err, "确保目标路径父目录存在失败")
+	require.ErrorContains(t, err, "ensure destination parent directory")
 }
 
 // TestMkdirErrorBranches 覆盖 Mkdir/MkdirAll 的父目录缺失、ENOTDIR 与悬空链接分支。
 func TestMkdirErrorBranches(t *testing.T) {
-	ctx := context.Background()
 	root := t.TempDir()
 	file := filepath.Join(root, "file")
 	writeFile(t, file, "x", 0o644)
 
 	// 父目录不存在：os.Mkdir 返回 ENOENT。
-	require.ErrorContains(t, Mkdir(ctx, filepath.Join(root, "missing", "child"), 0o755), "创建单个目录失败")
+	require.ErrorContains(t, Mkdir(filepath.Join(root, "missing", "child"), 0o755), "create directory")
 	// 最终路径位于普通文件之下：Lstat 返回 ENOTDIR。
-	require.ErrorContains(t, MkdirAll(ctx, filepath.Join(file, "sub"), 0o755), "检查路径失败")
+	require.ErrorContains(t, MkdirAll(filepath.Join(file, "sub"), 0o755), "inspect path")
 
 	// 父路径是悬空符号链接：Lstat 最终路径 ENOENT，os.MkdirAll 失败。
 	dangling := filepath.Join(root, "dangling")
 	require.NoError(t, os.Symlink(filepath.Join(root, "missing-dir"), dangling))
-	require.ErrorContains(t, MkdirAll(ctx, filepath.Join(dangling, "sub"), 0o755), "创建目录树失败")
+	require.ErrorContains(t, MkdirAll(filepath.Join(dangling, "sub"), 0o755), "create directory tree")
 }
 
 // TestWriteReaderErrorBranches 覆盖 WriteReaderToFile 的状态检查与临时文件创建错误。
@@ -67,15 +66,15 @@ func TestWriteReaderErrorBranches(t *testing.T) {
 	writeFile(t, file, "x", 0o644)
 
 	// 路径校验失败。
-	require.ErrorContains(t, WriteReaderToFile(ctx, strings.NewReader("data"), "..", 0o644, true), "路径校验失败")
+	require.ErrorContains(t, WriteReaderToFile(ctx, strings.NewReader("data"), "..", 0o644, true), "path validation failed")
 	// 父级是普通文件：Lstat 返回 ENOTDIR。
 	err := WriteReaderToFile(ctx, strings.NewReader("data"), filepath.Join(file, "sub", "out"), 0o644, true)
-	require.ErrorContains(t, err, "检查文件状态失败")
+	require.ErrorContains(t, err, "inspect file status")
 	// 父路径是悬空符号链接：MkdirAll 失败。
 	dangling := filepath.Join(root, "dangling")
 	require.NoError(t, os.Symlink(filepath.Join(root, "missing-dir"), dangling))
 	err = WriteReaderToFile(ctx, strings.NewReader("data"), filepath.Join(dangling, "out"), 0o644, true)
-	require.ErrorContains(t, err, "创建目录失败")
+	require.ErrorContains(t, err, "create directory")
 
 	// 目标目录只读：CreateTemp 失败。
 	if os.Geteuid() != 0 {
@@ -83,7 +82,7 @@ func TestWriteReaderErrorBranches(t *testing.T) {
 		require.NoError(t, os.Mkdir(readOnly, 0o555))
 		t.Cleanup(func() { _ = os.Chmod(readOnly, 0o755) })
 		err = WriteReaderToFile(ctx, strings.NewReader("data"), filepath.Join(readOnly, "out"), 0o644, true)
-		require.ErrorContains(t, err, "创建临时文件失败")
+		require.ErrorContains(t, err, "create temporary file")
 	}
 }
 
@@ -97,7 +96,7 @@ func TestCopyFileEnsureParentFailure(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(root, "missing-dir"), dangling))
 
 	err := CopyFile(ctx, src, filepath.Join(dangling, "dst"))
-	require.ErrorContains(t, err, "确保父目录存在失败")
+	require.ErrorContains(t, err, "ensure parent directory")
 }
 
 // TestCopySymlinkSameTargetNoop 覆盖 copySymlink 发现目标链接指向相同时的 no-op 分支。
@@ -111,7 +110,7 @@ func TestCopySymlinkSameTargetNoop(t *testing.T) {
 	require.NoError(t, os.Symlink("target", src))
 	require.NoError(t, os.Symlink("target", dst))
 
-	require.NoError(t, copySymlink(ctx, src, dst))
+	require.NoError(t, copySymlink(ctx, src, dst, CopyOptions{}))
 	got, err := os.Readlink(dst)
 	require.NoError(t, err)
 	require.Equal(t, "target", got)
@@ -128,7 +127,7 @@ func TestCopyDirDanglingParentFailure(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(root, "missing-dir"), dangling))
 
 	err := CopyDir(ctx, src, filepath.Join(dangling, "dst"), true)
-	require.ErrorContains(t, err, "创建目标目录失败")
+	require.ErrorContains(t, err, "create destination directory")
 }
 
 // TestExclusiveFallbackCopyError 覆盖 createExclusiveFromTemp 退化路径的复制错误。
@@ -150,7 +149,7 @@ func TestExclusiveFallbackCopyError(t *testing.T) {
 
 	// 临时路径是目录：硬链接失败后走退化路径，从目录复制数据报错。
 	err := createExclusiveFromTemp(ctx, tempDir, dst)
-	require.ErrorContains(t, err, "复制临时文件到目标失败")
+	require.ErrorContains(t, err, "copy temporary file to destination")
 	_, statErr := os.Lstat(dst)
 	require.ErrorIs(t, statErr, os.ErrNotExist)
 }
@@ -162,7 +161,7 @@ func TestWritePrivateKeyFileReplaceFailure(t *testing.T) {
 	require.NoError(t, os.Mkdir(target, 0o700))
 
 	err := WritePrivateKeyFile(target, []byte("key-data"))
-	require.ErrorContains(t, err, "替换私钥文件失败")
+	require.ErrorContains(t, err, "replace private key file")
 }
 
 // TestWritePrivateKeyFileCreateTempFailure 覆盖私钥目录只读导致临时文件创建失败。
@@ -176,7 +175,7 @@ func TestWritePrivateKeyFileCreateTempFailure(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(readOnly, 0o755) })
 
 	err := WritePrivateKeyFile(filepath.Join(readOnly, "id_ed25519"), []byte("key-data"))
-	require.ErrorContains(t, err, "创建临时私钥文件失败")
+	require.ErrorContains(t, err, "create temporary private key file")
 }
 
 // TestGetFileInfoAndListFileInfoErrors 覆盖 Lstat 的 ENOTDIR 错误分支。
@@ -187,21 +186,20 @@ func TestGetFileInfoAndListFileInfoErrors(t *testing.T) {
 	writeFile(t, file, "x", 0o644)
 	path := filepath.Join(file, "sub")
 
-	_, err := GetFileInfo(ctx, path)
-	require.ErrorContains(t, err, "获取路径信息失败")
+	_, err := GetFileInfo(path)
+	require.ErrorContains(t, err, "stat path")
 	_, err = ListFileInfo(ctx, path)
-	require.ErrorContains(t, err, "获取路径基础信息失败")
+	require.ErrorContains(t, err, "stat path")
 }
 
 // TestEnsureParentDirFailure 覆盖 EnsureParentDir 的 MkdirAll 失败分支。
 func TestEnsureParentDirFailure(t *testing.T) {
-	ctx := context.Background()
 	root := t.TempDir()
 	dangling := filepath.Join(root, "dangling")
 	require.NoError(t, os.Symlink(filepath.Join(root, "missing-dir"), dangling))
 
-	err := EnsureParentDir(ctx, filepath.Join(dangling, "out"))
-	require.ErrorContains(t, err, "创建父目录失败")
+	err := EnsureParentDir(filepath.Join(dangling, "out"))
+	require.ErrorContains(t, err, "create parent directory")
 }
 
 // TestSyncDirMissing 覆盖 syncDir 打开目录失败的保护分支。
@@ -213,12 +211,12 @@ func TestSyncDirMissing(t *testing.T) {
 func TestListFileInfoDepthLimitError(t *testing.T) {
 	root := t.TempDir()
 	path := root
-	for i := 0; i < maxListDepth; i++ {
+	for i := 0; i < maxTreeDepth; i++ {
 		path = filepath.Join(path, "d")
 		require.NoError(t, os.Mkdir(path, 0o755))
 	}
 	_, err := ListFileInfo(context.Background(), root)
-	require.ErrorContains(t, err, "目录层级超过上限")
+	require.ErrorContains(t, err, "directory depth limit exceeded")
 }
 
 // TestExclusiveExistingHardlinkError 覆盖硬链接发现目标已存在的错误分支。
@@ -236,14 +234,13 @@ func TestExclusiveExistingHardlinkError(t *testing.T) {
 
 // TestRemoveAndEmptyDirENOTDIR 覆盖 Lstat 非 ErrNotExist 的错误分支。
 func TestRemoveAndEmptyDirENOTDIR(t *testing.T) {
-	ctx := context.Background()
 	root := t.TempDir()
 	file := filepath.Join(root, "file")
 	writeFile(t, file, "x", 0o644)
 	path := filepath.Join(file, "sub")
 
-	require.ErrorContains(t, Remove(ctx, path), "检查路径状态失败")
-	require.ErrorContains(t, RemoveEmptyDir(ctx, path), "获取路径信息失败")
+	require.ErrorContains(t, Remove(path), "inspect path status")
+	require.ErrorContains(t, RemoveEmptyDir(path), "stat path")
 }
 
 // TestSyncNewFilesTargetENOTDIR 覆盖文件分支目标检查的 ENOTDIR 错误。
@@ -255,8 +252,8 @@ func TestSyncNewFilesTargetENOTDIR(t *testing.T) {
 	file := filepath.Join(root, "regular")
 	writeFile(t, file, "x", 0o644)
 
-	err := SyncNewFiles(ctx, src, filepath.Join(file, "sub"), true)
-	require.ErrorContains(t, err, "检查目标路径失败")
+	_, err := SyncNewFiles(ctx, src, filepath.Join(file, "sub"), true)
+	require.ErrorContains(t, err, "inspect destination path")
 }
 
 // TestCopyDirDestinationENOTDIR 覆盖目标 Lstat 返回 ENOTDIR 的分支。
@@ -269,7 +266,7 @@ func TestCopyDirDestinationENOTDIR(t *testing.T) {
 	writeFile(t, file, "x", 0o644)
 
 	err := CopyDir(ctx, src, filepath.Join(file, "sub"), true)
-	require.ErrorContains(t, err, "检查目标目录失败")
+	require.ErrorContains(t, err, "inspect destination directory")
 }
 
 // TestRemoveAllErrors 覆盖 RemoveAll 的取消与 Lstat ENOTDIR 分支。
@@ -280,7 +277,7 @@ func TestRemoveAllErrors(t *testing.T) {
 	writeFile(t, file, "x", 0o644)
 
 	require.ErrorIs(t, RemoveAll(canceledContext(t), root), context.Canceled)
-	require.ErrorContains(t, RemoveAll(ctx, filepath.Join(file, "sub")), "检查路径状态失败")
+	require.ErrorContains(t, RemoveAll(ctx, filepath.Join(file, "sub")), "inspect path status")
 }
 
 func skipIfRoot(t *testing.T) {
@@ -308,22 +305,22 @@ func TestUnreadableDirectoryBranches(t *testing.T) {
 	t.Run("CopyDir", func(t *testing.T) {
 		src := newUnreadableDir("copy-src")
 		err := CopyDir(ctx, src, filepath.Join(root, "copy-dst"), true)
-		require.ErrorContains(t, err, "读取源目录条目失败")
+		require.ErrorContains(t, err, "read source directory entries")
 	})
 	t.Run("SyncNewFiles", func(t *testing.T) {
 		src := newUnreadableDir("sync-src")
-		err := SyncNewFiles(ctx, src, filepath.Join(root, "sync-dst"), true)
-		require.ErrorContains(t, err, "读取源目录条目失败")
+		_, err := SyncNewFiles(ctx, src, filepath.Join(root, "sync-dst"), true)
+		require.ErrorContains(t, err, "read source directory entries")
 	})
 	t.Run("ListFileInfo", func(t *testing.T) {
 		dir := newUnreadableDir("list-src")
 		_, err := ListFileInfo(ctx, dir)
-		require.ErrorContains(t, err, "读取目录条目失败")
+		require.ErrorContains(t, err, "read directory entries")
 	})
 	t.Run("RemoveAll", func(t *testing.T) {
 		dir := newUnreadableDir("remove-src")
 		err := RemoveAll(ctx, dir)
-		require.ErrorContains(t, err, "读取目录条目失败")
+		require.ErrorContains(t, err, "read directory entries")
 	})
 }
 
@@ -337,7 +334,7 @@ func TestWritePrivateKeyFileSyncDirFailure(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 
 	err := WritePrivateKeyFile(filepath.Join(dir, "id_ed25519"), []byte("key-data"))
-	require.ErrorContains(t, err, "同步私钥目录失败")
+	require.ErrorContains(t, err, "fsync private key directory")
 }
 
 // TestWritePrivateKeyFileMkdirAllFailure 覆盖父目录不可创建的分支。
@@ -347,5 +344,5 @@ func TestWritePrivateKeyFileMkdirAllFailure(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(root, "missing-dir"), dangling))
 
 	err := WritePrivateKeyFile(filepath.Join(dangling, "sub", "id_ed25519"), []byte("key-data"))
-	require.ErrorContains(t, err, "创建私钥目录失败")
+	require.ErrorContains(t, err, "create private key directory")
 }

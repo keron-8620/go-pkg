@@ -11,30 +11,28 @@ import (
 )
 
 func TestValidatePath(t *testing.T) {
-	ctx := context.Background()
 
 	// 测试空路径
-	err := ValidatePath(ctx, "")
+	err := ValidatePath("")
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "路径不能为空")
+	assert.Contains(t, err.Error(), "path cannot be empty")
 
 	// 测试空白路径
-	err = ValidatePath(ctx, "   ")
+	err = ValidatePath("   ")
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "路径不能为空")
+	assert.Contains(t, err.Error(), "path cannot be empty")
 
 	// 测试安全路径
-	err = ValidatePath(ctx, "/tmp/test")
+	err = ValidatePath("/tmp/test")
 	assert.NoError(t, err)
 
 	// 测试包含..的路径（预期会失败，因为isPathSafe可能返回false）
-	err = ValidatePath(ctx, "./../test")
+	err = ValidatePath("./../test")
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "路径包含不安全的父目录引用")
+	assert.Contains(t, err.Error(), "path contains an unsafe parent reference")
 }
 
 func TestGetFileInfo(t *testing.T) {
-	ctx := context.Background()
 
 	// 创建临时文件用于测试
 	tempFile, err := os.CreateTemp("", "test")
@@ -44,13 +42,13 @@ func TestGetFileInfo(t *testing.T) {
 	_ = tempFile.Close()
 
 	// 测试获取存在文件的信息
-	info, err := GetFileInfo(ctx, tempFilePath)
+	info, err := GetFileInfo(tempFilePath)
 	assert.NoError(t, err)
 	assert.NotNil(t, info)
 	assert.False(t, info.IsDir())
 
 	// 测试获取不存在文件的信息
-	info, err = GetFileInfo(ctx, "/tmp/nonexistent_file")
+	info, err = GetFileInfo("/tmp/nonexistent_file")
 	assert.Error(t, err)
 	assert.Nil(t, info)
 }
@@ -91,11 +89,11 @@ func TestListFileInfo(t *testing.T) {
 func TestListFileInfoDepthLimit(t *testing.T) {
 	root := t.TempDir()
 	cur := root
-	for i := 0; i < maxListDepth; i++ {
+	for i := 0; i < maxTreeDepth; i++ {
 		cur = filepath.Join(cur, "d")
 		require.NoError(t, os.Mkdir(cur, 0o755))
 	}
 	_, err := ListFileInfo(context.Background(), root)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "目录层级超过上限")
+	assert.Contains(t, err.Error(), "directory depth limit exceeded")
 }

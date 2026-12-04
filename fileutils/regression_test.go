@@ -14,7 +14,6 @@ import (
 )
 
 func TestValidatePathAcceptsNormalizedForms(t *testing.T) {
-	ctx := context.Background()
 	valid := []string{
 		"/tmp/dir/",
 		"./rel/file",
@@ -24,33 +23,18 @@ func TestValidatePathAcceptsNormalizedForms(t *testing.T) {
 		"a/../b",              // 规范化后为 b
 	}
 	for _, p := range valid {
-		require.NoError(t, ValidatePath(ctx, p), "path %q should be valid", p)
+		require.NoError(t, ValidatePath(p), "path %q should be valid", p)
 	}
 	for _, p := range []string{
 		"../escape",
 		"a/../../b",
 		"..",
 	} {
-		require.Error(t, ValidatePath(ctx, p), "path %q should be rejected", p)
+		require.Error(t, ValidatePath(p), "path %q should be rejected", p)
 	}
 
 	// 绝对路径中的 ".." 不会越过根目录，规范化后仍是合法绝对路径。
-	require.NoError(t, ValidatePath(ctx, "/tmp/../../escape"))
-}
-
-func TestValidateAndGetFileInfoCanceledContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	err := ValidatePath(ctx, "/tmp/x")
-	require.Error(t, err)
-	require.True(t, errors.Is(err, context.Canceled))
-
-	path := filepath.Join(t.TempDir(), "f")
-	require.NoError(t, os.WriteFile(path, []byte("x"), 0o600))
-	_, err = GetFileInfo(ctx, path)
-	require.Error(t, err)
-	require.True(t, errors.Is(err, context.Canceled))
+	require.NoError(t, ValidatePath("/tmp/../../escape"))
 }
 
 func TestCopyFileCreatesDeepParentAndPreservesMode(t *testing.T) {
@@ -199,7 +183,7 @@ func TestRemoveDanglingSymlink(t *testing.T) {
 	dir := t.TempDir()
 	link := filepath.Join(dir, "dangling")
 	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), link))
-	require.NoError(t, Remove(context.Background(), link))
+	require.NoError(t, Remove(link))
 	_, err := os.Lstat(link)
 	assert.True(t, os.IsNotExist(err))
 
@@ -234,7 +218,7 @@ func TestSafeRemoveAllRejectsSymlinkBypass(t *testing.T) {
 
 	err := SafeRemoveAll(context.Background(), filepath.Join(link, "passwd"))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "系统路径子目录")
+	assert.Contains(t, err.Error(), "subdirectory of a protected system path")
 	_, statErr := os.Stat("/etc/passwd")
 	require.NoError(t, statErr)
 }
@@ -251,7 +235,7 @@ func TestSafeRemoveAllRejectsCurrentWorkingDirectoryParent(t *testing.T) {
 
 	err = SafeRemoveAll(context.Background(), dir)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "当前工作目录")
+	assert.Contains(t, err.Error(), "current working directory")
 	_, statErr := os.Stat(dir)
 	require.NoError(t, statErr)
 }

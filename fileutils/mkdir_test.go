@@ -1,7 +1,6 @@
 package fileutils
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,14 +10,13 @@ import (
 )
 
 func TestMkdir(t *testing.T) {
-	ctx := context.Background()
 
 	tempDir, err := os.MkdirTemp("", "test")
 	require.NoError(t, err)
 	defer func() { _ = os.RemoveAll(tempDir) }()
 
 	newDir := filepath.Join(tempDir, "newdir")
-	err = Mkdir(ctx, newDir, 0o755)
+	err = Mkdir(newDir, 0o755)
 	assert.NoError(t, err)
 
 	exists, err := pathExists(newDir)
@@ -26,7 +24,7 @@ func TestMkdir(t *testing.T) {
 	assert.True(t, exists)
 
 	// 已存在目录重复创建应成功。
-	err = Mkdir(ctx, newDir, 0o755)
+	err = Mkdir(newDir, 0o755)
 	assert.NoError(t, err)
 
 	// 路径存在但不是目录。
@@ -35,57 +33,44 @@ func TestMkdir(t *testing.T) {
 	filePath := tempFile.Name()
 	_ = tempFile.Close()
 
-	err = Mkdir(ctx, filePath, 0o755)
+	err = Mkdir(filePath, 0o755)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "路径已存在但不是目录")
+	assert.Contains(t, err.Error(), "path exists but is not a directory")
 	assert.ErrorIs(t, err, ErrPathExist)
-
-	// 取消上下文。
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	assert.ErrorIs(t, Mkdir(canceled, filepath.Join(tempDir, "x"), 0o755), context.Canceled)
 }
 
 func TestMkdirAll(t *testing.T) {
-	ctx := context.Background()
 
 	tempDir, err := os.MkdirTemp("", "test")
 	require.NoError(t, err)
 	defer func() { _ = os.RemoveAll(tempDir) }()
 
 	deepDir := filepath.Join(tempDir, "a", "b", "c")
-	err = MkdirAll(ctx, deepDir, 0o755)
+	err = MkdirAll(deepDir, 0o755)
 	assert.NoError(t, err)
 
 	exists, err := pathExists(deepDir)
 	assert.NoError(t, err)
 	assert.True(t, exists)
 
-	err = MkdirAll(ctx, deepDir, 0o755)
+	err = MkdirAll(deepDir, 0o755)
 	assert.NoError(t, err)
 
 	// 路径存在但不是目录。
 	filePath := filepath.Join(tempDir, "plain-file")
 	require.NoError(t, os.WriteFile(filePath, []byte("x"), 0o600))
-	err = MkdirAll(ctx, filePath, 0o755)
+	err = MkdirAll(filePath, 0o755)
 	assert.ErrorIs(t, err, ErrPathExist)
-	assert.Contains(t, err.Error(), "路径已存在但不是目录")
-
-	// 取消上下文。
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	assert.ErrorIs(t, MkdirAll(canceled, filepath.Join(tempDir, "y"), 0o755), context.Canceled)
+	assert.Contains(t, err.Error(), "path exists but is not a directory")
 }
 
 func TestEnsureParentDir(t *testing.T) {
-	ctx := context.Background()
-
 	tempDir, err := os.MkdirTemp("", "test")
 	require.NoError(t, err)
 	defer func() { _ = os.RemoveAll(tempDir) }()
 
 	testPath := filepath.Join(tempDir, "subdir", "file.txt")
-	err = EnsureParentDir(ctx, testPath)
+	err = EnsureParentDir(testPath)
 	assert.NoError(t, err)
 
 	subdirPath := filepath.Join(tempDir, "subdir")
@@ -99,25 +84,19 @@ func TestEnsureParentDir(t *testing.T) {
 	// 父目录权限固定 0755（仅受 umask 收紧，不会放宽）。
 	assert.Zero(t, info.Mode().Perm()&0o022, "父目录不应对 group/other 可写")
 
-	err = EnsureParentDir(ctx, testPath)
+	err = EnsureParentDir(testPath)
 	assert.NoError(t, err)
 
-	// 取消上下文。
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	err = EnsureParentDir(canceled, filepath.Join(tempDir, "z", "file.txt"))
-	assert.ErrorIs(t, err, context.Canceled)
 }
 
 func TestMkdirRejectsUnsafePath(t *testing.T) {
-	ctx := context.Background()
-	err := Mkdir(ctx, "../escape", 0o755)
+	err := Mkdir("../x", 0o755)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "父目录引用")
+	assert.Contains(t, err.Error(), "unsafe parent reference")
 
-	err = MkdirAll(ctx, "../escape/deep", 0o755)
+	err = MkdirAll("../x", 0o755)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "父目录引用")
+	assert.Contains(t, err.Error(), "unsafe parent reference")
 }
 
 func TestMkdirRejectsSymlinkToDirectory(t *testing.T) {
@@ -127,6 +106,6 @@ func TestMkdirRejectsSymlinkToDirectory(t *testing.T) {
 	link := filepath.Join(root, "link")
 	require.NoError(t, os.Symlink("target", link))
 
-	err := Mkdir(context.Background(), link, 0o755)
+	err := Mkdir(link, 0o755)
 	assert.ErrorIs(t, err, ErrPathExist)
 }

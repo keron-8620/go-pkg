@@ -56,7 +56,7 @@ func TestWriteReaderToFile(t *testing.T) {
 			fileMode:    0644,
 			overwrite:   false,
 			expectError: true,
-			errorMsg:    "文件已存在",
+			errorMsg:    "file already exists",
 			cancelCtx:   false,
 		},
 		{
@@ -84,7 +84,7 @@ func TestWriteReaderToFile(t *testing.T) {
 			fileMode:    0644,
 			overwrite:   false,
 			expectError: true,
-			errorMsg:    "fileReader 不能为空",
+			errorMsg:    "fileReader cannot be nil",
 			cancelCtx:   false,
 		},
 		{
@@ -94,7 +94,7 @@ func TestWriteReaderToFile(t *testing.T) {
 			fileMode:    0644,
 			overwrite:   false,
 			expectError: true,
-			errorMsg:    "filePath 不能为空",
+			errorMsg:    "filePath cannot be empty",
 			cancelCtx:   false,
 		},
 		{
@@ -104,7 +104,7 @@ func TestWriteReaderToFile(t *testing.T) {
 			fileMode:    0644,
 			overwrite:   false,
 			expectError: true,
-			errorMsg:    "filePath 不能为空",
+			errorMsg:    "filePath cannot be empty",
 			cancelCtx:   false,
 		},
 		{
@@ -134,12 +134,19 @@ func TestWriteReaderToFile(t *testing.T) {
 				if err := os.WriteFile(tc.filePath, []byte(initialContent), tc.fileMode); err != nil {
 					t.Fatalf("Failed to create initial file: %v", err)
 				}
+				// WriteFile 的 mode 受 umask 影响；显式 Chmod 保证前置条件确定。
+				if err := os.Chmod(tc.filePath, tc.fileMode); err != nil {
+					t.Fatalf("Failed to chmod initial file: %v", err)
+				}
 			}
 
-			if !tc.overwrite && tc.expectError && tc.errorMsg == "文件已存在" {
+			if !tc.overwrite && tc.expectError && tc.errorMsg == "file already exists" {
 				initialContent := "initial content"
 				if err := os.WriteFile(tc.filePath, []byte(initialContent), tc.fileMode); err != nil {
 					t.Fatalf("Failed to create initial file: %v", err)
+				}
+				if err := os.Chmod(tc.filePath, tc.fileMode); err != nil {
+					t.Fatalf("Failed to chmod initial file: %v", err)
 				}
 			}
 
@@ -197,7 +204,7 @@ func TestWriteReaderToFileNoOverwriteErrorChain(t *testing.T) {
 	// 错误必须同时可被 os.ErrExist 与包内哨兵识别，且消息包含真实路径。
 	assert.ErrorIs(t, err, os.ErrExist)
 	assert.ErrorIs(t, err, ErrPathExist)
-	assert.Contains(t, err.Error(), "文件已存在: "+target)
+	assert.Contains(t, err.Error(), "file already exists: "+target)
 
 	data, readErr := os.ReadFile(target)
 	require.NoError(t, readErr)

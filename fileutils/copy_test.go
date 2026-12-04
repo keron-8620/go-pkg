@@ -149,7 +149,7 @@ func TestCopyDirWithSymlink(t *testing.T) {
 	for name, wantTarget := range expectedLinks {
 		info, err := os.Lstat(filepath.Join(dstDir, name))
 		require.NoError(t, err)
-		require.NotZero(t, info.Mode()&os.ModeSymlink, "%s 应该是符号链接", name)
+		require.NotZero(t, info.Mode()&os.ModeSymlink, "%s 应该是symlink", name)
 
 		gotTarget, err := os.Readlink(filepath.Join(dstDir, name))
 		require.NoError(t, err)
@@ -186,7 +186,8 @@ func TestSyncNewFilesWithSymlink(t *testing.T) {
 	dstDir := filepath.Join(tempDir, "dst")
 	require.NoError(t, os.MkdirAll(dstDir, 0755))
 
-	require.NoError(t, SyncNewFiles(ctx, srcDir, dstDir, true))
+	_, err := SyncNewFiles(ctx, srcDir, dstDir, true)
+	require.NoError(t, err)
 
 	info, err := os.Lstat(filepath.Join(dstDir, "jre"))
 	require.NoError(t, err)
@@ -198,7 +199,8 @@ func TestSyncNewFilesWithSymlink(t *testing.T) {
 	// 目标已存在同名条目时跳过，不覆盖
 	require.NoError(t, os.Remove(filepath.Join(dstDir, "jre")))
 	require.NoError(t, os.WriteFile(filepath.Join(dstDir, "jre"), []byte("keep"), 0644))
-	require.NoError(t, SyncNewFiles(ctx, srcDir, dstDir, true))
+	_, err = SyncNewFiles(ctx, srcDir, dstDir, true)
+	require.NoError(t, err)
 
 	content, err := os.ReadFile(filepath.Join(dstDir, "jre"))
 	require.NoError(t, err)
@@ -228,7 +230,7 @@ func TestSyncNewFiles(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dstDir, "custom.txt"), []byte("dst-custom"), 0644))
 
 		// 执行同步（copyContents = true）
-		err := SyncNewFiles(ctx, srcDir, dstDir, true)
+		_, err := SyncNewFiles(ctx, srcDir, dstDir, true)
 		assert.NoError(t, err)
 
 		// 验证1: 已存在的文件不被覆盖
@@ -266,7 +268,7 @@ func TestSyncNewFiles(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("content-a"), 0644))
 
 		// dstDir 存在时，copyContents = false 会在 dstDir 下创建 src 子目录
-		err := SyncNewFiles(ctx, srcDir, dstDir, false)
+		_, err := SyncNewFiles(ctx, srcDir, dstDir, false)
 		assert.NoError(t, err)
 
 		expectedFile := filepath.Join(dstDir, "src", "a.txt")
@@ -283,7 +285,7 @@ func TestSyncNewFiles(t *testing.T) {
 
 		// 1. 目标不存在，复制成功
 		dstFile1 := filepath.Join(tempDir, "dst1.txt")
-		err := SyncNewFiles(ctx, srcFile, dstFile1, false)
+		_, err := SyncNewFiles(ctx, srcFile, dstFile1, false)
 		assert.NoError(t, err)
 		c1, err := os.ReadFile(dstFile1)
 		require.NoError(t, err)
@@ -292,7 +294,7 @@ func TestSyncNewFiles(t *testing.T) {
 		// 2. 目标已存在，跳过不覆盖
 		dstFile2 := filepath.Join(tempDir, "dst2.txt")
 		require.NoError(t, os.WriteFile(dstFile2, []byte("dst2-original"), 0644))
-		err = SyncNewFiles(ctx, srcFile, dstFile2, false)
+		_, err = SyncNewFiles(ctx, srcFile, dstFile2, false)
 		assert.NoError(t, err)
 		c2, err := os.ReadFile(dstFile2)
 		require.NoError(t, err)
@@ -301,7 +303,7 @@ func TestSyncNewFiles(t *testing.T) {
 		// 3. 目标为目录，文件不存在时拷贝入目录
 		subDir := filepath.Join(tempDir, "target_dir")
 		require.NoError(t, os.MkdirAll(subDir, 0755))
-		err = SyncNewFiles(ctx, srcFile, subDir, false)
+		_, err = SyncNewFiles(ctx, srcFile, subDir, false)
 		assert.NoError(t, err)
 		c3, err := os.ReadFile(filepath.Join(subDir, "file.txt"))
 		require.NoError(t, err)
@@ -313,7 +315,7 @@ func TestSyncNewFiles(t *testing.T) {
 		cancelCtx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		err := SyncNewFiles(cancelCtx, tempDir, filepath.Join(tempDir, "dst"), true)
+		_, err := SyncNewFiles(cancelCtx, tempDir, filepath.Join(tempDir, "dst"), true)
 		assert.Error(t, err)
 	})
 }
@@ -328,7 +330,7 @@ func TestCopyDirRejectsRootSymlink(t *testing.T) {
 
 	err := CopyDir(context.Background(), link, filepath.Join(root, "dst"), true)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "符号链接")
+	assert.Contains(t, err.Error(), "symlink")
 }
 
 func TestSyncNewFilesRejectsRootSymlink(t *testing.T) {
@@ -338,21 +340,21 @@ func TestSyncNewFilesRejectsRootSymlink(t *testing.T) {
 	link := filepath.Join(root, "link")
 	require.NoError(t, os.Symlink(realDir, link))
 
-	err := SyncNewFiles(context.Background(), link, filepath.Join(root, "dst"), true)
+	_, err := SyncNewFiles(context.Background(), link, filepath.Join(root, "dst"), true)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "符号链接")
+	assert.Contains(t, err.Error(), "symlink")
 }
 
 func TestCopyDirRejectsTooDeepTree(t *testing.T) {
 	src := t.TempDir()
 	cur := src
-	for i := 0; i <= maxCopyDepth+1; i++ {
+	for i := 0; i <= maxTreeDepth+1; i++ {
 		cur = filepath.Join(cur, "d")
 		require.NoError(t, os.Mkdir(cur, 0o755))
 	}
 	err := CopyDir(context.Background(), src, filepath.Join(t.TempDir(), "dst"), true)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "层级超过上限")
+	assert.Contains(t, err.Error(), "depth limit exceeded")
 }
 
 func TestCopyFileNoOverwrite(t *testing.T) {
@@ -379,7 +381,7 @@ func TestCopyDirRejectsFileOverDirectory(t *testing.T) {
 
 	err := CopyDir(context.Background(), src, dst, true)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "同名目录")
+	assert.Contains(t, err.Error(), "directory with the same name")
 	_, statErr := os.Stat(filepath.Join(dst, "f", "keep"))
 	require.NoError(t, statErr, "existing destination entries must be preserved on type conflict")
 	_, nestedErr := os.Stat(filepath.Join(dst, "f", "f"))
@@ -389,14 +391,14 @@ func TestCopyDirRejectsFileOverDirectory(t *testing.T) {
 func TestSyncNewFilesDepthLimit(t *testing.T) {
 	src := t.TempDir()
 	cur := src
-	for i := 0; i <= maxCopyDepth+1; i++ {
+	for i := 0; i <= maxTreeDepth+1; i++ {
 		cur = filepath.Join(cur, "d")
 		require.NoError(t, os.Mkdir(cur, 0o755))
 	}
 	dst := filepath.Join(t.TempDir(), "dst")
-	err := SyncNewFiles(context.Background(), src, dst, true)
+	_, err := SyncNewFiles(context.Background(), src, dst, true)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "层级超过上限")
+	assert.Contains(t, err.Error(), "depth limit exceeded")
 	_, statErr := os.Stat(dst)
 	assert.True(t, os.IsNotExist(statErr), "new destination must be cleaned when depth limit is hit")
 }

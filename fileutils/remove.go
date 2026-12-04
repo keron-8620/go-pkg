@@ -10,16 +10,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 )
 
 // Remove 删除文件或空目录。路径不存在 → 返回 nil；目录非空 → 返回错误。
 // 使用 Lstat，因此悬空符号链接也会被删除。
-func Remove(ctx context.Context, filePath string) error {
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if err := ValidatePath(ctx, filePath); err != nil {
-		return fmt.Errorf("路径校验失败: %w", err)
+func Remove(filePath string) error {
+	if err := ValidatePath(filePath); err != nil {
+		return fmt.Errorf("path validation failed: %w", err)
 	}
 	filePath = cleanPath(filePath)
 
@@ -27,10 +25,10 @@ func Remove(ctx context.Context, filePath string) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("检查路径状态失败, filepath=%s: %w", filePath, err)
+		return fmt.Errorf("inspect path status, filepath=%s: %w", filePath, err)
 	}
 	if err := os.Remove(filePath); err != nil {
-		return fmt.Errorf("删除文件/空目录失败, filepath=%s: %w", filePath, err)
+		return fmt.Errorf("remove file or empty directory, filepath=%s: %w", filePath, err)
 	}
 	return nil
 }
@@ -41,58 +39,61 @@ func RemoveAll(ctx context.Context, filePath string) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if err := ValidatePath(ctx, filePath); err != nil {
-		return fmt.Errorf("路径校验失败: %w", err)
+	if err := ValidatePath(filePath); err != nil {
+		return fmt.Errorf("path validation failed: %w", err)
 	}
 	cleaned := cleanPath(filePath)
 	abs, err := filepath.Abs(cleaned)
 	if err != nil {
-		return fmt.Errorf("解析绝对路径失败, filepath=%s: %w", cleaned, err)
+		return fmt.Errorf("resolve absolute path, filepath=%s: %w", cleaned, err)
 	}
 	if filepath.Dir(abs) == abs {
-		return fmt.Errorf("安全检查失败, 拒绝递归删除根目录, abs_path=%s", abs)
+		return fmt.Errorf("safety check failed, refusing to recursively remove the root directory, abs_path=%s", abs)
 	}
 	if cwd, cwdErr := os.Getwd(); cwdErr == nil && samePath(abs, cwd) {
-		return fmt.Errorf("安全检查失败, 拒绝递归删除当前工作目录, abs_path=%s", abs)
+		return fmt.Errorf("safety check failed, refusing to recursively remove the current working directory, abs_path=%s", abs)
 	}
 	if err := removeAll(ctx, cleaned); err != nil {
-		return fmt.Errorf("递归删除路径失败, filepath=%s: %w", cleaned, err)
+		return fmt.Errorf("recursively remove path, filepath=%s: %w", cleaned, err)
 	}
 	return nil
 }
 
 func removeAll(ctx context.Context, filePath string) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("上下文已取消: %w", err)
+		return fmt.Errorf("context error: %w", err)
 	}
 	info, err := os.Lstat(filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("检查路径状态失败, filepath=%s: %w", filePath, err)
+		return fmt.Errorf("inspect path status, filepath=%s: %w", filePath, err)
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		if err := os.Remove(filePath); err != nil {
-			return fmt.Errorf("删除路径失败, filepath=%s: %w", filePath, err)
+			return fmt.Errorf("remove path, filepath=%s: %w", filePath, err)
 		}
 		return nil
 	}
 
 	entries, err := os.ReadDir(filePath)
 	if err != nil {
-		return fmt.Errorf("读取目录条目失败, dirpath=%s: %w", filePath, err)
+		return fmt.Errorf("read directory entries, dirpath=%s: %w", filePath, err)
 	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("上下文已取消: %w", err)
+			return fmt.Errorf("context error: %w", err)
 		}
 		if err := removeAll(ctx, filepath.Join(filePath, entry.Name())); err != nil {
 			return err
 		}
 	}
 	if err := os.Remove(filePath); err != nil {
-		return fmt.Errorf("删除目录失败, dirpath=%s: %w", filePath, err)
+		return fmt.Errorf("remove directory, dirpath=%s: %w", filePath, err)
 	}
 	return nil
 }
@@ -100,21 +101,40 @@ func removeAll(ctx context.Context, filePath string) error {
 // SafeRemoveAll 安全删除路径（防止误删系统/关键目录）。
 //
 // 检查项:
-//  1. 拒绝卷根目录和系统核心路径及其子树；
+//  1. 拒绝卷根目录和系统核心路径及其子树；Linux 上通过 /proc/self/mountinfo
+//     识别挂载点，其他 Unix 平台只能识别内置保护列表；
 //  2. 拒绝删除当前工作目录或其父目录；
 //  3. 解析父目录中的符号链接后再做判断，避免通过 symlink 绕过保护；
 //  4. 路径本身是符号链接时只删除链接，不删除链接目标。
 func SafeRemoveAll(ctx context.Context, filePath string) error {
+	return SafeRemoveAllWithOptions(ctx, filePath, SafeRemoveOptions{})
+}
+
+// SafeRemoveOptions 控制 SafeRemoveAllWithOptions 的额外保护策略。
+type SafeRemoveOptions struct {
+	// AdditionalProtected 是调用方需要额外保护的路径；删除目标等于这些
+	// 路径或位于其内部时会被拒绝。相对路径按当前工作目录解析。
+	AdditionalProtected []string
+
+	// AllowSystemSubdirs 为 true 时，允许删除受保护系统目录的子项
+	// （例如 /home/user/tmp），但仍拒绝删除受保护目录本身。默认 false，
+	// 与 SafeRemoveAll 的保守行为一致。
+	AllowSystemSubdirs bool
+}
+
+// SafeRemoveAllWithOptions 与 SafeRemoveAll 相同，但允许追加保护路径或放宽
+// 系统目录子树的限制。安全语义仍是 best-effort。
+func SafeRemoveAllWithOptions(ctx context.Context, filePath string, opts SafeRemoveOptions) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if err := ValidatePath(ctx, filePath); err != nil {
-		return fmt.Errorf("路径校验失败: %w", err)
+	if err := ValidatePath(filePath); err != nil {
+		return fmt.Errorf("path validation failed: %w", err)
 	}
 
 	absPath, err := filepath.Abs(cleanPath(filePath))
 	if err != nil {
-		return fmt.Errorf("解析绝对路径失败, filepath=%s: %w", filePath, err)
+		return fmt.Errorf("resolve absolute path, filepath=%s: %w", filePath, err)
 	}
 
 	// 解析父目录中的符号链接；最终组件本身如果是链接，只删链接，因此不解析它。
@@ -123,29 +143,38 @@ func SafeRemoveAll(ctx context.Context, filePath string) error {
 	if resolvedParent, evalErr := filepath.EvalSymlinks(filepath.Dir(absPath)); evalErr == nil {
 		checkPath = filepath.Join(resolvedParent, filepath.Base(absPath))
 	}
-	if err := rejectUnsafeRemovePath(checkPath); err != nil {
+	if err := rejectUnsafeRemovePathForOpts(checkPath, runtime.GOOS, opts); err != nil {
 		return err
 	}
 
 	cwd, err := os.Getwd()
 	if err != nil {
-		return fmt.Errorf("获取当前工作目录失败: %w", err)
+		return fmt.Errorf("get current working directory: %w", err)
 	}
 	if resolvedCwd, evalErr := filepath.EvalSymlinks(cwd); evalErr == nil {
 		cwd = resolvedCwd
 	}
 	if samePath(checkPath, cwd) {
-		return fmt.Errorf("安全检查失败, 禁止删除当前工作目录, abs_path=%s, cwd=%s", checkPath, cwd)
+		return fmt.Errorf("safety check failed, refusing to remove the current working directory, abs_path=%s, cwd=%s: %w", checkPath, cwd, ErrProtectedPath)
 	}
 	if isPathWithin(checkPath, cwd) {
-		return fmt.Errorf("安全检查失败, 禁止删除当前工作目录的父目录, abs_path=%s, cwd=%s", checkPath, cwd)
+		return fmt.Errorf("safety check failed, refusing to remove a parent of the current working directory, abs_path=%s, cwd=%s: %w", checkPath, cwd, ErrProtectedPath)
 	}
 
-	if _, err := os.Lstat(checkPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	info, lstatErr := os.Lstat(checkPath)
+	if lstatErr != nil {
+		if errors.Is(lstatErr, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("检查路径状态失败, filepath=%s: %w", checkPath, err)
+		return fmt.Errorf("inspect path status, filepath=%s: %w", checkPath, lstatErr)
+	}
+	// 路径本身是符号链接时只删除链接，不应因链接目标恰好是挂载点而拒绝。
+	// 同时检查 path 自身及其后代：若删除目标包含挂载点，递归会先进入挂载
+	// 卷并清空其内容，最后才在挂载点本身得到 EBUSY，造成不可逆的数据丢失。
+	if info.Mode()&os.ModeSymlink == 0 {
+		if mountPoint, isMount := mountPointWithin(checkPath); isMount {
+			return fmt.Errorf("safety check failed, refusing to remove a directory containing a mount point, abs_path=%s, mount_point=%s: %w", checkPath, mountPoint, ErrProtectedPath)
+		}
 	}
 
 	return RemoveAll(ctx, checkPath)
@@ -153,26 +182,54 @@ func SafeRemoveAll(ctx context.Context, filePath string) error {
 
 // 注意：SafeRemoveAll 是“防止误删”的最佳努力（best-effort），不是抵御
 // 并发符号链接替换的安全边界。检查与删除之间仍存在 TOCTOU 窗口。
-func rejectUnsafeRemovePath(absPath string) error {
-	return rejectUnsafeRemovePathFor(absPath, runtime.GOOS)
+func rejectUnsafeRemovePathFor(absPath, goos string) error {
+	return rejectUnsafeRemovePathForOpts(absPath, goos, SafeRemoveOptions{})
 }
 
-func rejectUnsafeRemovePathFor(absPath, goos string) error {
+// resolveProtectedPath 尽量把调用方给出的保护路径解析为真实路径，规则与
+// SafeRemoveAllWithOptions 一致：解析父目录中的符号链接，不跟随最终组件。
+func resolveProtectedPath(p string) string {
+	abs, err := filepath.Abs(cleanPath(p))
+	if err != nil {
+		return p
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	if resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(resolvedParent, filepath.Base(abs))
+	}
+	return abs
+}
+
+func rejectUnsafeRemovePathForOpts(absPath, goos string, opts SafeRemoveOptions) error {
 	if filepath.Dir(absPath) == absPath {
-		return fmt.Errorf("安全检查失败, 禁止删除系统核心路径, abs_path=%s", absPath)
+		return fmt.Errorf("safety check failed, refusing to remove a protected system path, abs_path=%s: %w", absPath, ErrProtectedPath)
 	}
 
 	exact, trees := protectedPathsFor(goos)
 	compare := func(p string) string { return normalizeForCompareFor(p, goos) }
 	checked := compare(absPath)
+	for _, p := range opts.AdditionalProtected {
+		// 解析符号链接后再比较：保护 /tmp/alias 时，实际删除路径可能已经
+		// 被解析为 /tmp/real，字面比较会漏判。
+		cmp := compare(resolveProtectedPath(p))
+		if samePath(checked, cmp) || isPathWithin(cmp, checked) {
+			return fmt.Errorf("safety check failed, refusing to remove a protected path, abs_path=%s, protected=%s: %w", absPath, p, ErrProtectedPath)
+		}
+	}
 	for _, p := range exact {
 		if samePath(checked, compare(p)) {
-			return fmt.Errorf("安全检查失败, 禁止删除系统核心路径, abs_path=%s", absPath)
+			return fmt.Errorf("safety check failed, refusing to remove a protected system path, abs_path=%s: %w", absPath, ErrProtectedPath)
 		}
 	}
 	for _, p := range trees {
-		if samePath(checked, compare(p)) || isPathWithin(compare(p), checked) {
-			return fmt.Errorf("安全检查失败, 禁止删除系统路径子目录, abs_path=%s, unsafe_parent=%s", absPath, p)
+		cmp := compare(p)
+		if samePath(checked, cmp) {
+			return fmt.Errorf("safety check failed, refusing to remove a protected system path, abs_path=%s: %w", absPath, ErrProtectedPath)
+		}
+		if !opts.AllowSystemSubdirs && isPathWithin(cmp, checked) {
+			return fmt.Errorf("safety check failed, refusing to remove a subdirectory of a protected system path, abs_path=%s, unsafe_parent=%s (set AllowSystemSubdirs to permit): %w", absPath, p, ErrProtectedPath)
 		}
 	}
 	return nil
@@ -195,7 +252,7 @@ func protectedPathsFor(goos string) (exact, trees []string) {
 			"/private/var/cron", "/private/var/yp",
 		}
 		exact = []string{"/", "/var", "/private", "/private/var", "/tmp", "/private/tmp"}
-		return compactPaths(exact), compactPaths(darwinTrees)
+		return compactPaths(exact, goos), compactPaths(darwinTrees, goos)
 	default:
 		unixTrees := []string{
 			"/bin", "/boot", "/dev", "/etc", "/lib", "/lib64",
@@ -207,18 +264,18 @@ func protectedPathsFor(goos string) (exact, trees []string) {
 		unixExact := append([]string{
 			"/", "/media", "/mnt", "/tmp",
 		}, unixTrees...)
-		return compactPaths(unixExact), compactPaths(unixTrees)
+		return compactPaths(unixExact, goos), compactPaths(unixTrees, goos)
 	}
 }
 
-func compactPaths(paths []string) []string {
+func compactPaths(paths []string, goos string) []string {
 	seen := make(map[string]struct{}, len(paths))
 	out := make([]string, 0, len(paths))
 	for _, p := range paths {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
-		cleaned := normalizeForCompare(p)
+		cleaned := normalizeForCompareFor(p, goos)
 		if _, ok := seen[cleaned]; ok {
 			continue
 		}
@@ -229,12 +286,9 @@ func compactPaths(paths []string) []string {
 }
 
 // RemoveEmptyDir 仅删除空目录。路径不存在 → 返回 nil；非目录或非空 → 返回错误。
-func RemoveEmptyDir(ctx context.Context, filePath string) error {
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if err := ValidatePath(ctx, filePath); err != nil {
-		return fmt.Errorf("路径校验失败: %w", err)
+func RemoveEmptyDir(filePath string) error {
+	if err := ValidatePath(filePath); err != nil {
+		return fmt.Errorf("path validation failed: %w", err)
 	}
 	filePath = cleanPath(filePath)
 
@@ -243,20 +297,23 @@ func RemoveEmptyDir(ctx context.Context, filePath string) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("获取路径信息失败, filepath=%s: %w", filePath, err)
+		return fmt.Errorf("stat path, filepath=%s: %w", filePath, err)
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("路径不是目录，无法删除空目录, filepath=%s", filePath)
+		return fmt.Errorf("path is not a directory, cannot remove empty directory, filepath=%s: %w", filePath, ErrIsDirectory)
 	}
 	entries, err := os.ReadDir(filePath)
 	if err != nil {
-		return fmt.Errorf("读取目录条目失败, filepath=%s: %w", filePath, err)
+		return fmt.Errorf("read directory entries, filepath=%s: %w", filePath, err)
 	}
 	if len(entries) > 0 {
-		return fmt.Errorf("删除空目录失败（可能目录非空）, filepath=%s", filePath)
+		return fmt.Errorf("remove empty directory failed, filepath=%s: %w", filePath, ErrDirectoryNotEmpty)
 	}
 	if err := os.Remove(filePath); err != nil {
-		return fmt.Errorf("删除空目录失败（可能目录非空）, filepath=%s: %w", filePath, err)
+		if errors.Is(err, syscall.ENOTEMPTY) {
+			return newJoinedError(fmt.Sprintf("remove empty directory failed, filepath=%s", filePath), ErrDirectoryNotEmpty, err)
+		}
+		return fmt.Errorf("remove empty directory failed, filepath=%s: %w", filePath, err)
 	}
 	return nil
 }

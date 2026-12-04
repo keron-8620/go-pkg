@@ -20,55 +20,78 @@ import (
 // 退化路径会显式恢复临时文件的修改时间，避免同一个 API 在“支持硬链接”
 // 与“不支持硬链接”的文件系统上产生不同的元数据结果。
 func createExclusiveFromTemp(ctx context.Context, tempPath, dstPath string) error {
+	return createExclusiveFromTempOpts(ctx, tempPath, dstPath, CopyOptions{})
+}
+
+func createExclusiveFromTempOpts(
+	ctx context.Context,
+	tempPath, dstPath string,
+	opts CopyOptions,
+) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
 	if err := os.Link(tempPath, dstPath); err == nil {
+		if opts.NoSync {
+			return nil
+		}
 		return syncDir(filepath.Dir(dstPath))
 	} else if errors.Is(err, os.ErrExist) {
 		return errFileExists(dstPath)
 	}
 
+	info, err := os.Stat(tempPath)
+	if err != nil {
+		return fmt.Errorf("stat temporary file: %s: %w", tempPath, err)
+	}
+	// 回退路径需要读取临时文件；目标权限可能不含读位（例如 0200），
+	// 先临时补上 0600，打开后再恢复，保证原始权限最终落到目标。
+	perm := info.Mode().Perm()
+	if perm&0o400 == 0 {
+		if err := os.Chmod(tempPath, perm|0o600); err != nil {
+			return fmt.Errorf("loosen temporary file permissions: %s: %w", tempPath, err)
+		}
+		defer func() { _ = os.Chmod(tempPath, perm) }()
+	}
+
 	src, err := os.Open(tempPath) // #nosec G304 -- tempPath 由本包创建并传入
 	if err != nil {
-		return fmt.Errorf("打开临时文件失败: %s: %w", tempPath, err)
+		return fmt.Errorf("open temporary file: %s: %w", tempPath, err)
 	}
 	defer func() { _ = src.Close() }()
-
-	info, err := src.Stat()
-	if err != nil {
-		return fmt.Errorf("检查临时文件失败: %s: %w", tempPath, err)
-	}
 	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm()) // #nosec G304 -- dstPath 由调用方指定并已通过路径校验
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return errFileExists(dstPath)
 		}
-		return fmt.Errorf("创建目标文件失败: %s: %w", dstPath, err)
+		return fmt.Errorf("create destination file: %s: %w", dstPath, err)
 	}
 
 	_, copyErr := io.Copy(out, ctxReader{ctx: ctx, r: src})
-	if copyErr == nil {
+	if copyErr == nil && !opts.NoSync {
 		copyErr = out.Sync()
 	}
 	closeErr := out.Close()
 	if copyErr != nil {
 		_ = os.Remove(dstPath)
-		return fmt.Errorf("复制临时文件到目标失败: %s: %w", dstPath, copyErr)
+		return fmt.Errorf("copy temporary file to destination: %s: %w", dstPath, copyErr)
 	}
 	if closeErr != nil {
 		_ = os.Remove(dstPath)
-		return fmt.Errorf("关闭目标文件失败: %s: %w", dstPath, closeErr)
+		return fmt.Errorf("close destination file: %s: %w", dstPath, closeErr)
 	}
 	// O_EXCL 创建受 umask 影响，退化为 0600/0640 等更严格权限；显式恢复
 	// temp 的权限位，保证支持/不支持硬链接的文件系统上 mode 一致。
 	if err := os.Chmod(dstPath, info.Mode().Perm()); err != nil {
 		_ = os.Remove(dstPath)
-		return fmt.Errorf("恢复目标文件权限失败: %s: %w", dstPath, err)
+		return fmt.Errorf("restore destination file permissions: %s: %w", dstPath, err)
 	}
 	if err := os.Chtimes(dstPath, time.Now(), info.ModTime()); err != nil {
 		_ = os.Remove(dstPath)
-		return fmt.Errorf("恢复目标文件修改时间失败: %s: %w", dstPath, err)
+		return fmt.Errorf("restore destination file mtime: %s: %w", dstPath, err)
+	}
+	if opts.NoSync {
+		return nil
 	}
 	return syncDir(filepath.Dir(dstPath))
 }

@@ -22,7 +22,7 @@ func TestReadPrivateKeyFile(t *testing.T) {
 	require.NoError(t, os.Chmod(path, 0o644))
 	_, err = ReadPrivateKeyFile(path)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "权限过宽")
+	assert.Contains(t, err.Error(), "permissions too permissive")
 
 	require.NoError(t, os.Chmod(path, 0o400))
 	_, err = ReadPrivateKeyFile(path)
@@ -38,14 +38,14 @@ func TestReadPrivateKeyFileRejectsSymlink(t *testing.T) {
 
 	_, err := ReadPrivateKeyFile(link)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "符号链接")
+	assert.Contains(t, err.Error(), "symlink")
 }
 
 func TestReadPrivateKeyFileRejectsDirectory(t *testing.T) {
 	dir := t.TempDir()
 	_, err := ReadPrivateKeyFile(dir)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "普通文件")
+	assert.Contains(t, err.Error(), "regular file")
 }
 
 func TestWritePrivateKeyFile(t *testing.T) {
@@ -62,7 +62,7 @@ func TestWritePrivateKeyFile(t *testing.T) {
 func TestWritePrivateKeyFileEmptyData(t *testing.T) {
 	err := WritePrivateKeyFile(filepath.Join(t.TempDir(), "id_rsa"), nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "私钥内容不能为空")
+	assert.Contains(t, err.Error(), "private key content cannot be empty")
 }
 
 func TestWritePrivateKeyFileExistingDirNotTightened(t *testing.T) {
@@ -87,7 +87,7 @@ func TestWritePrivateKeyFileRejectsSymlinkDir(t *testing.T) {
 
 	err := WritePrivateKeyFile(filepath.Join(linkDir, "id_rsa"), []byte("secret"))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "符号链接")
+	assert.Contains(t, err.Error(), "symlink")
 	info, statErr := os.Stat(realDir)
 	require.NoError(t, statErr)
 	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm(),

@@ -20,7 +20,7 @@ func TestCopyFileRejectsFIFO(t *testing.T) {
 
 	err := CopyFile(context.Background(), fifo, filepath.Join(dir, "dst"))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "不是普通文件")
+	assert.Contains(t, err.Error(), "not a regular file")
 }
 
 func TestCopyDirRejectsFIFO(t *testing.T) {
@@ -31,7 +31,7 @@ func TestCopyDirRejectsFIFO(t *testing.T) {
 
 	err := CopyDir(context.Background(), src, filepath.Join(dir, "dst"), true)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "不支持的文件类型")
+	assert.Contains(t, err.Error(), "unsupported file type")
 }
 
 func TestCopyDirCleansNewDestinationOnFailure(t *testing.T) {
@@ -56,7 +56,7 @@ func TestSyncNewFilesCleansNewDestinationOnFailure(t *testing.T) {
 	require.NoError(t, syscall.Mkfifo(filepath.Join(src, "pipe"), 0o600))
 
 	dst := filepath.Join(dir, "dst")
-	err := SyncNewFiles(context.Background(), src, dst, true)
+	_, err := SyncNewFiles(context.Background(), src, dst, true)
 	require.Error(t, err)
 	_, statErr := os.Stat(dst)
 	require.True(t, os.IsNotExist(statErr), "newly created destination must be removed on failure")

@@ -10,8 +10,6 @@ import (
 	"time"
 )
 
-const maxListDepth = 64
-
 // FileInfo 文件/目录的结构化信息（JSON 友好）。
 type FileInfo struct {
 	Name      string      `json:"name"`
@@ -24,13 +22,14 @@ type FileInfo struct {
 }
 
 // ListFileInfo 递归获取路径的文件/目录信息。
-// 使用 Lstat，符号链接按链接本身报告且不递归跟随；递归深度上限为 64。
+// 使用 Lstat，符号链接按链接本身报告且不递归跟随；递归深度上限与复制
+// 路径一致（maxTreeDepth）。
 func ListFileInfo(ctx context.Context, filePath string) (*FileInfo, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if err := ValidatePath(ctx, filePath); err != nil {
-		return nil, fmt.Errorf("路径校验失败: %w", err)
+	if err := ValidatePath(filePath); err != nil {
+		return nil, fmt.Errorf("path validation failed: %w", err)
 	}
 	return listFileInfo(ctx, filePath, 0)
 }
@@ -39,13 +38,13 @@ func listFileInfo(ctx context.Context, filePath string, depth int) (*FileInfo, e
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if depth >= maxListDepth {
-		return nil, fmt.Errorf("目录层级超过上限 %d, filepath=%s", maxListDepth, filePath)
+	if depth >= maxTreeDepth {
+		return nil, fmt.Errorf("directory depth limit exceeded %d, filepath=%s", maxTreeDepth, filePath)
 	}
 
 	info, err := os.Lstat(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("获取路径基础信息失败, filepath=%s: %w", filePath, err)
+		return nil, fmt.Errorf("stat path, filepath=%s: %w", filePath, err)
 	}
 	node := &FileInfo{
 		Name:      info.Name(),
@@ -61,7 +60,7 @@ func listFileInfo(ctx context.Context, filePath string, depth int) (*FileInfo, e
 
 	entries, err := os.ReadDir(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("读取目录条目失败, dirpath=%s: %w", filePath, err)
+		return nil, fmt.Errorf("read directory entries, dirpath=%s: %w", filePath, err)
 	}
 	for _, entry := range entries {
 		if err := checkContext(ctx); err != nil {
@@ -70,7 +69,9 @@ func listFileInfo(ctx context.Context, filePath string, depth int) (*FileInfo, e
 		childPath := filepath.Join(filePath, entry.Name())
 		childNode, err := listFileInfo(ctx, childPath, depth+1)
 		if err != nil {
-			return nil, fmt.Errorf("处理子项失败, child_path=%s: %w", childPath, err)
+			// 只附加当前条目名，完整路径由最内层错误提供；逐层拼接完整
+			// 路径会让深层树的错误长度随深度平方增长。
+			return nil, fmt.Errorf("process child %q: %w", entry.Name(), err)
 		}
 		node.Children = append(node.Children, childNode)
 	}

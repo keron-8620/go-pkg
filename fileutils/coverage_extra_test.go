@@ -22,11 +22,11 @@ func TestMkdirAllRejectsSymlinks(t *testing.T) {
 
 	link := filepath.Join(root, "link")
 	require.NoError(t, os.Symlink("target", link))
-	assert.ErrorIs(t, MkdirAll(context.Background(), link, 0o755), ErrPathExist)
+	assert.ErrorIs(t, MkdirAll(link, 0o755), ErrPathExist)
 
 	dangling := filepath.Join(root, "dangling")
 	require.NoError(t, os.Symlink("missing", dangling))
-	assert.ErrorIs(t, MkdirAll(context.Background(), dangling, 0o755), ErrPathExist)
+	assert.ErrorIs(t, MkdirAll(dangling, 0o755), ErrPathExist)
 }
 
 func TestEnsureParentDirFollowsSymlinkedParent(t *testing.T) {
@@ -36,7 +36,7 @@ func TestEnsureParentDirFollowsSymlinkedParent(t *testing.T) {
 	link := filepath.Join(root, "link")
 	require.NoError(t, os.Symlink("real", link))
 
-	require.NoError(t, EnsureParentDir(context.Background(), filepath.Join(link, "file.txt")))
+	require.NoError(t, EnsureParentDir(filepath.Join(link, "file.txt")))
 	assert.NoFileExists(t, filepath.Join(realDir, "file.txt"))
 }
 
@@ -51,7 +51,7 @@ func TestCopyFileSameSymlinkPathIsNoop(t *testing.T) {
 
 	info, err := os.Lstat(link)
 	require.NoError(t, err)
-	assert.NotZero(t, info.Mode()&os.ModeSymlink, "自复制不应把符号链接替换成普通文件")
+	assert.NotZero(t, info.Mode()&os.ModeSymlink, "自复制不应把symlink替换成regular file")
 
 	data, err := os.ReadFile(target)
 	require.NoError(t, err)
@@ -95,13 +95,13 @@ func TestWriteReaderToFileTargetIsDirectory(t *testing.T) {
 	err := WriteReaderToFile(context.Background(), strings.NewReader("x"), dir, 0o600, true)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrPathExist)
-	assert.Contains(t, err.Error(), "目录")
+	assert.Contains(t, err.Error(), "is a directory")
 
 	err = WriteReaderToFile(context.Background(), strings.NewReader("x"), dir, 0o600, false)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrPathExist)
 	assert.NotErrorIs(t, err, os.ErrExist)
-	assert.Contains(t, err.Error(), "目标路径是目录")
+	assert.Contains(t, err.Error(), "destination path is a directory")
 	assert.NotContains(t, err.Error(), "\n")
 }
 
@@ -135,12 +135,12 @@ func TestEnsurePrivateKeyDirBranches(t *testing.T) {
 	file := filepath.Join(root, "file")
 	writeFile(t, file, "x", 0o600)
 	_, err = ensurePrivateKeyDir(file)
-	assert.ErrorContains(t, err, "不是目录")
+	assert.ErrorContains(t, err, "not a directory")
 
 	link := filepath.Join(root, "link")
 	require.NoError(t, os.Symlink(root, link))
 	_, err = ensurePrivateKeyDir(link)
-	assert.ErrorContains(t, err, "符号链接")
+	assert.ErrorContains(t, err, "symlink")
 
 	direct := filepath.Join(root, "direct")
 	created, err = ensurePrivateKeyDir(direct)
@@ -216,7 +216,7 @@ func TestCopyFileFollowsSourceSymlink(t *testing.T) {
 	assert.Equal(t, "content", string(data))
 	info, err := os.Lstat(dst)
 	require.NoError(t, err)
-	assert.Zero(t, info.Mode()&os.ModeSymlink, "复制源符号链接应写入普通文件")
+	assert.Zero(t, info.Mode()&os.ModeSymlink, "复制源symlink应写入regular file")
 }
 
 func TestCopySymlinkReplacesDifferentTarget(t *testing.T) {
@@ -226,7 +226,7 @@ func TestCopySymlinkReplacesDifferentTarget(t *testing.T) {
 	require.NoError(t, os.Symlink("one", src))
 	require.NoError(t, os.Symlink("two", dst))
 
-	require.NoError(t, copySymlink(context.Background(), src, dst))
+	require.NoError(t, copySymlink(context.Background(), src, dst, CopyOptions{}))
 	linkTarget, err := os.Readlink(dst)
 	require.NoError(t, err)
 	assert.Equal(t, "one", linkTarget)
@@ -234,13 +234,13 @@ func TestCopySymlinkReplacesDifferentTarget(t *testing.T) {
 
 func TestRemoveEmptyDirErrorBranches(t *testing.T) {
 	root := t.TempDir()
-	assert.NoError(t, RemoveEmptyDir(context.Background(), root))
+	assert.NoError(t, RemoveEmptyDir(root))
 
 	file := filepath.Join(t.TempDir(), "file")
 	writeFile(t, file, "x", 0o600)
-	assert.ErrorContains(t, RemoveEmptyDir(context.Background(), file), "不是目录")
+	assert.ErrorContains(t, RemoveEmptyDir(file), "not a directory")
 
 	nonEmpty := t.TempDir()
 	writeFile(t, filepath.Join(nonEmpty, "child"), "x", 0o600)
-	assert.Error(t, RemoveEmptyDir(context.Background(), nonEmpty))
+	assert.Error(t, RemoveEmptyDir(nonEmpty))
 }

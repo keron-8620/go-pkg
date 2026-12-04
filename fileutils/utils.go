@@ -13,17 +13,15 @@ import (
 	"strings"
 )
 
-// ErrPathExist 表示目标路径已存在但不是目录。
-var ErrPathExist = errors.New("路径已存在")
-
-// ErrDestinationInsideSource 表示目标路径位于源路径内部，继续操作会造成无限递归。
-var ErrDestinationInsideSource = errors.New("目标路径位于源路径内部")
+// maxTreeDepth 是目录树操作（复制、同步、列举）允许的最大递归深度。
+// 超深目录树通常意味着符号链接环或异常结构，统一上限可避免栈溢出。
+const maxTreeDepth = 100
 
 // checkContext 统一处理上下文取消，保留 context.Canceled /
 // context.DeadlineExceeded 的 errors.Is 语义。
 func checkContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("上下文已取消: %w", err)
+		return fmt.Errorf("context error: %w", err)
 	}
 	return nil
 }
@@ -33,19 +31,16 @@ func checkContext(ctx context.Context) error {
 // 本函数只拒绝真正的相对逃逸：清理路径后仍为 ".." 或以 "../" 开头。
 // 类似 "a/../b" 的路径会被规范化为 "b"，属于合法路径；
 // 绝对路径中的 ".." 不会越过根目录，同样允许。
-func ValidatePath(ctx context.Context, filePath string) error {
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
+func ValidatePath(filePath string) error {
 	if strings.TrimSpace(filePath) == "" {
-		return errors.New("路径不能为空")
+		return errors.New("path cannot be empty")
 	}
 	if strings.ContainsRune(filePath, '\x00') {
-		return errors.New("路径包含非法字符")
+		return errors.New("path contains a NUL byte")
 	}
 	cleaned := cleanPath(filePath)
 	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return errors.New("路径包含不安全的父目录引用")
+		return errors.New("path contains an unsafe parent reference")
 	}
 	return nil
 }
@@ -54,17 +49,17 @@ func ValidatePath(ctx context.Context, filePath string) error {
 //
 // 该行为与包内其他函数一致（例如复制、删除与安全路径检查均使用 Lstat），
 // 调用方如需跟随链接，请自行使用 os.Stat。
-func GetFileInfo(ctx context.Context, filePath string) (os.FileInfo, error) {
-	if err := ValidatePath(ctx, filePath); err != nil {
-		return nil, fmt.Errorf("路径校验失败, filepath=%s: %w", filePath, err)
+func GetFileInfo(filePath string) (os.FileInfo, error) {
+	if err := ValidatePath(filePath); err != nil {
+		return nil, fmt.Errorf("path validation failed, filepath=%s: %w", filePath, err)
 	}
 
 	info, err := os.Lstat(filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("路径不存在, filepath=%s: %w", filePath, err)
+			return nil, fmt.Errorf("path not found, filepath=%s: %w", filePath, err)
 		}
-		return nil, fmt.Errorf("获取路径信息失败, filepath=%s: %w", filePath, err)
+		return nil, fmt.Errorf("stat path, filepath=%s: %w", filePath, err)
 	}
 	return info, nil
 }
@@ -75,13 +70,13 @@ func GetFileInfo(ctx context.Context, filePath string) (os.FileInfo, error) {
 // 这与 Mkdir/MkdirAll 不同（后者拒绝最终路径是符号链接），因为“目标文件的
 // 父目录”通常是调用方提供的、已经存在的逻辑路径（例如 /srv/www/current），
 // 强制要求它是真实目录会破坏常见的符号链接部署方式。
-func EnsureParentDir(ctx context.Context, dstPath string) error {
-	if err := ValidatePath(ctx, dstPath); err != nil {
-		return fmt.Errorf("路径校验失败: %w", err)
+func EnsureParentDir(dstPath string) error {
+	if err := ValidatePath(dstPath); err != nil {
+		return fmt.Errorf("path validation failed: %w", err)
 	}
 	dir := filepath.Dir(cleanPath(dstPath))
 	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- 父目录权限按 API 固定为 0755
-		return fmt.Errorf("创建父目录失败, parent_dir=%s: %w", dir, err)
+		return fmt.Errorf("create parent directory, parent_dir=%s: %w", dir, err)
 	}
 	return nil
 }
@@ -146,11 +141,41 @@ func samePath(a, b string) bool {
 	return normalizeForCompare(aa) == normalizeForCompare(bb)
 }
 
+// samePathExact 与 samePath 类似，但按字节比较路径，不做大小写折叠。
+//
+// 复制/移动的 no-op 判断必须使用它：在大小写敏感的文件系统上 A 与 a 是
+// 两个不同路径，按 darwin 习惯折叠会误判为同一路径而跳过复制。
+func samePathExact(a, b string) bool {
+	aa, _ := filepath.Abs(a)
+	bb, _ := filepath.Abs(b)
+	return filepath.Clean(aa) == filepath.Clean(bb)
+}
+
 // sameResolvedPath 判断两个路径解析符号链接后是否指向同一路径。
 // 用于识别“通过符号链接指向自身的自复制/自移动”，避免把链接本身替换成
 // 普通文件。路径不存在或无法解析时返回 false。
+//
+// 这里使用大小写敏感的 samePathExact：大小写不敏感文件系统上的同一路径
+// 别名需要调用方用 os.SameFile（设备号 + inode）判断，本函数只比较解析后
+// 的路径字符串。
 func sameResolvedPath(a, b string) bool {
-	return normalizeForCompare(resolvedPath(a)) == normalizeForCompare(resolvedPath(b))
+	return samePathExact(resolvedPath(a), resolvedPath(b))
+}
+
+// resolvedRenameDest 返回 rename(2) 实际使用的目标路径形式：只解析父目录中
+// 的符号链接，不跟随最终组件。最终组件会被 rename 替换，而不是写入其
+// 链接目标，因此不能对它调用 EvalSymlinks。
+func resolvedRenameDest(dst string) string {
+	abs, err := filepath.Abs(cleanPath(dst))
+	if err != nil {
+		return cleanPath(dst)
+	}
+	if resolvedParent, evalErr := filepath.EvalSymlinks(filepath.Dir(abs)); evalErr == nil {
+		return filepath.Join(resolvedParent, filepath.Base(abs))
+	}
+	// 父目录尚不存在时，resolvedPath 会解析最深的已存在祖先；此时目标
+	// 必然不存在，不会覆盖任何已有数据。
+	return resolvedPath(abs)
 }
 
 // ensureNotWithinSource 在复制/移动目录前阻止“目标位于源内部”的无界递归。
@@ -159,7 +184,7 @@ func ensureNotWithinSource(src, dst string) error {
 	dstResolved := resolvedPath(dst)
 	if samePath(srcResolved, dstResolved) || isPathWithin(srcResolved, dstResolved) {
 		return fmt.Errorf(
-			"安全检查失败, src=%s, dst=%s: %w",
+			"safety check failed, src=%s, dst=%s: %w",
 			srcResolved,
 			dstResolved,
 			ErrDestinationInsideSource,

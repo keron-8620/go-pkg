@@ -43,13 +43,13 @@ func TestCopyFileErrorBranches(t *testing.T) {
 
 	t.Run("missing source", func(t *testing.T) {
 		err := copyFile(context.Background(), filepath.Join(t.TempDir(), "nope"), filepath.Join(t.TempDir(), "dst"), true)
-		assert.ErrorContains(t, err, "获取源文件信息失败")
+		assert.ErrorContains(t, err, "stat source file")
 	})
 
 	t.Run("source is a directory", func(t *testing.T) {
 		root := t.TempDir()
 		err := copyFile(context.Background(), root, filepath.Join(root, "dst"), true)
-		assert.ErrorContains(t, err, "源路径是目录")
+		assert.ErrorContains(t, err, "source path is a directory")
 	})
 
 	t.Run("source is not a regular file", func(t *testing.T) {
@@ -57,7 +57,7 @@ func TestCopyFileErrorBranches(t *testing.T) {
 		fifo := filepath.Join(root, "fifo")
 		require.NoError(t, syscall.Mkfifo(fifo, 0o600))
 		err := copyFile(context.Background(), fifo, filepath.Join(root, "dst"), true)
-		assert.ErrorContains(t, err, "不是普通文件")
+		assert.ErrorContains(t, err, "not a regular file")
 	})
 
 	t.Run("destination parent is a file", func(t *testing.T) {
@@ -65,7 +65,7 @@ func TestCopyFileErrorBranches(t *testing.T) {
 		src := filepath.Join(root, "src.txt")
 		writeFile(t, src, "x", 0o644)
 		err := copyFile(context.Background(), src, filepath.Join(src, "child"), true)
-		assert.ErrorContains(t, err, "检查目标路径失败")
+		assert.ErrorContains(t, err, "inspect destination path")
 	})
 
 	t.Run("same file is a no-op", func(t *testing.T) {
@@ -98,7 +98,7 @@ func TestCopyFileErrorBranches(t *testing.T) {
 		dstDir := filepath.Join(root, "dst")
 		require.NoError(t, os.MkdirAll(filepath.Join(dstDir, "src.txt"), 0o755))
 		err := copyFile(context.Background(), src, dstDir, true)
-		assert.ErrorContains(t, err, "目标路径是目录")
+		assert.ErrorContains(t, err, "destination path is a directory")
 	})
 
 	t.Run("no overwrite existing file in directory", func(t *testing.T) {
@@ -140,7 +140,7 @@ func TestCopyFileErrorBranches(t *testing.T) {
 			writeFile(t, src, "x", 0o000)
 			t.Cleanup(func() { _ = os.Chmod(src, 0o644) })
 			err := copyFile(context.Background(), src, filepath.Join(root, "dst.txt"), true)
-			assert.ErrorContains(t, err, "打开源文件失败")
+			assert.ErrorContains(t, err, "open source file")
 		})
 
 		t.Run("destination directory is not writable", func(t *testing.T) {
@@ -152,27 +152,27 @@ func TestCopyFileErrorBranches(t *testing.T) {
 			require.NoError(t, os.Chmod(dstDir, 0o555))
 			t.Cleanup(func() { _ = os.Chmod(dstDir, 0o755) })
 			err := copyFile(context.Background(), src, filepath.Join(dstDir, "dst.txt"), true)
-			assert.ErrorContains(t, err, "创建目标临时文件失败")
+			assert.ErrorContains(t, err, "create temporary destination file")
 		})
 	}
 }
 
 func TestCopySymlinkErrorBranches(t *testing.T) {
 	t.Run("canceled context", func(t *testing.T) {
-		assert.ErrorIs(t, copySymlink(canceledContext(t), "src", "dst"), context.Canceled)
+		assert.ErrorIs(t, copySymlink(canceledContext(t), "src", "dst", CopyOptions{}), context.Canceled)
 	})
 
 	t.Run("invalid paths", func(t *testing.T) {
-		assert.Error(t, copySymlink(context.Background(), "", "dst"))
-		assert.Error(t, copySymlink(context.Background(), "src", ".."))
+		assert.Error(t, copySymlink(context.Background(), "", "dst", CopyOptions{}))
+		assert.Error(t, copySymlink(context.Background(), "src", "..", CopyOptions{}))
 	})
 
 	t.Run("source is not a symlink", func(t *testing.T) {
 		root := t.TempDir()
 		src := filepath.Join(root, "file")
 		writeFile(t, src, "x", 0o644)
-		err := copySymlink(context.Background(), src, filepath.Join(root, "dst"))
-		assert.ErrorContains(t, err, "读取符号链接失败")
+		err := copySymlink(context.Background(), src, filepath.Join(root, "dst"), CopyOptions{})
+		assert.ErrorContains(t, err, "read symlink")
 	})
 
 	t.Run("identical destination symlink is a no-op", func(t *testing.T) {
@@ -181,15 +181,15 @@ func TestCopySymlinkErrorBranches(t *testing.T) {
 		dst := filepath.Join(root, "dst-link")
 		require.NoError(t, os.Symlink("target", src))
 		require.NoError(t, os.Symlink("target", dst))
-		assert.NoError(t, copySymlink(context.Background(), src, dst))
+		assert.NoError(t, copySymlink(context.Background(), src, dst, CopyOptions{}))
 	})
 
 	t.Run("destination is a directory", func(t *testing.T) {
 		root := t.TempDir()
 		src := filepath.Join(root, "src-link")
 		require.NoError(t, os.Symlink("target", src))
-		err := copySymlink(context.Background(), src, root)
-		assert.ErrorContains(t, err, "目标路径是目录")
+		err := copySymlink(context.Background(), src, root, CopyOptions{})
+		assert.ErrorContains(t, err, "destination path is a directory")
 	})
 
 	t.Run("destination parent is a file", func(t *testing.T) {
@@ -198,16 +198,16 @@ func TestCopySymlinkErrorBranches(t *testing.T) {
 		dstFile := filepath.Join(root, "file")
 		require.NoError(t, os.Symlink("target", src))
 		writeFile(t, dstFile, "x", 0o644)
-		err := copySymlink(context.Background(), src, filepath.Join(dstFile, "dst"))
-		assert.ErrorContains(t, err, "检查目标路径失败")
+		err := copySymlink(context.Background(), src, filepath.Join(dstFile, "dst"), CopyOptions{})
+		assert.ErrorContains(t, err, "inspect destination path")
 	})
 
 	t.Run("missing destination parent", func(t *testing.T) {
 		root := t.TempDir()
 		src := filepath.Join(root, "src-link")
 		require.NoError(t, os.Symlink("target", src))
-		err := copySymlink(context.Background(), src, filepath.Join(root, "missing", "dst"))
-		assert.ErrorContains(t, err, "创建符号链接失败")
+		err := copySymlink(context.Background(), src, filepath.Join(root, "missing", "dst"), CopyOptions{})
+		assert.ErrorContains(t, err, "create symlink")
 	})
 
 	t.Run("creates a new symlink", func(t *testing.T) {
@@ -215,7 +215,7 @@ func TestCopySymlinkErrorBranches(t *testing.T) {
 		src := filepath.Join(root, "src-link")
 		dst := filepath.Join(root, "dst-link")
 		require.NoError(t, os.Symlink("target", src))
-		require.NoError(t, copySymlink(context.Background(), src, dst))
+		require.NoError(t, copySymlink(context.Background(), src, dst, CopyOptions{}))
 		linkTarget, err := os.Readlink(dst)
 		require.NoError(t, err)
 		assert.Equal(t, "target", linkTarget)
@@ -232,8 +232,8 @@ func TestCopySymlinkErrorBranches(t *testing.T) {
 			writeFile(t, dst, "old", 0o644)
 			require.NoError(t, os.Chmod(ro, 0o555))
 			t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
-			err := copySymlink(context.Background(), src, dst)
-			assert.ErrorContains(t, err, "清理已存在的目标路径失败")
+			err := copySymlink(context.Background(), src, dst, CopyOptions{})
+			assert.ErrorContains(t, err, "temporary symlink directory")
 		})
 	}
 }
@@ -244,8 +244,8 @@ func TestCopyDirErrorBranches(t *testing.T) {
 	})
 
 	t.Run("depth limit", func(t *testing.T) {
-		err := copyDir(context.Background(), "src", "dst", true, maxCopyDepth+1)
-		assert.ErrorContains(t, err, "层级超过上限")
+		err := copyDir(context.Background(), "src", "dst", true, maxTreeDepth+1)
+		assert.ErrorContains(t, err, "depth limit exceeded")
 	})
 
 	t.Run("invalid paths", func(t *testing.T) {
@@ -255,7 +255,7 @@ func TestCopyDirErrorBranches(t *testing.T) {
 
 	t.Run("missing source", func(t *testing.T) {
 		err := copyDir(context.Background(), filepath.Join(t.TempDir(), "nope"), filepath.Join(t.TempDir(), "dst"), true, 0)
-		assert.ErrorContains(t, err, "获取源目录信息失败")
+		assert.ErrorContains(t, err, "stat source directory")
 	})
 
 	t.Run("source is a symlink", func(t *testing.T) {
@@ -265,7 +265,7 @@ func TestCopyDirErrorBranches(t *testing.T) {
 		src := filepath.Join(root, "link")
 		require.NoError(t, os.Symlink("target", src))
 		err := copyDir(context.Background(), src, filepath.Join(root, "dst"), true, 0)
-		assert.ErrorContains(t, err, "源目录不能是符号链接")
+		assert.ErrorContains(t, err, "source directory must not be a symlink")
 	})
 
 	t.Run("source is a regular file", func(t *testing.T) {
@@ -273,7 +273,7 @@ func TestCopyDirErrorBranches(t *testing.T) {
 		src := filepath.Join(root, "file")
 		writeFile(t, src, "x", 0o644)
 		err := copyDir(context.Background(), src, filepath.Join(root, "dst"), true, 0)
-		assert.ErrorContains(t, err, "源路径不是目录")
+		assert.ErrorContains(t, err, "source path is not a directory")
 	})
 
 	t.Run("destination is a symlink", func(t *testing.T) {
@@ -283,7 +283,7 @@ func TestCopyDirErrorBranches(t *testing.T) {
 		dst := filepath.Join(root, "dst-link")
 		require.NoError(t, os.Symlink("target", dst))
 		err := copyDir(context.Background(), src, dst, false, 0)
-		assert.ErrorContains(t, err, "目标路径不能是符号链接")
+		assert.ErrorContains(t, err, "destination path must not be a symlink")
 	})
 
 	t.Run("same directory is a no-op", func(t *testing.T) {
@@ -304,7 +304,7 @@ func TestCopyDirErrorBranches(t *testing.T) {
 		file := filepath.Join(root, "file")
 		writeFile(t, file, "x", 0o644)
 		err := copyDir(context.Background(), src, filepath.Join(file, "dst"), false, 0)
-		assert.ErrorContains(t, err, "检查目标路径失败")
+		assert.ErrorContains(t, err, "inspect destination path")
 	})
 
 	t.Run("joined destination is a symlink", func(t *testing.T) {
@@ -315,7 +315,7 @@ func TestCopyDirErrorBranches(t *testing.T) {
 		require.NoError(t, os.Mkdir(dst, 0o755))
 		require.NoError(t, os.Symlink("target", filepath.Join(dst, "src")))
 		err := copyDir(context.Background(), src, dst, false, 0)
-		assert.ErrorContains(t, err, "目标路径不能是符号链接")
+		assert.ErrorContains(t, err, "destination path must not be a symlink")
 	})
 
 	t.Run("entry type conflicts", func(t *testing.T) {
@@ -339,7 +339,7 @@ func TestCopyDirErrorBranches(t *testing.T) {
 		require.NoError(t, os.Mkdir(src, 0o755))
 		require.NoError(t, syscall.Mkfifo(filepath.Join(src, "fifo"), 0o600))
 		err := copyDir(context.Background(), src, dst, true, 0)
-		assert.ErrorContains(t, err, "不支持的文件类型")
+		assert.ErrorContains(t, err, "unsupported file type")
 		_, statErr := os.Lstat(dst)
 		assert.True(t, errors.Is(statErr, os.ErrNotExist), "created destination must be cleaned up")
 	})
@@ -352,52 +352,55 @@ func TestCopyDirErrorBranches(t *testing.T) {
 			require.NoError(t, os.Chmod(src, 0o000))
 			t.Cleanup(func() { _ = os.Chmod(src, 0o755) })
 			err := copyDir(context.Background(), src, filepath.Join(root, "dst"), true, 0)
-			assert.ErrorContains(t, err, "读取源目录条目失败")
+			assert.ErrorContains(t, err, "read source directory entries")
 		})
 	}
 }
 
 func TestSyncNewFilesErrorBranches(t *testing.T) {
 	t.Run("canceled context", func(t *testing.T) {
-		assert.ErrorIs(t, syncNewFiles(canceledContext(t), "src", "dst", true, 0), context.Canceled)
+		_, err := syncNewFiles(canceledContext(t), "src", "dst", true, 0)
+		assert.ErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("depth limit", func(t *testing.T) {
-		err := syncNewFiles(context.Background(), "src", "dst", true, maxCopyDepth+1)
-		assert.ErrorContains(t, err, "层级超过上限")
+		_, err := syncNewFiles(context.Background(), "src", "dst", true, maxTreeDepth+1)
+		assert.ErrorContains(t, err, "depth limit exceeded")
 	})
 
 	t.Run("invalid paths", func(t *testing.T) {
-		assert.Error(t, syncNewFiles(context.Background(), "", "dst", true, 0))
-		assert.Error(t, syncNewFiles(context.Background(), "src", "..", true, 0))
+		_, err := syncNewFiles(context.Background(), "", "dst", true, 0)
+		assert.Error(t, err)
+		_, err = syncNewFiles(context.Background(), "src", "..", true, 0)
+		assert.Error(t, err)
 	})
 
 	t.Run("missing source", func(t *testing.T) {
-		err := syncNewFiles(context.Background(), filepath.Join(t.TempDir(), "nope"), filepath.Join(t.TempDir(), "dst"), true, 0)
-		assert.ErrorContains(t, err, "获取源路径信息失败")
+		_, err := syncNewFiles(context.Background(), filepath.Join(t.TempDir(), "nope"), filepath.Join(t.TempDir(), "dst"), true, 0)
+		assert.ErrorContains(t, err, "stat source path")
 	})
 
 	t.Run("source is a symlink", func(t *testing.T) {
 		root := t.TempDir()
 		require.NoError(t, os.Symlink("target", filepath.Join(root, "link")))
-		err := syncNewFiles(context.Background(), filepath.Join(root, "link"), filepath.Join(root, "dst"), true, 0)
-		assert.ErrorContains(t, err, "源路径不能是符号链接")
+		_, err := syncNewFiles(context.Background(), filepath.Join(root, "link"), filepath.Join(root, "dst"), true, 0)
+		assert.ErrorContains(t, err, "source path must not be a symlink")
 	})
 
 	t.Run("source is a fifo", func(t *testing.T) {
 		root := t.TempDir()
 		fifo := filepath.Join(root, "fifo")
 		require.NoError(t, syscall.Mkfifo(fifo, 0o600))
-		err := syncNewFiles(context.Background(), fifo, filepath.Join(root, "dst"), true, 0)
-		assert.ErrorContains(t, err, "不是普通文件")
+		_, err := syncNewFiles(context.Background(), fifo, filepath.Join(root, "dst"), true, 0)
+		assert.ErrorContains(t, err, "not a regular file")
 	})
 
 	t.Run("file destination parent is a file", func(t *testing.T) {
 		root := t.TempDir()
 		src := filepath.Join(root, "src.txt")
 		writeFile(t, src, "x", 0o644)
-		err := syncNewFiles(context.Background(), src, filepath.Join(src, "child"), true, 0)
-		assert.ErrorContains(t, err, "检查目标路径失败")
+		_, err := syncNewFiles(context.Background(), src, filepath.Join(src, "child"), true, 0)
+		assert.ErrorContains(t, err, "inspect destination path")
 	})
 
 	t.Run("file destination directory already has the file", func(t *testing.T) {
@@ -407,7 +410,8 @@ func TestSyncNewFilesErrorBranches(t *testing.T) {
 		dstDir := filepath.Join(root, "dst")
 		require.NoError(t, os.Mkdir(dstDir, 0o755))
 		writeFile(t, filepath.Join(dstDir, "src.txt"), "old", 0o644)
-		assert.NoError(t, syncNewFiles(context.Background(), src, dstDir, true, 0))
+		_, err := syncNewFiles(context.Background(), src, dstDir, true, 0)
+		require.NoError(t, err)
 		data, err := os.ReadFile(filepath.Join(dstDir, "src.txt"))
 		require.NoError(t, err)
 		assert.Equal(t, "old", string(data))
@@ -417,7 +421,8 @@ func TestSyncNewFilesErrorBranches(t *testing.T) {
 		root := t.TempDir()
 		src := filepath.Join(root, "src.txt")
 		writeFile(t, src, "x", 0o644)
-		assert.NoError(t, syncNewFiles(context.Background(), src, src, true, 0))
+		_, err := syncNewFiles(context.Background(), src, src, true, 0)
+		require.NoError(t, err)
 	})
 
 	t.Run("directory destination is a symlink", func(t *testing.T) {
@@ -426,13 +431,20 @@ func TestSyncNewFilesErrorBranches(t *testing.T) {
 		require.NoError(t, os.Mkdir(src, 0o755))
 		dst := filepath.Join(root, "dst-link")
 		require.NoError(t, os.Symlink("target", dst))
-		err := syncNewFiles(context.Background(), src, dst, false, 0)
-		assert.ErrorContains(t, err, "目标路径不能是符号链接")
+		_, err := syncNewFiles(context.Background(), src, dst, false, 0)
+		require.NoError(t, err)
+		info, err := os.Lstat(dst)
+		require.NoError(t, err)
+		assert.NotZero(t, info.Mode()&os.ModeSymlink, "目标symlink应保持不变")
+		target, err := os.Readlink(dst)
+		require.NoError(t, err)
+		assert.Equal(t, "target", target)
 	})
 
 	t.Run("directory destination is itself", func(t *testing.T) {
 		root := t.TempDir()
-		assert.NoError(t, syncNewFiles(context.Background(), root, root, false, 0))
+		_, err := syncNewFiles(context.Background(), root, root, false, 0)
+		require.NoError(t, err)
 	})
 
 	t.Run("directory destination parent is a file", func(t *testing.T) {
@@ -441,8 +453,8 @@ func TestSyncNewFilesErrorBranches(t *testing.T) {
 		require.NoError(t, os.Mkdir(src, 0o755))
 		file := filepath.Join(root, "file")
 		writeFile(t, file, "x", 0o644)
-		err := syncNewFiles(context.Background(), src, filepath.Join(file, "dst"), false, 0)
-		assert.ErrorContains(t, err, "检查目标路径失败")
+		_, err := syncNewFiles(context.Background(), src, filepath.Join(file, "dst"), false, 0)
+		assert.ErrorContains(t, err, "inspect destination path")
 	})
 
 	t.Run("joined destination is a symlink", func(t *testing.T) {
@@ -451,9 +463,16 @@ func TestSyncNewFilesErrorBranches(t *testing.T) {
 		require.NoError(t, os.Mkdir(src, 0o755))
 		dst := filepath.Join(root, "dst")
 		require.NoError(t, os.Mkdir(dst, 0o755))
-		require.NoError(t, os.Symlink("target", filepath.Join(dst, "src")))
-		err := syncNewFiles(context.Background(), src, dst, false, 0)
-		assert.ErrorContains(t, err, "目标路径不能是符号链接")
+		joined := filepath.Join(dst, "src")
+		require.NoError(t, os.Symlink("target", joined))
+		_, err := syncNewFiles(context.Background(), src, dst, false, 0)
+		require.NoError(t, err)
+		info, err := os.Lstat(joined)
+		require.NoError(t, err)
+		assert.NotZero(t, info.Mode()&os.ModeSymlink, "目标symlink应保持不变")
+		target, err := os.Readlink(joined)
+		require.NoError(t, err)
+		assert.Equal(t, "target", target)
 	})
 
 	t.Run("existing entries are skipped", func(t *testing.T) {
@@ -466,7 +485,8 @@ func TestSyncNewFilesErrorBranches(t *testing.T) {
 		writeFile(t, filepath.Join(dst, "file"), "old", 0o644)
 		require.NoError(t, os.Symlink("target", filepath.Join(src, "link")))
 		require.NoError(t, os.Symlink("other", filepath.Join(dst, "link")))
-		require.NoError(t, syncNewFiles(context.Background(), src, dst, true, 0))
+		_, err := syncNewFiles(context.Background(), src, dst, true, 0)
+		require.NoError(t, err)
 		data, err := os.ReadFile(filepath.Join(dst, "file"))
 		require.NoError(t, err)
 		assert.Equal(t, "old", string(data))
@@ -481,8 +501,8 @@ func TestSyncNewFilesErrorBranches(t *testing.T) {
 		dst := filepath.Join(root, "dst")
 		require.NoError(t, os.Mkdir(src, 0o755))
 		require.NoError(t, syscall.Mkfifo(filepath.Join(src, "fifo"), 0o600))
-		err := syncNewFiles(context.Background(), src, dst, true, 0)
-		assert.ErrorContains(t, err, "不支持的文件类型")
+		_, err := syncNewFiles(context.Background(), src, dst, true, 0)
+		assert.ErrorContains(t, err, "unsupported file type")
 		_, statErr := os.Lstat(dst)
 		assert.True(t, errors.Is(statErr, os.ErrNotExist))
 	})
@@ -494,8 +514,8 @@ func TestSyncNewFilesErrorBranches(t *testing.T) {
 			require.NoError(t, os.Mkdir(src, 0o755))
 			require.NoError(t, os.Chmod(src, 0o000))
 			t.Cleanup(func() { _ = os.Chmod(src, 0o755) })
-			err := syncNewFiles(context.Background(), src, filepath.Join(root, "dst"), true, 0)
-			assert.ErrorContains(t, err, "读取源目录条目失败")
+			_, err := syncNewFiles(context.Background(), src, filepath.Join(root, "dst"), true, 0)
+			assert.ErrorContains(t, err, "read source directory entries")
 		})
 	}
 }
@@ -507,7 +527,7 @@ func TestExclusiveErrorBranches(t *testing.T) {
 
 	t.Run("missing temp file", func(t *testing.T) {
 		err := createExclusiveFromTemp(context.Background(), filepath.Join(t.TempDir(), "nope"), filepath.Join(t.TempDir(), "dst"))
-		assert.ErrorContains(t, err, "打开临时文件失败")
+		assert.ErrorContains(t, err, "stat temporary file")
 	})
 
 	t.Run("missing destination directory", func(t *testing.T) {
@@ -515,7 +535,7 @@ func TestExclusiveErrorBranches(t *testing.T) {
 		temp := filepath.Join(root, "temp")
 		writeFile(t, temp, "x", 0o600)
 		err := createExclusiveFromTemp(context.Background(), temp, filepath.Join(root, "missing", "dst"))
-		assert.ErrorContains(t, err, "创建目标文件失败")
+		assert.ErrorContains(t, err, "create destination file")
 	})
 
 	t.Run("existing destination on fallback path", func(t *testing.T) {
@@ -541,40 +561,42 @@ func TestSecureCoverage(t *testing.T) {
 	t.Run("check owner", func(t *testing.T) {
 		uid := uint32(os.Geteuid())
 		assert.NoError(t, checkPrivateKeyOwner(statFileInfo{sys: &syscall.Stat_t{Uid: uid}}))
-		assert.ErrorContains(t, checkPrivateKeyOwner(statFileInfo{sys: &syscall.Stat_t{Uid: uid + 1}}), "属主不正确")
+		assert.ErrorContains(t, checkPrivateKeyOwner(statFileInfo{sys: &syscall.Stat_t{Uid: uid + 1}}), "wrong owner")
 		assert.NoError(t, checkPrivateKeyOwner(statFileInfo{}))
 	})
 
 	t.Run("read validation", func(t *testing.T) {
 		root := t.TempDir()
 		_, err := ReadPrivateKeyFile("")
-		assert.ErrorContains(t, err, "不能为空")
+		assert.ErrorContains(t, err, "cannot be empty")
 
 		_, err = ReadPrivateKeyFile(filepath.Join(root, "missing"))
-		assert.ErrorContains(t, err, "读取私钥文件失败")
+		assert.ErrorContains(t, err, "read private key file")
 
 		link := filepath.Join(root, "link")
 		require.NoError(t, os.Symlink("target", link))
 		_, err = ReadPrivateKeyFile(link)
-		assert.ErrorContains(t, err, "不能是符号链接")
+		assert.ErrorContains(t, err, "must not be a symlink")
 
 		_, err = ReadPrivateKeyFile(root)
-		assert.ErrorContains(t, err, "必须是普通文件")
+		assert.ErrorContains(t, err, "must be a regular file")
 
 		wide := filepath.Join(root, "wide")
 		writeFile(t, wide, "key", 0o644)
+		// 限制性 umask 会把 0644 变成 0600，显式 Chmod 保证前置条件。
+		require.NoError(t, os.Chmod(wide, 0o644))
 		_, err = ReadPrivateKeyFile(wide)
-		assert.ErrorContains(t, err, "权限过宽")
+		assert.ErrorContains(t, err, "permissions too permissive")
 
 		empty := filepath.Join(root, "empty")
 		writeFile(t, empty, "", 0o600)
 		_, err = ReadPrivateKeyFile(empty)
-		assert.ErrorContains(t, err, "私钥文件为空")
+		assert.ErrorContains(t, err, "private key file is empty")
 
 		large := filepath.Join(root, "large")
 		require.NoError(t, os.WriteFile(large, make([]byte, maxPrivateKeyBytes+1), 0o600))
 		_, err = ReadPrivateKeyFile(large)
-		assert.ErrorContains(t, err, "私钥文件过大")
+		assert.ErrorContains(t, err, "private key file too large")
 
 		valid := filepath.Join(root, "valid")
 		writeFile(t, valid, "secret", 0o600)
@@ -585,18 +607,18 @@ func TestSecureCoverage(t *testing.T) {
 
 	t.Run("write validation and directory handling", func(t *testing.T) {
 		root := t.TempDir()
-		assert.ErrorContains(t, WritePrivateKeyFile("", []byte("k")), "路径不能为空")
-		assert.ErrorContains(t, WritePrivateKeyFile(filepath.Join(root, "key"), nil), "内容不能为空")
+		assert.ErrorContains(t, WritePrivateKeyFile("", []byte("k")), "path cannot be empty")
+		assert.ErrorContains(t, WritePrivateKeyFile(filepath.Join(root, "key"), nil), "content cannot be empty")
 
 		file := filepath.Join(root, "file")
 		writeFile(t, file, "x", 0o644)
-		assert.ErrorContains(t, WritePrivateKeyFile(filepath.Join(file, "key"), []byte("k")), "不是目录")
+		assert.ErrorContains(t, WritePrivateKeyFile(filepath.Join(file, "key"), []byte("k")), "not a directory")
 
 		symlinkDir := filepath.Join(root, "link-dir")
 		require.NoError(t, os.Symlink(root, symlinkDir))
-		assert.ErrorContains(t, WritePrivateKeyFile(filepath.Join(symlinkDir, "key"), []byte("k")), "不能是符号链接")
+		assert.ErrorContains(t, WritePrivateKeyFile(filepath.Join(symlinkDir, "key"), []byte("k")), "must not be a symlink")
 
-		assert.ErrorContains(t, WritePrivateKeyFile(filepath.Join(file, "sub", "key"), []byte("k")), "创建私钥目录失败")
+		assert.ErrorContains(t, WritePrivateKeyFile(filepath.Join(file, "sub", "key"), []byte("k")), "create private key directory")
 
 		nested := filepath.Join(root, "a", "b", "key")
 		require.NoError(t, WritePrivateKeyFile(nested, []byte("secret")))
@@ -624,28 +646,27 @@ func (f statFileInfo) Sys() any           { return f.sys }
 
 func TestRemoveCoverage(t *testing.T) {
 	t.Run("remove errors", func(t *testing.T) {
-		assert.ErrorIs(t, Remove(canceledContext(t), "path"), context.Canceled)
-		assert.Error(t, Remove(context.Background(), ""))
-		assert.NoError(t, Remove(context.Background(), filepath.Join(t.TempDir(), "missing")))
+		assert.Error(t, Remove(""))
+		assert.NoError(t, Remove(filepath.Join(t.TempDir(), "missing")))
 
 		root := t.TempDir()
 		writeFile(t, filepath.Join(root, "child"), "x", 0o644)
-		err := Remove(context.Background(), root)
-		assert.ErrorContains(t, err, "删除文件/空目录失败")
+		err := Remove(root)
+		assert.ErrorContains(t, err, "remove file or empty directory")
 
 		file := filepath.Join(t.TempDir(), "file")
 		writeFile(t, file, "x", 0o644)
-		require.NoError(t, Remove(context.Background(), file))
+		require.NoError(t, Remove(file))
 	})
 
 	t.Run("remove all errors", func(t *testing.T) {
 		assert.ErrorIs(t, RemoveAll(canceledContext(t), "path"), context.Canceled)
 		assert.Error(t, RemoveAll(context.Background(), ""))
-		assert.ErrorContains(t, RemoveAll(context.Background(), "/"), "拒绝递归删除根目录")
+		assert.ErrorContains(t, RemoveAll(context.Background(), "/"), "refusing to recursively remove the root directory")
 		assert.NoError(t, RemoveAll(context.Background(), filepath.Join(t.TempDir(), "missing")))
 
 		t.Chdir(t.TempDir())
-		assert.ErrorContains(t, RemoveAll(context.Background(), "."), "拒绝递归删除当前工作目录")
+		assert.ErrorContains(t, RemoveAll(context.Background(), "."), "refusing to recursively remove the current working directory")
 
 		link := filepath.Join(t.TempDir(), "link")
 		require.NoError(t, os.Symlink("/etc", link))
@@ -658,37 +679,36 @@ func TestRemoveCoverage(t *testing.T) {
 		assert.ErrorIs(t, SafeRemoveAll(canceledContext(t), "path"), context.Canceled)
 		assert.Error(t, SafeRemoveAll(context.Background(), ".."))
 		assert.NoError(t, SafeRemoveAll(context.Background(), filepath.Join(t.TempDir(), "missing")))
-		assert.ErrorContains(t, SafeRemoveAll(context.Background(), "/usr/test"), "安全检查失败")
+		assert.ErrorContains(t, SafeRemoveAll(context.Background(), "/usr/test"), "safety check failed")
 
 		root := t.TempDir()
 		sub := filepath.Join(root, "sub")
 		require.NoError(t, os.Mkdir(sub, 0o755))
 		t.Chdir(sub)
-		assert.ErrorContains(t, SafeRemoveAll(context.Background(), root), "父目录")
+		assert.ErrorContains(t, SafeRemoveAll(context.Background(), root), "parent of the current working directory")
 	})
 
 	t.Run("remove empty dir", func(t *testing.T) {
-		assert.ErrorIs(t, RemoveEmptyDir(canceledContext(t), "path"), context.Canceled)
-		assert.Error(t, RemoveEmptyDir(context.Background(), ".."))
-		assert.NoError(t, RemoveEmptyDir(context.Background(), filepath.Join(t.TempDir(), "missing")))
+		assert.Error(t, RemoveEmptyDir(".."))
+		assert.NoError(t, RemoveEmptyDir(filepath.Join(t.TempDir(), "missing")))
 
 		root := t.TempDir()
 		file := filepath.Join(root, "file")
 		writeFile(t, file, "x", 0o644)
-		assert.ErrorContains(t, RemoveEmptyDir(context.Background(), file), "路径不是目录")
+		assert.ErrorContains(t, RemoveEmptyDir(file), "path is not a directory")
 
 		nonEmpty := filepath.Join(root, "non-empty")
 		require.NoError(t, os.Mkdir(nonEmpty, 0o755))
 		writeFile(t, filepath.Join(nonEmpty, "child"), "x", 0o644)
-		assert.ErrorContains(t, RemoveEmptyDir(context.Background(), nonEmpty), "可能目录非空")
+		assert.ErrorContains(t, RemoveEmptyDir(nonEmpty), "directory is not empty")
 
 		link := filepath.Join(root, "link")
 		require.NoError(t, os.Symlink(nonEmpty, link))
-		assert.ErrorContains(t, RemoveEmptyDir(context.Background(), link), "路径不是目录")
+		assert.ErrorContains(t, RemoveEmptyDir(link), "path is not a directory")
 
 		empty := filepath.Join(root, "empty")
 		require.NoError(t, os.Mkdir(empty, 0o755))
-		require.NoError(t, RemoveEmptyDir(context.Background(), empty))
+		require.NoError(t, RemoveEmptyDir(empty))
 		_, err := os.Lstat(empty)
 		assert.True(t, errors.Is(err, os.ErrNotExist))
 	})
@@ -701,7 +721,7 @@ func TestRemoveCoverage(t *testing.T) {
 			require.NoError(t, os.Chmod(locked, 0o000))
 			t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
 			err := RemoveAll(context.Background(), locked)
-			assert.ErrorContains(t, err, "读取目录条目失败")
+			assert.ErrorContains(t, err, "read directory entries")
 		})
 	}
 }
@@ -712,13 +732,13 @@ func TestStatusCoverage(t *testing.T) {
 		_, err := ListFileInfo(context.Background(), "")
 		assert.Error(t, err)
 		_, err = ListFileInfo(context.Background(), filepath.Join(t.TempDir(), "missing"))
-		assert.ErrorContains(t, err, "获取路径基础信息失败")
+		assert.ErrorContains(t, err, "stat path")
 
 		root := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(root, "file"), []byte("x"), 0o644))
 		require.NoError(t, os.Symlink("file", filepath.Join(root, "link")))
-		_, err = listFileInfo(context.Background(), root, maxListDepth)
-		assert.ErrorContains(t, err, "目录层级超过上限")
+		_, err = listFileInfo(context.Background(), root, maxTreeDepth)
+		assert.ErrorContains(t, err, "directory depth limit exceeded")
 	})
 
 	t.Run("symlinks are not followed", func(t *testing.T) {
@@ -738,39 +758,37 @@ func TestStatusCoverage(t *testing.T) {
 			require.NoError(t, os.Chmod(root, 0o000))
 			t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
 			_, err := ListFileInfo(context.Background(), root)
-			assert.ErrorContains(t, err, "读取目录条目失败")
+			assert.ErrorContains(t, err, "read directory entries")
 		})
 	}
 }
 
 func TestUtilsCoverage(t *testing.T) {
 	t.Run("validate path", func(t *testing.T) {
-		assert.Error(t, ValidatePath(context.Background(), ""))
-		assert.Error(t, ValidatePath(context.Background(), "   "))
-		assert.Error(t, ValidatePath(context.Background(), "a\x00b"))
-		assert.Error(t, ValidatePath(context.Background(), ".."))
-		assert.Error(t, ValidatePath(context.Background(), "../x"))
-		assert.Error(t, ValidatePath(context.Background(), "a/../../b"))
-		assert.NoError(t, ValidatePath(context.Background(), "a/../b"))
-		assert.NoError(t, ValidatePath(context.Background(), "/tmp/a/../b"))
-		assert.ErrorIs(t, ValidatePath(canceledContext(t), "a"), context.Canceled)
+		assert.Error(t, ValidatePath(""))
+		assert.Error(t, ValidatePath("   "))
+		assert.Error(t, ValidatePath("a\x00b"))
+		assert.Error(t, ValidatePath(".."))
+		assert.Error(t, ValidatePath("../x"))
+		assert.Error(t, ValidatePath("a/../../b"))
+		assert.NoError(t, ValidatePath("a/../b"))
+		assert.NoError(t, ValidatePath("/tmp/a/../b"))
 	})
 
 	t.Run("get file info symlink", func(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, filepath.Join(root, "file"), "x", 0o644)
 		require.NoError(t, os.Symlink("file", filepath.Join(root, "link")))
-		info, err := GetFileInfo(context.Background(), filepath.Join(root, "link"))
+		info, err := GetFileInfo(filepath.Join(root, "link"))
 		require.NoError(t, err)
 		assert.NotZero(t, info.Mode()&os.ModeSymlink)
-		_, err = GetFileInfo(context.Background(), filepath.Join(root, "missing"))
-		assert.ErrorContains(t, err, "路径不存在")
+		_, err = GetFileInfo(filepath.Join(root, "missing"))
+		assert.ErrorContains(t, err, "path not found")
 	})
 
 	t.Run("ensure parent dir", func(t *testing.T) {
-		assert.ErrorIs(t, EnsureParentDir(canceledContext(t), "a/b"), context.Canceled)
 		root := t.TempDir()
-		require.NoError(t, EnsureParentDir(context.Background(), filepath.Join(root, "a", "b", "file")))
+		require.NoError(t, EnsureParentDir(filepath.Join(root, "a", "b", "file")))
 		info, err := os.Stat(filepath.Join(root, "a", "b"))
 		require.NoError(t, err)
 		assert.True(t, info.IsDir())

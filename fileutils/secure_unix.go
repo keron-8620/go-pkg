@@ -22,14 +22,14 @@ func checkPrivateKeyOwner(info os.FileInfo) error {
 	}
 	// #nosec G115 -- Linux uid_t is uint32 and Geteuid never exceeds it.
 	if stat.Uid != uint32(os.Geteuid()) {
-		return fmt.Errorf("私钥文件属主不正确（uid=%d，期望 %d）", stat.Uid, os.Geteuid())
+		return fmt.Errorf("private key file has wrong owner (uid=%d, expected %d)", stat.Uid, os.Geteuid())
 	}
 	return nil
 }
 
 func checkPrivateKeyPermissions(info os.FileInfo) error {
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		return fmt.Errorf("私钥文件权限过宽（%04o），要求 0600 或更严格: %s", perm, info.Name())
+		return fmt.Errorf("private key file permissions too permissive (%04o), require 0600 or stricter: %s", perm, info.Name())
 	}
 	return nil
 }

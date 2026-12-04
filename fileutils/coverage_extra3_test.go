@@ -31,6 +31,8 @@ func TestRemoveAllIntermediateCancel(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "dir")
 	require.NoError(t, os.Mkdir(dir, 0o755))
 	writeFile(t, filepath.Join(dir, "a.txt"), "a", 0o644)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
+	writeFile(t, filepath.Join(dir, "sub", "b.txt"), "b", 0o644)
 
 	// 第 3 次 Err()（removeAll 入口）取消。
 	err := RemoveAll(&cancelAfterContext{Context: ctx, remaining: 2}, dir)
@@ -52,7 +54,7 @@ func TestRemoveAllFileRemovePermissionError(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 
 	err := RemoveAll(context.Background(), file)
-	require.ErrorContains(t, err, "删除路径失败")
+	require.ErrorContains(t, err, "remove path")
 }
 
 func TestRemoveAllNestedUnreadablePropagates(t *testing.T) {
@@ -65,7 +67,7 @@ func TestRemoveAllNestedUnreadablePropagates(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(child, 0o755) })
 
 	err := RemoveAll(context.Background(), root)
-	require.ErrorContains(t, err, "读取目录条目失败")
+	require.ErrorContains(t, err, "read directory entries")
 }
 
 func TestRemoveAllDirectoryRemovePermissionError(t *testing.T) {
@@ -78,37 +80,36 @@ func TestRemoveAllDirectoryRemovePermissionError(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
 
 	err := RemoveAll(context.Background(), empty)
-	require.ErrorContains(t, err, "删除目录失败")
+	require.ErrorContains(t, err, "remove directory")
 }
 
 func TestRemoveEmptyDirErrorPaths(t *testing.T) {
 	skipIfRoot(t)
-	ctx := context.Background()
 	root := t.TempDir()
 
 	unreadable := filepath.Join(root, "unreadable")
 	require.NoError(t, os.Mkdir(unreadable, 0o755))
 	require.NoError(t, os.Chmod(unreadable, 0o000))
 	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o755) })
-	require.ErrorContains(t, RemoveEmptyDir(ctx, unreadable), "读取目录条目失败")
+	require.ErrorContains(t, RemoveEmptyDir(unreadable), "read directory entries")
 
 	parent := filepath.Join(root, "parent")
 	empty := filepath.Join(parent, "empty")
 	require.NoError(t, os.MkdirAll(empty, 0o755))
 	require.NoError(t, os.Chmod(parent, 0o555))
 	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
-	require.ErrorContains(t, RemoveEmptyDir(ctx, empty), "删除空目录失败")
+	require.ErrorContains(t, RemoveEmptyDir(empty), "remove empty directory failed")
 }
 
 func TestSafeRemoveAllCwdAndLstatErrors(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	t.Chdir(root)
-	require.ErrorContains(t, SafeRemoveAll(ctx, "."), "禁止删除当前工作目录")
+	require.ErrorContains(t, SafeRemoveAll(ctx, "."), "refusing to remove the current working directory")
 
 	file := filepath.Join(root, "file")
 	writeFile(t, file, "x", 0o644)
-	require.ErrorContains(t, SafeRemoveAll(ctx, filepath.Join(file, "sub")), "检查路径状态失败")
+	require.ErrorContains(t, SafeRemoveAll(ctx, filepath.Join(file, "sub")), "inspect path status")
 }
 
 func TestReadPrivateKeyFileOpenFailure(t *testing.T) {
@@ -118,7 +119,7 @@ func TestReadPrivateKeyFileOpenFailure(t *testing.T) {
 	require.NoError(t, os.Chmod(path, 0o000))
 
 	_, err := ReadPrivateKeyFile(path)
-	require.ErrorContains(t, err, "打开私钥文件失败")
+	require.ErrorContains(t, err, "open private key file")
 }
 
 func TestWritePrivateKeyFileReplaceTargetDirectory(t *testing.T) {
@@ -129,6 +130,6 @@ func TestWritePrivateKeyFileReplaceTargetDirectory(t *testing.T) {
 	require.NoError(t, os.Mkdir(target, 0o700))
 
 	err := WritePrivateKeyFile(target, []byte("key-data"))
-	require.ErrorContains(t, err, "替换私钥文件失败")
+	require.ErrorContains(t, err, "replace private key file")
 	assert.NotContains(t, err.Error(), "\n")
 }

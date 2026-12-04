@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### 复审修复（第二批）
+
+- 单文件复制改用 `ctxReader` 逐块检查 `context.Context`：`CopyFile`/`CopyDir`
+  复制大文件途中也能及时取消；删除无注入点的 `ioCopyBuffer` 薄封装。
+- `CopyDir`/`SyncNewFiles` 改用 `mkdirExclusive`（`os.Mkdir` + `EEXIST` 判定）
+  确认目标目录是否由本次调用创建，修复“检查与创建之间其他进程创建了目标目录、
+  随后复制失败会整体删除对方数据”的竞态；缺失的父目录固定按 0755 创建。
+- `SafeRemoveAll` 拒绝受保护系统目录的子目录时，错误信息提示可用
+  `AllowSystemSubdirs` 放行。
+- `PreserveXattrs` 跳过 POSIX ACL（`system.posix_acl_*`），`security.*` 标签
+  仍按普通 xattr 复制，与“ACL 默认不保留”的文档一致。
+- 多哨兵错误改用自定义 `Unwrap() []error` 的单行错误实现，替换全部
+  `errors.Join` 用法（类型冲突、空目录删除、跨设备部分移动），日志不再混入
+  换行。
+- 文档补充：取消粒度、目标符号链接语义、已存在目标目录元数据不变、
+  `RemoveAll` 的 TOCTOU 说明、root 读取其他用户私钥的限制。
+
+### 重构（无向后兼容）
+
+本项目仍处于早期开发阶段，本轮按“不向后兼容”原则重构：
+
+- 移除快速操作的 `context.Context` 参数：`ValidatePath`、`GetFileInfo`、
+  `EnsureParentDir`、`Mkdir`、`MkdirAll`、`Remove`、`RemoveEmptyDir` 的调用
+  方需去掉 ctx 实参；复制、同步、移动、递归删除、目录列举与流式写入仍保留 ctx。
+- 扩展 `CopyOptions`：新增 `PreserveOwner`、`PreserveXattrs`、
+  `PreserveHardlinks`、`PreserveModeBits`、`Sparse`；保留项默认关闭，零值行为
+  与旧版一致（仍执行 fsync）。
+- `SyncStats` 新增 `Dirs` 字段，统计本次新建的目录数（含新建的目标根目录）。
+- 文件布局调整：`CopyOptions` 移到 `options.go`，同步相关代码移到 `sync.go`，
+  元数据/稀疏复制辅助代码在 `metadata_unix.go` / `metadata_linux.go` /
+  `metadata_other.go`；公共 API 不变。
+
 ### 破坏性变更
 
 - 仅支持类 Unix 系统（`//go:build unix`）：删除 Windows、plan9、js/wasm 的
@@ -75,6 +107,47 @@
 - README 安全说明补充：`WritePrivateKeyFile` 不检查已存在目录是否世界可写，
   调用方需自行确保目录权限。
 
+### 评估修复（P0/P1/P2/P3）
+
+- **P0 数据丢失**：`Move` 的符号链接防护改为按 `rename` 语义解析目标父目录
+  （`resolvedRenameDest`），修复目标经符号链接父目录间接指向链接目标时把目标
+  文件替换成自指链接的问题；补充直接路径、符号链接父目录与 `EXDEV` 分支回归
+  测试。
+- **P1 性能**：新增 `CopyOptions{NoSync: true}` 与
+  `CopyFileWithOptions` / `CopyDirWithOptions` / `SyncNewFilesWithOptions`，
+  允许缓存、构建产物等可重建数据跳过逐文件 `fsync`；默认行为不变（持久化），
+  并新增基准测试量化差异。
+- **P2 权限**：`WriteReaderToFile` 覆盖已有普通文件时取原权限位与 `mode` 的
+  交集（不再把 0600 悄悄放宽为 0644，同时允许显式收紧），父目录改用
+  `EnsureParentDir` 以 0755 创建（原先 0750）。
+- **P2 安全**：`SafeRemoveAll` 在 Linux 上解析 `/proc/self/mountinfo`，拒绝
+  删除任意挂载点（包括 bind mount）；路径本身是符号链接时仍只删除链接。非
+  Linux 平台保持 best-effort，并在 README 中说明差异。
+- **P3**：`CopyDir` / `SyncNewFiles` 深度检查统一为“含起始目录最多 100 层”；
+  深层树错误逐层只附加条目名，错误消息长度不再随深度平方增长；`SyncNewFiles`
+  复制符号链接改用“不存在才创建”的原子语义，消除先 `Lstat` 再 `Remove` 的
+  并发窗口；`CopyFile` 跟随源链接而目录复制/移动不跟随、`SyncNewFiles` 对
+  类型冲突静默跳过、`rename` 后 `fsync` 失败可能表现为部分成功等语义写入
+  README。
+- 新增 P0 回归、挂载点解析、权限保留、大小写敏感文件系统同级文件与
+  `NoSync` 行为测试，以及复制性能基准。
+
+### 复查修复（P2/P3）
+
+- `WriteReaderToFile` 覆盖已有普通文件改为取原权限位与 `mode` 的交集：既不会把
+  0600 悄然放宽为 0644，也允许调用方显式收紧 0644→0600；`mode=0` 时保留原权限。
+  文档与测试覆盖放宽、收紧和取交集三种情况。
+- `SafeRemoveAll` 在 Linux 上同时拒绝“包含挂载点的目录”。此前只检查路径本身
+  是否为挂载点，删除挂载点的祖先目录会先递归进入挂载卷并清空内容，最后才在
+  挂载点得到 `EBUSY`；新增 mountinfo 后代匹配与回归测试。
+- `SyncNewFiles` 的行为与文档对齐：源目录对目标普通文件或符号链接同样静默
+  跳过（不再报错），目录条目类型冲突直接跳过；相应更新覆盖率测试。
+- `SyncNewFilesWithOptions` 单文件源正确传递 `opts`，`NoSync: true` 不再被忽略。
+- 测试对 umask 更稳健：预创建文件显式 `Chmod`；0755 断言在限制性 umask 下
+  跳过；`/proc/self/mountinfo` 不可读时挂载点测试跳过。新增挂载点祖先、权限
+  交集、`SyncNewFiles` 类型冲突与 `resolvedRenameDest` 回退测试。
+- 语句覆盖率提升到 87.8%。
+
 ### 测试与文档
 
 - 删除 Windows 相关实现与测试，清理仅 Windows 生效的测试分支；新增跨设备
@@ -83,3 +156,74 @@
 - 新增模块内 `LICENSE`、`CHANGELOG.md`；README 重写为 Unix-only 说明，并记录
   复制不保留的元数据、`Move` 部分成功语义与安全边界。
 - CI 增加覆盖率与 `golangci-lint` 检查；交叉构建目标改为 Linux/macOS/FreeBSD。
+
+### 改进建议 1–8 与剩余 P2/P3
+
+- **破坏性变更**：错误文案由中文改为英文（底层错误仍通过 `%w` 保留，可用
+  `errors.Is`/`errors.As` 判断）；`SyncNewFiles` 与 `SyncNewFilesWithOptions`
+  的返回值由 `error` 改为 `(SyncStats, error)`；新增哨兵 `ErrIsDirectory`、
+  `ErrNotRegular`、`ErrSymlink`、`ErrTypeConflict`、`ErrDirectoryNotEmpty`；
+  新增 `MoveWithOptions`、`SafeRemoveOptions`、`SafeRemoveAllWithOptions`。
+- 新增 `errors.go` 集中定义哨兵错误；`CopyFile`、`CopyDir`、`Move`、
+  `WritePrivateKeyFile`、`RemoveEmptyDir` 的主要失败分支用 `%w` 包装对应
+  哨兵（`CopyDir` 类型冲突同时满足 `ErrTypeConflict` 与 `ErrPathExist`）。
+- 修复 `CopyFile` 的 TOCTOU：先 `Stat` 分类、再 `Open`、最后 `fstat` 并用
+  `os.SameFile` 校验 inode 未在检查与打开之间被替换；源是 FIFO 时仍返回
+  `ErrNotRegular` 而不会阻塞在 `open` 上。
+- `CopyDir` 覆盖已存在符号链接时改用原子 `replaceSymlink`（同目录临时链接 +
+  `rename`），不再先 `Remove` 再 `Symlink`，中断时不会留下目标缺失的窗口。
+- `Move` 跨文件系统降级路径重写：普通文件直接写入目标一次（不再经历外层临时
+  文件与 `CopyFile` 内层临时文件的双重写入）；目录降级复用
+  `CopyDirWithOptions`；符号链接降级用原子 `replaceSymlink`；新增
+  `MoveWithOptions` 支持 `NoSync`，`rename` 快路径与删除源后按选项决定是否
+  同步目录。
+- `SafeRemoveAll` 增加可选项：`AdditionalProtected` 追加保护路径，
+  `AllowSystemSubdirs` 允许删除受保护系统目录下的用户子目录（例如
+  `/home/user/tmp`），默认行为不变；`compactPaths` 去重改为按目标 `goos`
+  规范化（不再使用运行时 `runtime.GOOS`）。
+- `WritePrivateKeyFile` 在写入前用 `EvalSymlinks` 解析父目录，确保临时文件、
+  `rename` 与目录同步都发生在真实目录上，避免经父目录符号链接写到意外位置。
+- 删除死代码 `isMountPoint`（Linux 实现与其非 Linux 桩），其测试一并移除。
+- 统一目录深度上限为 `maxTreeDepth = 100`（`ListFileInfo` 由 64 调整为
+  100，与复制/同步/移动一致）。
+- `RemoveEmptyDir` 对非空目录返回 `ErrDirectoryNotEmpty`（同时保留底层
+  `ENOTEMPTY`），对非目录返回 `ErrIsDirectory`。
+- 补充测试：哨兵 `errors.Is`、`SyncStats` 计数与冲突记录、`MoveWithOptions`、
+  `SafeRemoveAllWithOptions`、私钥写入解析父目录符号链接、符号链接原子覆盖。
+
+### 重新评估修订
+
+- `CopyFile` 的 no-op 判定（源与目标相同、解析后相同）提前到打开源之前：同一
+  路径不再要求读权限；TOCTOU 校验保留在打开后、复制前，源在检查与打开之间被
+  替换时报错。
+- `SafeRemoveAllWithOptions` 的 `AdditionalProtected` 先解析符号链接再比较：
+  保护 `/tmp/alias`（指向 `/tmp/real`）时，删除 `/tmp/real/...` 同样被拒绝。
+- `SyncNewFiles` 单文件同步到其自身所在目录时按 no-op 处理，不再计入
+  `Skipped`。
+- 上下文错误文案由 “context canceled” 改为 “context error”，避免
+  `DeadlineExceeded` 被误述为取消；`errors.Is(err, context.Canceled /
+  context.DeadlineExceeded)` 语义不变。
+- `CopyFile` 目标目录内存在同名目录时，错误同时满足 `ErrTypeConflict` 与
+  `ErrPathExist`，与 `CopyDir` 的类型冲突语义一致。
+- 新增回归测试：同路径不可读源、`AdditionalProtected` 符号链接、同步到自身
+  父目录、上下文超时包装、类型冲突哨兵。
+
+### 随机化审计修订
+
+- `overwrite=false` 的硬链接回退路径（无硬链接文件系统，如部分 FAT/SMB/
+  FUSE 挂载）在目标文件模式不含读位（如 `0200`）时，会因打开临时文件失败
+  而返回 `permission denied`；现在回退前临时补上 `0600`、打开后恢复原
+  权限，复制本身和最终 mode 不受影响。
+
+### P2/P3 修复（第四轮复审）
+
+- 新增哨兵 `ErrProtectedPath`：`SafeRemoveAll` 的所有“拒绝删除”分支（系统
+  目录/子树、`AdditionalProtected`、当前工作目录及其父目录、包含挂载点）统一
+  用 `%w` 包装，调用方可用 `errors.Is` 区分保护拒绝与真实 I/O 错误。
+- 新增哨兵 `ErrPartialMove`：`Move` 跨文件系统写入目标后删除源失败的三种
+  路径（目录/文件/符号链接）统一用 `errors.Join(ErrPartialMove, err)` 包装，
+  部分成功可被程序化识别。
+- `SyncStats` 统计路径不再重复 `Lstat`：常规跳过分支直接复用调用方已取得的
+  `os.FileInfo`，只有并发创建导致的 `EEXIST` 才补一次 `Lstat`，消除文档中
+  提到的“统计可能因并发略有偏差”的常见来源。
+- 文档：`doc.go`、`README.md` 补充两个新哨兵；`CHANGELOG` 记录本轮修复。

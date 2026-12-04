@@ -25,21 +25,21 @@ const maxPrivateKeyBytes = 1 << 20
 // 调用方仍负责解析返回的 PEM/DER 内容。
 func ReadPrivateKeyFile(path string) ([]byte, error) {
 	if path == "" {
-		return nil, fmt.Errorf("私钥路径不能为空")
+		return nil, fmt.Errorf("private key path cannot be empty")
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, fmt.Errorf("解析私钥路径失败: %w", err)
+		return nil, fmt.Errorf("resolve private key path: %w", err)
 	}
 	inspected, err := os.Lstat(abs)
 	if err != nil {
-		return nil, fmt.Errorf("读取私钥文件失败: %w", err)
+		return nil, fmt.Errorf("read private key file: %w", err)
 	}
 	if inspected.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("私钥文件不能是符号链接: %s", abs)
+		return nil, fmt.Errorf("private key file must not be a symlink: %s: %w", abs, ErrSymlink)
 	}
 	if !inspected.Mode().IsRegular() {
-		return nil, fmt.Errorf("私钥路径必须是普通文件: %s", abs)
+		return nil, fmt.Errorf("private key path must be a regular file: %s: %w", abs, ErrNotRegular)
 	}
 	if err := checkPrivateKeyOwner(inspected); err != nil {
 		return nil, err
@@ -48,21 +48,21 @@ func ReadPrivateKeyFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if inspected.Size() > maxPrivateKeyBytes {
-		return nil, fmt.Errorf("私钥文件过大（%d 字节）: %s", inspected.Size(), abs)
+		return nil, fmt.Errorf("private key file too large (%d bytes): %s", inspected.Size(), abs)
 	}
 
 	f, err := openPrivateKey(abs)
 	if err != nil {
-		return nil, fmt.Errorf("打开私钥文件失败: %w", err)
+		return nil, fmt.Errorf("open private key file: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 
 	opened, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("检查私钥文件失败: %w", err)
+		return nil, fmt.Errorf("stat private key file: %w", err)
 	}
 	if !os.SameFile(inspected, opened) {
-		return nil, fmt.Errorf("私钥文件在检查期间被替换: %s", abs)
+		return nil, fmt.Errorf("private key file was replaced during inspection: %s", abs)
 	}
 	if err := checkPrivateKeyPermissions(opened); err != nil {
 		return nil, err
@@ -70,13 +70,13 @@ func ReadPrivateKeyFile(path string) ([]byte, error) {
 
 	data, err := io.ReadAll(io.LimitReader(f, maxPrivateKeyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("读取私钥内容失败: %w", err)
+		return nil, fmt.Errorf("read private key contents: %w", err)
 	}
 	if len(data) > maxPrivateKeyBytes {
-		return nil, fmt.Errorf("私钥文件过大（超过 %d 字节）: %s", maxPrivateKeyBytes, abs)
+		return nil, fmt.Errorf("private key file too large (exceeds %d bytes): %s", maxPrivateKeyBytes, abs)
 	}
 	if len(data) == 0 {
-		return nil, fmt.Errorf("私钥文件为空: %s", abs)
+		return nil, fmt.Errorf("private key file is empty: %s", abs)
 	}
 	return data, nil
 }
@@ -88,17 +88,18 @@ func ReadPrivateKeyFile(path string) ([]byte, error) {
 //   - 如果本次调用创建了所在目录，目录权限为 0700；
 //   - 已存在的目录保持原有权限不变（静默修改 cwd、/tmp、/home 等共享目录
 //     既意外又危险）；
-//   - 目录本身是符号链接时拒绝写入，避免把私钥写进攻击者控制的链接目标。
+//   - 目录本身是符号链接时拒绝写入；父路径中的符号链接会被解析，写入落在
+//     解析后的真实目录中。
 func WritePrivateKeyFile(path string, data []byte) error {
 	if path == "" {
-		return fmt.Errorf("私钥路径不能为空")
+		return fmt.Errorf("private key path cannot be empty")
 	}
 	if len(data) == 0 {
-		return fmt.Errorf("私钥内容不能为空")
+		return fmt.Errorf("private key content cannot be empty")
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return fmt.Errorf("解析私钥路径失败: %w", err)
+		return fmt.Errorf("resolve private key path: %w", err)
 	}
 	dir := filepath.Dir(abs)
 	dirCreated, err := ensurePrivateKeyDir(dir)
@@ -107,37 +108,45 @@ func WritePrivateKeyFile(path string, data []byte) error {
 	}
 	if dirCreated {
 		if err := tightenPrivateKeyDir(dir); err != nil {
-			return fmt.Errorf("收紧私钥目录权限失败: %w", err)
+			return fmt.Errorf("tighten private key directory permissions: %w", err)
 		}
 	}
 
-	tmp, err := os.CreateTemp(dir, ".private-key-*")
+	// 解析父路径中的符号链接：如果 dir 通过链接指向别处，写入必须落在解析后
+	// 的真实目录，否则 replaceFile 与 syncDir 会作用在不同路径上。
+	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return fmt.Errorf("创建临时私钥文件失败: %w", err)
+		return fmt.Errorf("resolve private key directory: %w", err)
+	}
+	dest := filepath.Join(realDir, filepath.Base(abs))
+
+	tmp, err := os.CreateTemp(realDir, ".private-key-*")
+	if err != nil {
+		return fmt.Errorf("create temporary private key file: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
 
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("设置私钥权限失败: %w", err)
+		return fmt.Errorf("set private key permissions: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("写入私钥失败: %w", err)
+		return fmt.Errorf("write private key: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("同步私钥文件失败: %w", err)
+		return fmt.Errorf("fsync private key file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("关闭私钥文件失败: %w", err)
+		return fmt.Errorf("close private key file: %w", err)
 	}
-	if err := replaceFile(tmpName, abs); err != nil {
-		return fmt.Errorf("替换私钥文件失败: %w", err)
+	if err := replaceFile(tmpName, dest); err != nil {
+		return fmt.Errorf("replace private key file: %w", err)
 	}
-	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("同步私钥目录失败: %w", err)
+	if err := syncDir(realDir); err != nil {
+		return fmt.Errorf("fsync private key directory: %w", err)
 	}
 	return nil
 }
@@ -159,22 +168,22 @@ func ensurePrivateKeyDir(dir string) (bool, error) {
 		// 并发创建：仅确认类型，保持已存在目录的权限不变。
 		info, statErr := os.Lstat(dir)
 		if statErr != nil {
-			return false, fmt.Errorf("检查私钥目录失败: %w", statErr)
+			return false, fmt.Errorf("inspect private key directory: %w", statErr)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return false, fmt.Errorf("私钥目录不能是符号链接: %s", dir)
+			return false, fmt.Errorf("private key directory must not be a symlink: %s", dir)
 		}
 		if !info.IsDir() {
-			return false, fmt.Errorf("私钥目录路径不是目录: %s", dir)
+			return false, fmt.Errorf("private key directory path is not a directory: %s", dir)
 		}
 		return false, nil
 	case errors.Is(err, os.ErrNotExist):
 		// 父目录不存在，递归创建；0700 受 umask 限制只会更严格。
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return false, fmt.Errorf("创建私钥目录失败: %w", err)
+			return false, fmt.Errorf("create private key directory: %w", err)
 		}
 		return false, nil
 	default:
-		return false, fmt.Errorf("创建私钥目录失败: %w", err)
+		return false, fmt.Errorf("create private key directory: %w", err)
 	}
 }

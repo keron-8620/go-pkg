@@ -101,7 +101,7 @@ func TestMoveSymlink(t *testing.T) {
 func TestMoveRejectsNestedDestination(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
-	require.NoError(t, os.MkdirAll(src, 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "sub"), 0o755))
 
 	err := Move(context.Background(), src, filepath.Join(src, "nested"))
 	require.Error(t, err)
@@ -130,6 +130,8 @@ func TestMoveCrossDeviceFilePreservesMetadata(t *testing.T) {
 	srcRoot, dstRoot := crossDeviceDirs(t)
 	src := filepath.Join(srcRoot, "src.txt")
 	require.NoError(t, os.WriteFile(src, []byte("cross-device"), 0o640))
+	// WriteFile 的 mode 受 umask 影响；显式 Chmod 保证源权限确定。
+	require.NoError(t, os.Chmod(src, 0o640))
 	mtime := time.Unix(1_600_000_000, 0)
 	require.NoError(t, os.Chtimes(src, mtime, mtime))
 
@@ -197,7 +199,7 @@ func TestMoveCrossDeviceSourceRemovalFailureIsPartialSuccess(t *testing.T) {
 	dst := filepath.Join(dstRoot, "dst.txt")
 	err := Move(context.Background(), src, dst)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "目标已写入")
+	assert.Contains(t, err.Error(), "destination written")
 	dstData, readErr := os.ReadFile(dst)
 	require.NoError(t, readErr)
 	assert.Equal(t, "partial", string(dstData))
@@ -220,5 +222,5 @@ func TestMovePermissionErrorIsNotTreatedAsCrossDevice(t *testing.T) {
 	err := Move(context.Background(), src, filepath.Join(t.TempDir(), "dst.txt"))
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, os.ErrNotExist)
-	assert.Contains(t, err.Error(), "重命名失败")
+	assert.Contains(t, err.Error(), "rename failed")
 }

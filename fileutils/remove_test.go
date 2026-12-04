@@ -11,7 +11,6 @@ import (
 )
 
 func TestRemove(t *testing.T) {
-	ctx := context.Background()
 
 	// 创建临时目录
 	tempDir, err := os.MkdirTemp("", "test")
@@ -25,7 +24,7 @@ func TestRemove(t *testing.T) {
 	_ = tempFile.Close()
 
 	// 测试删除文件
-	err = Remove(ctx, tempFilePath)
+	err = Remove(tempFilePath)
 	assert.NoError(t, err)
 
 	// 验证文件已删除
@@ -34,7 +33,7 @@ func TestRemove(t *testing.T) {
 	assert.False(t, exists)
 
 	// 测试删除不存在的文件
-	err = Remove(ctx, tempFilePath)
+	err = Remove(tempFilePath)
 	assert.NoError(t, err)
 
 	// 创建空目录
@@ -43,7 +42,7 @@ func TestRemove(t *testing.T) {
 	require.NoError(t, err)
 
 	// 测试删除空目录
-	err = Remove(ctx, emptyDir)
+	err = Remove(emptyDir)
 	assert.NoError(t, err)
 
 	// 验证目录已删除
@@ -118,16 +117,15 @@ func TestSafeRemoveAll(t *testing.T) {
 	// 测试删除系统路径（应该失败）
 	err = SafeRemoveAll(ctx, "/")
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "安全检查失败, 禁止删除系统核心路径")
+	assert.Contains(t, err.Error(), "safety check failed, refusing to remove a protected system path")
 
 	// 测试删除系统路径的子目录（应该失败）
 	err = SafeRemoveAll(ctx, "/usr/test")
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "安全检查失败, 禁止删除系统路径子目录")
+	assert.Contains(t, err.Error(), "safety check failed, refusing to remove a subdirectory of a protected system path")
 }
 
 func TestRemoveEmptyDir(t *testing.T) {
-	ctx := context.Background()
 
 	// 创建临时目录
 	tempDir, err := os.MkdirTemp("", "test")
@@ -140,7 +138,7 @@ func TestRemoveEmptyDir(t *testing.T) {
 	require.NoError(t, err)
 
 	// 测试删除空目录
-	err = RemoveEmptyDir(ctx, emptyDir)
+	err = RemoveEmptyDir(emptyDir)
 	assert.NoError(t, err)
 
 	// 验证目录已删除
@@ -158,9 +156,9 @@ func TestRemoveEmptyDir(t *testing.T) {
 	require.NoError(t, err)
 
 	// 测试删除非空目录（应该失败）
-	err = RemoveEmptyDir(ctx, nonEmptyDir)
+	err = RemoveEmptyDir(nonEmptyDir)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "删除空目录失败（可能目录非空）")
+	assert.Contains(t, err.Error(), "remove empty directory failed")
 }
 
 func TestDarwinProtectedPaths(t *testing.T) {
@@ -183,7 +181,7 @@ func TestDarwinProtectedPaths(t *testing.T) {
 	for _, p := range protected {
 		err := rejectUnsafeRemovePathFor(p, "darwin")
 		require.Error(t, err, "path %q must be protected on darwin", p)
-		assert.Contains(t, err.Error(), "安全检查失败")
+		assert.Contains(t, err.Error(), "safety check failed")
 	}
 	require.NoError(t, rejectUnsafeRemovePathFor("/data/project", "darwin"))
 	require.NoError(t, rejectUnsafeRemovePathFor("/private/var/folders/xy/T/fileutils", "darwin"))
@@ -202,7 +200,7 @@ func TestLinuxProtectedSubtrees(t *testing.T) {
 	for _, p := range protected {
 		err := rejectUnsafeRemovePathFor(p, "linux")
 		require.Error(t, err, "path %q must be protected on linux", p)
-		assert.Contains(t, err.Error(), "安全检查失败")
+		assert.Contains(t, err.Error(), "safety check failed")
 	}
 	require.NoError(t, rejectUnsafeRemovePathFor("/tmp/scratch", "linux"))
 	require.NoError(t, rejectUnsafeRemovePathFor("/data/project", "linux"))
@@ -211,5 +209,5 @@ func TestLinuxProtectedSubtrees(t *testing.T) {
 func TestRemoveAllRejectsCwd(t *testing.T) {
 	err := RemoveAll(context.Background(), ".")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "当前工作目录")
+	assert.Contains(t, err.Error(), "current working directory")
 }
