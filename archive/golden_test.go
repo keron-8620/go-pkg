@@ -71,7 +71,7 @@ func TestGoldenCLIArchives(t *testing.T) {
 					t.Fatal(err)
 				}
 				if !os.SameFile(helloInfo, hardInfo) {
-					t.Fatal("hard.txt is not hardlinked to hello.txt")
+					t.Fatal("hard.txt is not a hard link to hello.txt")
 				}
 			}
 		})

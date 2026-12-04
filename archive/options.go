@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 )
 
 // SymlinkHandling 定义压缩与解压时处理符号链接的策略。
@@ -62,14 +63,20 @@ type ArchiveOptions struct {
 	// Context 用于取消耗时操作；nil 等价于 context.Background。
 	Context context.Context
 
-	// MaxFileSize 限制单个常规文件的字节数，0 表示不限制。
+	// MaxFileSize 限制单个常规条目在归档中声明的字节数，0 表示不限制。
+	// zip 中被过滤器跳过的条目不会被解压，也不计入；tar.gz 中被跳过的条目
+	// 仍会被读取并计入。
 	// 压缩时超限返回 ErrFileSizeExceeded；解压时用于防御压缩炸弹。
 	MaxFileSize int64
 
-	// MaxFiles 限制归档条目数量（含目录、符号链接、硬链接），0 表示不限制。
+	// MaxFiles 限制归档条目数量（含目录、符号链接、硬链接与归档根目录条目），
+	// 0 表示不限制。
 	MaxFiles int
 
-	// MaxTotalSize 限制一次解压写出的常规文件总字节数，0 表示不限制。
+	// MaxTotalSize 限制会被读取的常规条目声明字节数的累计值，0 表示不限制。
+	// 统计口径与 MaxFileSize 一致：zip 中被过滤器跳过的条目不计入，tar.gz
+	// 中被跳过的条目计入。压缩时按已成功写入归档的常规文件字节数累计，
+	// 超限返回 ErrTotalSizeExceeded；解压时用于防御压缩炸弹。
 	MaxTotalSize int64
 
 	// MaxExtractPathDepth 限制解压条目路径的最大层级（"a/b/c" 为 3 层），
@@ -97,6 +104,12 @@ type ArchiveOptions struct {
 	// 解压工具。默认 false，保留原始链接目标。
 	RejectEscapingSymlinks bool
 
+	// AllowBackslashNames 为 true 时允许归档条目名包含反斜杠，默认拒绝。
+	// 仅影响压缩；本包解压时仍会把反斜杠当作分隔符归一化，因此这类名字
+	// 解压后可能改变（zip 与 tar.gz 都是如此）。只在归档交给外部工具处理
+	// 且明确接受该差异时开启。
+	AllowBackslashNames bool
+
 	// BufferSize 是压缩/解压时复用拷贝缓冲区的大小，0 表示使用默认值。
 	BufferSize int
 
@@ -114,21 +127,27 @@ type ArchiveOptions struct {
 
 	// ArchiveFileMode 是压缩完成后归档文件的权限，默认 0600。
 	ArchiveFileMode os.FileMode
+
+	// StagingLeaseHeartbeat 是没有文件锁平台（plan9、js/wasm 等）上刷新
+	// 暂存标记 mtime 的心跳间隔，0 表示 DefaultStagingLeaseHeartbeat。
+	// 清理宽限期（CleanupStagingWithGrace）必须显著大于该值。
+	StagingLeaseHeartbeat time.Duration
 }
 
 // DefaultOptions 返回一份可以安全修改的默认选项副本。
 func DefaultOptions() ArchiveOptions {
 	return ArchiveOptions{
-		Context:             context.Background(),
-		MaxFileSize:         defaultMaxFileSize,
-		MaxFiles:            defaultMaxFiles,
-		MaxTotalSize:        defaultMaxTotalSize,
-		MaxExtractPathDepth: defaultMaxPathDepth,
-		Symlinks:            SymlinkPreserve,
-		BufferSize:          defaultBufferSize,
-		ExtractDirMode:      defaultDirMode,
-		ExtractFileMode:     defaultFileMode,
-		ArchiveFileMode:     defaultArchiveMode,
+		Context:               context.Background(),
+		MaxFileSize:           defaultMaxFileSize,
+		MaxFiles:              defaultMaxFiles,
+		MaxTotalSize:          defaultMaxTotalSize,
+		MaxExtractPathDepth:   defaultMaxPathDepth,
+		Symlinks:              SymlinkPreserve,
+		BufferSize:            defaultBufferSize,
+		ExtractDirMode:        defaultDirMode,
+		ExtractFileMode:       defaultFileMode,
+		ArchiveFileMode:       defaultArchiveMode,
+		StagingLeaseHeartbeat: DefaultStagingLeaseHeartbeat,
 	}
 }
 
@@ -137,13 +156,30 @@ type ArchiveOption func(*ArchiveOptions)
 
 // WithOptions 用给定的完整选项替换当前选项，常用于从 DefaultOptions 出发
 // 构造一组配额。切片字段在应用时会复制，避免调用方后续修改影响内部状态。
+// 三个 mode 字段与 StagingLeaseHeartbeat 为零值时取各自默认值，其余字段的
+// 零值保持“不限制”语义。
 func WithOptions(options ArchiveOptions) ArchiveOption {
 	copied := options
 	copied.ExcludePatterns = append([]string(nil), options.ExcludePatterns...)
 	copied.IncludeOnly = append([]string(nil), options.IncludeOnly...)
 	copied.AllowedExtensions = append([]string(nil), options.AllowedExtensions...)
+	if copied.ExtractDirMode.Perm() == 0 {
+		copied.ExtractDirMode = defaultDirMode
+	}
+	if copied.ExtractFileMode.Perm() == 0 {
+		copied.ExtractFileMode = defaultFileMode
+	}
+	if copied.ArchiveFileMode.Perm() == 0 {
+		copied.ArchiveFileMode = defaultArchiveMode
+	}
 	return func(o *ArchiveOptions) {
 		*o = copied
+		// 同一个 ArchiveOption 可能被并发复用；validateOptions 会原地归一化
+		// AllowedExtensions，如果每次应用都共享 copied 的切片底层数组，多个
+		// 并发调用就会写同一块内存。这里按次复制，保证每次应用互不影响。
+		o.ExcludePatterns = append([]string(nil), copied.ExcludePatterns...)
+		o.IncludeOnly = append([]string(nil), copied.IncludeOnly...)
+		o.AllowedExtensions = append([]string(nil), copied.AllowedExtensions...)
 	}
 }
 
@@ -154,21 +190,23 @@ func WithContext(ctx context.Context) ArchiveOption {
 	}
 }
 
-// WithMaxFileSize 设置单个文件的最大字节数，0 表示不限制。
+// WithMaxFileSize 设置单个常规条目的最大声明字节数，0 表示不限制；统计口径
+// 见 ArchiveOptions.MaxFileSize。
 func WithMaxFileSize(size int64) ArchiveOption {
 	return func(o *ArchiveOptions) {
 		o.MaxFileSize = size
 	}
 }
 
-// WithMaxFiles 设置归档条目的最大数量，0 表示不限制。
+// WithMaxFiles 设置归档条目的最大数量（含目录、链接与根目录条目），0 表示不限制。
 func WithMaxFiles(count int) ArchiveOption {
 	return func(o *ArchiveOptions) {
 		o.MaxFiles = count
 	}
 }
 
-// WithMaxTotalSize 设置一次解压写出的总字节数上限，0 表示不限制。
+// WithMaxTotalSize 设置会被读取的常规条目声明字节数累计上限，0 表示不限
+// 制；统计口径见 ArchiveOptions.MaxTotalSize。
 func WithMaxTotalSize(size int64) ArchiveOption {
 	return func(o *ArchiveOptions) {
 		o.MaxTotalSize = size
@@ -219,6 +257,23 @@ func WithSymlinks(handling SymlinkHandling) ArchiveOption {
 func WithRejectEscapingSymlinks(reject bool) ArchiveOption {
 	return func(o *ArchiveOptions) {
 		o.RejectEscapingSymlinks = reject
+	}
+}
+
+// WithAllowBackslashNames 设置压缩时是否允许条目名包含反斜杠（默认拒绝）。
+// 允许后 zip 条目名按字面量保存，但本包解压时仍会把反斜杠当分隔符，名字
+// 可能改变；仅建议在归档交给外部工具消费时使用。
+func WithAllowBackslashNames(allow bool) ArchiveOption {
+	return func(o *ArchiveOptions) {
+		o.AllowBackslashNames = allow
+	}
+}
+
+// WithStagingLeaseHeartbeat 设置没有文件锁平台上的暂存标记心跳间隔；
+// 0 表示 DefaultStagingLeaseHeartbeat。清理宽限期必须显著大于该值。
+func WithStagingLeaseHeartbeat(interval time.Duration) ArchiveOption {
+	return func(o *ArchiveOptions) {
+		o.StagingLeaseHeartbeat = interval
 	}
 }
 
@@ -286,9 +341,14 @@ func validateOptions(o *ArchiveOptions) error {
 		return fmt.Errorf("%w: MaxExtractPathDepth must not be negative", ErrInvalidOption)
 	case o.BufferSize < 0:
 		return fmt.Errorf("%w: BufferSize must not be negative", ErrInvalidOption)
+	case o.StagingLeaseHeartbeat < 0:
+		return fmt.Errorf("%w: StagingLeaseHeartbeat must not be negative", ErrInvalidOption)
 	}
 	if o.BufferSize == 0 {
 		o.BufferSize = defaultBufferSize
+	}
+	if o.StagingLeaseHeartbeat == 0 {
+		o.StagingLeaseHeartbeat = DefaultStagingLeaseHeartbeat
 	}
 
 	modes := []struct {

@@ -2,7 +2,7 @@ package archive
 
 import (
 	"archive/zip"
-	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -34,11 +34,12 @@ func ValidateSingleDirZip(src string, opts ...ArchiveOption) (string, error) {
 func writeZip(w io.Writer, src string, o ArchiveOptions, skip []string) error {
 	zw := zip.NewWriter(w)
 	buf := make([]byte, o.BufferSize)
+	var total int64
 	err := walkSource(src, o, skip, func(e sourceEntry) error {
 		if err := checkContext(o.Context); err != nil {
 			return err
 		}
-		return writeZipEntry(zw, e, buf, o.Context)
+		return writeZipEntry(zw, e, buf, &total, o)
 	})
 	if err != nil {
 		_ = zw.Close()
@@ -50,7 +51,7 @@ func writeZip(w io.Writer, src string, o ArchiveOptions, skip []string) error {
 	return nil
 }
 
-func writeZipEntry(zw *zip.Writer, e sourceEntry, buf []byte, ctx context.Context) error {
+func writeZipEntry(zw *zip.Writer, e sourceEntry, buf []byte, total *int64, o ArchiveOptions) error {
 	header := &zip.FileHeader{
 		Name:     e.name,
 		Modified: e.info.ModTime(),
@@ -86,7 +87,8 @@ func writeZipEntry(zw *zip.Writer, e sourceEntry, buf []byte, ctx context.Contex
 		if err != nil {
 			return fmt.Errorf("archive: open %q: %w", e.abs, err)
 		}
-		_, copyErr := io.CopyBuffer(wc, &contextReader{ctx: ctx, r: f}, buf)
+		qw := &quotaReader{r: &contextReader{ctx: o.Context, r: f}, total: total, maxFile: o.MaxFileSize, maxTotal: o.MaxTotalSize}
+		_, copyErr := io.CopyBuffer(wc, qw, buf)
 		closeErr := f.Close()
 		if copyErr != nil {
 			return fmt.Errorf("archive: zip file %q: %w", e.name, copyErr)
@@ -100,21 +102,95 @@ func writeZipEntry(zw *zip.Writer, e sourceEntry, buf []byte, ctx context.Contex
 	}
 }
 
-func readZipArchive(f *os.File, size int64, _ context.Context, consume func(archiveEntry) error) error {
+const (
+	zipEOCDSignature      = 0x06054b50
+	zip64EOCDSignature    = 0x06064b50
+	zip64LocatorSignature = 0x07064b50
+	zipEOCDLen            = 22
+	zip64EOCDLen          = 56
+	zip64LocatorLen       = 20
+	zipMaxCommentLen      = 65535
+	// zipEOCDTailWindow 覆盖 EOCD 及其允许的最大注释长度。
+	zipEOCDTailWindow = zipEOCDLen + zipMaxCommentLen
+)
+
+// zipDeclaredEntryCount 从 zip 尾部目录（EOCD，必要时 zip64 EOCD）读取声明
+// 的条目数，不解析中央目录本身，从而让 MaxFiles 在 archive/zip 分配中央
+// 目录内存之前生效。known 为 false 表示声明值不可靠（例如 0xFFFF 却没有
+// 对应的 zip64 记录），此时交给 archive/zip 解析后再兜底检查。
+func zipDeclaredEntryCount(f *os.File, size int64) (count int64, known bool, err error) {
+	if size < zipEOCDLen {
+		return 0, false, fmt.Errorf("%w: file is too small to be a zip archive", ErrUnsupportedFormat)
+	}
+	window := int64(zipEOCDTailWindow)
+	offset := size - window
+	if offset < 0 {
+		offset = 0
+		window = size
+	}
+	tail := make([]byte, window)
+	if _, err := f.ReadAt(tail, offset); err != nil {
+		return 0, false, fmt.Errorf("%w: read zip trailer: %v", ErrUnsupportedFormat, err)
+	}
+	pos := int64(-1)
+	for i := int64(len(tail)) - zipEOCDLen; i >= 0; i-- {
+		if binary.LittleEndian.Uint32(tail[i:]) == zipEOCDSignature {
+			pos = i
+			break
+		}
+	}
+	if pos < 0 {
+		return 0, false, fmt.Errorf("%w: zip end of central directory not found", ErrUnsupportedFormat)
+	}
+	eocd := tail[pos:]
+	commentLen := int64(binary.LittleEndian.Uint16(eocd[20:22]))
+	if pos+zipEOCDLen+commentLen > int64(len(tail)) {
+		return 0, false, fmt.Errorf("%w: zip comment exceeds archive size", ErrUnsupportedFormat)
+	}
+	declared := int64(binary.LittleEndian.Uint16(eocd[10:12]))
+	if declared != 0xFFFF {
+		return declared, true, nil
+	}
+	// zip64：定位记录紧挨在 EOCD 之前，指向 zip64 EOCD 记录。
+	locatorPos := pos - zip64LocatorLen
+	if locatorPos < 0 || binary.LittleEndian.Uint32(tail[locatorPos:]) != zip64LocatorSignature {
+		return 0, false, nil
+	}
+	z64Offset := binary.LittleEndian.Uint64(tail[locatorPos+8:])
+	if z64Offset > uint64(size) || uint64(size)-z64Offset < zip64EOCDLen {
+		return 0, false, nil
+	}
+	var record [zip64EOCDLen]byte
+	if _, err := f.ReadAt(record[:], int64(z64Offset)); err != nil { //nolint:gosec // 已校验 z64Offset 位于文件范围内
+		return 0, false, nil
+	}
+	if binary.LittleEndian.Uint32(record[:]) != zip64EOCDSignature {
+		return 0, false, nil
+	}
+	return int64(binary.LittleEndian.Uint64(record[32:40])), true, nil
+}
+
+func readZipArchive(f *os.File, size int64, o ArchiveOptions, consume func(archiveEntry) error) error {
+	// 先用 EOCD 预检声明条目数，避免超大中央目录在 MaxFiles 生效前被解析。
+	if declared, known, err := zipDeclaredEntryCount(f, size); err != nil {
+		return err
+	} else if known && o.MaxFiles > 0 && declared > int64(o.MaxFiles) {
+		return fmt.Errorf("%w: zip declares %d entries > limit %d", ErrEntryCountExceeded, declared, o.MaxFiles)
+	}
 	zr, err := zip.NewReader(f, size)
 	if err != nil {
 		return fmt.Errorf("archive: open zip: %w", err)
+	}
+	if o.MaxFiles > 0 && len(zr.File) > o.MaxFiles {
+		return fmt.Errorf("%w: %d", ErrEntryCountExceeded, o.MaxFiles)
 	}
 	for _, zf := range zr.File {
 		name, err := normalizeEntryName(zf.Name)
 		if err != nil {
 			return fmt.Errorf("archive: invalid zip entry %q: %w", zf.Name, err)
 		}
-		if name == "" {
-			continue
-		}
 		mode := zf.Mode()
-		entry := archiveEntry{name: name, clean: name, mode: mode.Perm()}
+		entry := archiveEntry{name: name, rawName: zf.Name, clean: name, mode: mode.Perm()}
 		switch {
 		case zf.FileInfo().IsDir():
 			entry.kind = kindDir

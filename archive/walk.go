@@ -101,6 +101,8 @@ func matchPattern(pattern, name string) bool {
 // walkSource 遍历 src，把每个需要写入归档的条目交给 emit。
 //
 // skip 中的绝对路径会被忽略（用于排除位于源目录内部的归档目标与临时文件）。
+// 除了比较词法路径，还会按文件身份（os.SameFile）排除同一文件的不同别名，
+// 避免 src/dst 经符号链接或 bind mount 指向同一目录时把归档自身写进归档。
 func walkSource(src string, o ArchiveOptions, skip []string, emit func(sourceEntry) error) error {
 	root, base, err := resolveSource(src)
 	if err != nil {
@@ -122,7 +124,11 @@ func walkSource(src string, o ArchiveOptions, skip []string, emit func(sourceEnt
 		if absErr != nil {
 			return fmt.Errorf("archive: resolve skipped path %q: %w", p, absErr)
 		}
-		w.skip[filepath.Clean(abs)] = struct{}{}
+		clean := filepath.Clean(abs)
+		w.skip[clean] = struct{}{}
+		if info, statErr := os.Lstat(clean); statErr == nil {
+			w.skipInfos = append(w.skipInfos, info)
+		}
 	}
 
 	info, err := os.Lstat(root)
@@ -160,6 +166,11 @@ func resolveSource(src string) (root, base string, err error) {
 		return "", "", fmt.Errorf("archive: resolve source path %q: %w", src, err)
 	}
 	base = filepath.Base(filepath.Clean(src))
+	if base == "." {
+		// 允许 Zip(".", ...) 之类的当前目录写法：归档顶层名取解析后的
+		// 目录名，避免条目名变成 "." 或空串。
+		base = filepath.Base(abs)
+	}
 	if base == "" || base == "." || base == string(filepath.Separator) || base == ".." {
 		return "", "", fmt.Errorf("%w: cannot derive an archive entry name from %q", ErrInvalidPath, src)
 	}
@@ -167,13 +178,34 @@ func resolveSource(src string) (root, base string, err error) {
 }
 
 type sourceWalker struct {
-	options ArchiveOptions
-	root    string
-	base    string
-	filter  *entryFilter
-	skip    map[string]struct{}
-	emit    func(sourceEntry) error
-	count   int
+	options   ArchiveOptions
+	root      string
+	base      string
+	filter    *entryFilter
+	skip      map[string]struct{}
+	skipInfos []os.FileInfo
+	emit      func(sourceEntry) error
+	count     int
+	total     int64
+}
+
+// isSkipped 报告 cleanPath 是否就是需要排除的目标/临时文件/补建目录；
+// 该检查只比较词法路径，不触碰文件系统。
+func (w *sourceWalker) isSkipped(cleanPath string) bool {
+	_, ok := w.skip[cleanPath]
+	return ok
+}
+
+// sameFileSkip 按文件身份排除归档自身：目标文件、临时文件或补建目录可能
+// 通过符号链接、硬链接、bind mount 或大小写/Unicode 归一化后的路径出现，
+// 其词法路径与目录项名称都可能不同，因此只比较 inode，不再依赖 basename。
+func (w *sourceWalker) sameFileSkip(info os.FileInfo) bool {
+	for _, skipInfo := range w.skipInfos {
+		if os.SameFile(skipInfo, info) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *sourceWalker) visit(p string, d fs.DirEntry, walkErr error) error {
@@ -184,8 +216,18 @@ func (w *sourceWalker) visit(p string, d fs.DirEntry, walkErr error) error {
 		return err
 	}
 	cleanPath := filepath.Clean(p)
-	if _, ok := w.skip[cleanPath]; ok {
+	if w.isSkipped(cleanPath) {
 		if d.IsDir() {
+			return filepath.SkipDir
+		}
+		return nil
+	}
+	info, err := d.Info()
+	if err != nil {
+		return fmt.Errorf("archive: stat %q: %w", p, err)
+	}
+	if w.sameFileSkip(info) {
+		if info.IsDir() {
 			return filepath.SkipDir
 		}
 		return nil
@@ -199,11 +241,6 @@ func (w *sourceWalker) visit(p string, d fs.DirEntry, walkErr error) error {
 	name := w.base
 	if rel != "." {
 		name = w.base + "/" + rel
-	}
-
-	info, err := d.Info()
-	if err != nil {
-		return fmt.Errorf("archive: stat %q: %w", p, err)
 	}
 	kind, link, skip, err := classifySource(info, cleanPath, w.options.Symlinks)
 	if err != nil {
@@ -269,12 +306,24 @@ func (w *sourceWalker) emitSingle(info os.FileInfo) error {
 }
 
 func (w *sourceWalker) append(entry sourceEntry) error {
+	if !w.options.AllowBackslashNames && strings.ContainsRune(entry.name, '\\') {
+		// zip 条目名是纯字符串，解压端会统一把反斜杠转成分隔符，落盘后
+		// 名字会改变；tar 端虽然按字面量还原，两格式行为不一致。直接拒绝，
+		// 保证压缩产物在任何平台解压都保持同一棵树。
+		return fmt.Errorf("%w: entry name %q contains a backslash; refusing to create an archive that would not round-trip", ErrInvalidPath, entry.name)
+	}
 	w.count++
 	if w.options.MaxFiles > 0 && w.count > w.options.MaxFiles {
 		return fmt.Errorf("%w: %d", ErrEntryCountExceeded, w.options.MaxFiles)
 	}
 	if entry.kind == kindRegular && w.options.MaxFileSize > 0 && entry.info.Size() > w.options.MaxFileSize {
 		return fmt.Errorf("%w: %s size %d > limit %d", ErrFileSizeExceeded, entry.abs, entry.info.Size(), w.options.MaxFileSize)
+	}
+	if entry.kind == kindRegular && w.options.MaxTotalSize > 0 && w.total+entry.info.Size() > w.options.MaxTotalSize {
+		return fmt.Errorf("%w: %d", ErrTotalSizeExceeded, w.options.MaxTotalSize)
+	}
+	if entry.kind == kindRegular {
+		w.total += entry.info.Size()
 	}
 	return w.emit(entry)
 }

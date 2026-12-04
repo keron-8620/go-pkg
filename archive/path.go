@@ -248,6 +248,13 @@ func validateSymlinkTarget(entry, link string) error {
 	return nil
 }
 
+// normalizeLinkTarget 把归档链接目标中的反斜杠统一为分隔符，并按当前平台
+// 转换路径分隔符。validateSymlinkTarget 按分隔符语义校验目标，创建链接时
+// 必须使用同一形式，否则会创建出指向字面反斜杠文件名的链接。
+func normalizeLinkTarget(link string) string {
+	return filepath.FromSlash(strings.ReplaceAll(link, "\\", "/"))
+}
+
 // contextReader 在每次读取前检查上下文，使大文件压缩也能及时响应取消。
 type contextReader struct {
 	ctx context.Context

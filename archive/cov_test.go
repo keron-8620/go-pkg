@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -127,7 +128,7 @@ func TestCommitDirect(t *testing.T) {
 		t.Fatal("expected commitDir failure when parent is a file")
 	}
 	var moves []mergeMove
-	if err := mergeMissing(filepath.Join(t.TempDir(), "missing"), t.TempDir(), &moves); err == nil {
+	if err := mergeMissing(filepath.Join(t.TempDir(), "missing"), t.TempDir(), &moves, os.Rename); err == nil {
 		t.Fatal("expected mergeMissing failure for missing source")
 	}
 }
@@ -160,7 +161,7 @@ func TestExtractDestinationUnderFile(t *testing.T) {
 
 func TestCompressInvalidSources(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "a.zip")
-	for _, src := range []string{"", "\x00", ".", ".."} {
+	for _, src := range []string{"", "\x00", ".."} {
 		if err := Zip(src, dst); err == nil {
 			t.Fatalf("expected error for source %q", src)
 		}
@@ -230,18 +231,20 @@ func TestUnreadableSourceDirectory(t *testing.T) {
 	}
 }
 
-func TestCommitFileOverEmptyDir(t *testing.T) {
+func TestCommitFileRejectsDirectoryDestination(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), "tmp")
 	mustWrite(t, tmp, "data", 0o600)
 	dst := filepath.Join(t.TempDir(), "emptydir")
 	if err := os.Mkdir(dst, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := commitFile(tmp, dst); err != nil {
-		t.Fatalf("commitFile over empty dir: %v", err)
+	err := commitFile(tmp, dst)
+	if !errors.Is(err, ErrUnsafeDestination) {
+		t.Fatalf("commitFile over directory = %v, want ErrUnsafeDestination", err)
 	}
-	if data := mustRead(t, dst); data != "data" {
-		t.Fatalf("committed content = %q", data)
+	info, statErr := os.Stat(dst)
+	if statErr != nil || !info.IsDir() {
+		t.Fatalf("destination directory was disturbed: %v, %v", info, statErr)
 	}
 }
 
@@ -274,7 +277,7 @@ func TestWriteSymlinkAndLinkDirect(t *testing.T) {
 	}
 
 	emptyLink := archiveEntry{name: "hard", clean: "hard", kind: kindHardlink, link: ""}
-	if err := extractor.queueHardlink(filepath.Join(root, "hard"), emptyLink, 1); err == nil {
+	if err := extractor.queueHardlink(filepath.Join(root, "hard"), emptyLink); err == nil {
 		t.Fatal("expected invalid hardlink target error")
 	}
 }
@@ -330,11 +333,18 @@ func (errorReader) Read([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestHandleEmptyCleanName(t *testing.T) {
 	extractor := newExtractor(t.TempDir(), DefaultOptions())
-	if err := extractor.handle(archiveEntry{kind: kindRegular, clean: ""}); err != nil {
-		t.Fatalf("empty entry name: %v", err)
+	if err := extractor.handle(archiveEntry{kind: kindRegular, clean: "", name: "."}); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("empty entry name err = %v, want ErrInvalidPath", err)
 	}
 	if extractor.entries != 1 {
 		t.Fatalf("entries = %d, want 1", extractor.entries)
+	}
+	// 归档根目录条目（"." 目录）仍应被静默跳过，供 GNU tar 的点根归档使用。
+	if err := extractor.handle(archiveEntry{kind: kindDir, clean: "", name: "."}); err != nil {
+		t.Fatalf("root directory entry must be skipped: %v", err)
+	}
+	if extractor.entries != 2 {
+		t.Fatalf("entries = %d, want 2", extractor.entries)
 	}
 }
 

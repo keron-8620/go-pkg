@@ -3,7 +3,6 @@ package archive
 import (
 	"archive/tar"
 	"compress/gzip"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -29,11 +28,12 @@ func ValidateSingleDirTarGz(src string, opts ...ArchiveOption) (string, error) {
 func writeTarGz(w io.Writer, src string, o ArchiveOptions, skip []string) error {
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
+	var total int64
 	err := walkSource(src, o, skip, func(e sourceEntry) error {
 		if err := checkContext(o.Context); err != nil {
 			return err
 		}
-		return writeTarEntry(tw, e, o.Context)
+		return writeTarEntry(tw, e, &total, o)
 	})
 	if err != nil {
 		_ = tw.Close()
@@ -50,7 +50,7 @@ func writeTarGz(w io.Writer, src string, o ArchiveOptions, skip []string) error 
 	return nil
 }
 
-func writeTarEntry(tw *tar.Writer, e sourceEntry, ctx context.Context) error {
+func writeTarEntry(tw *tar.Writer, e sourceEntry, total *int64, o ArchiveOptions) error {
 	header, err := tar.FileInfoHeader(e.info, e.link)
 	if err != nil {
 		return fmt.Errorf("archive: tar header %q: %w", e.name, err)
@@ -76,7 +76,8 @@ func writeTarEntry(tw *tar.Writer, e sourceEntry, ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("archive: open %q: %w", e.abs, err)
 	}
-	_, copyErr := io.Copy(tw, &contextReader{ctx: ctx, r: f})
+	qw := &quotaReader{r: &contextReader{ctx: o.Context, r: f}, total: total, maxFile: o.MaxFileSize, maxTotal: o.MaxTotalSize}
+	_, copyErr := io.Copy(tw, qw)
 	closeErr := f.Close()
 	if copyErr != nil {
 		return fmt.Errorf("archive: tar file %q: %w", e.name, copyErr)
@@ -87,7 +88,8 @@ func writeTarEntry(tw *tar.Writer, e sourceEntry, ctx context.Context) error {
 	return nil
 }
 
-func readTarGzArchive(f *os.File, _ int64, ctx context.Context, consume func(archiveEntry) error) error {
+func readTarGzArchive(f *os.File, _ int64, o ArchiveOptions, consume func(archiveEntry) error) error {
+	ctx := o.Context
 	gz, err := gzip.NewReader(f)
 	if err != nil {
 		return fmt.Errorf("archive: open gzip: %w", err)
@@ -110,10 +112,7 @@ func readTarGzArchive(f *os.File, _ int64, ctx context.Context, consume func(arc
 		if err != nil {
 			return fmt.Errorf("archive: invalid tar entry %q: %w", header.Name, err)
 		}
-		if name == "" {
-			continue
-		}
-		entry := archiveEntry{name: name, clean: name, mode: os.FileMode(header.Mode).Perm()} //nolint:gosec // tar 头 Mode 为 int64 权限位
+		entry := archiveEntry{name: name, rawName: header.Name, clean: name, mode: os.FileMode(header.Mode).Perm(), streamed: true} //nolint:gosec // tar 头 Mode 为 int64 权限位
 		switch header.Typeflag {
 		case tar.TypeDir:
 			entry.kind = kindDir

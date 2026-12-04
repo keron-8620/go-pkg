@@ -59,6 +59,8 @@ func compress(src, dst string, write archiveWriter, opts ...ArchiveOption) error
 	if err != nil {
 		return fmt.Errorf("archive: inspect destination directory %q: %w", parent, err)
 	}
+	// #nosec G301 -- 0755 is intentional: extraction targets are user-facing
+	// directories and the destination permissions are preserved from the archive.
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return fmt.Errorf("archive: create destination directory %q: %w", parent, err)
 	}
@@ -102,21 +104,71 @@ func compress(src, dst string, write archiveWriter, opts ...ArchiveOption) error
 	return nil
 }
 
-// commitFile 用临时文件替换目标。Windows 上 rename 不能覆盖已存在文件，
-// 因此失败后会删除目标并重试一次。
+// commitFile 用临时文件替换目标。
+//
+// 先尝试直接 rename（Unix 上原子覆盖）。失败时（典型为 Windows 上 rename
+// 不能覆盖已存在文件）不删除旧目标，而是把旧目标 rename 成同级备份，再
+// rename 新文件；任一步失败都尽力回滚，旧档不会在替换完成前消失。
 func commitFile(tmpName, dst string) error {
-	renameErr := os.Rename(tmpName, dst)
+	return commitFileWith(tmpName, dst, commitFileOps{rename: os.Rename, remove: os.Remove})
+}
+
+// commitFileOps 抽象提交与备份清理使用的文件系统操作，便于测试 Windows
+// 专属备份路径上“新档已提交但备份删除失败”的分支。
+type commitFileOps struct {
+	rename func(oldpath, newpath string) error
+	remove func(path string) error
+}
+
+func commitFileWith(tmpName, dst string, ops commitFileOps) error {
+	renameErr := ops.rename(tmpName, dst)
 	if renameErr == nil {
 		return nil
 	}
-	if _, statErr := os.Lstat(dst); statErr != nil {
+	dstInfo, statErr := os.Lstat(dst)
+	if statErr != nil {
 		return fmt.Errorf("archive: commit %q: %w", dst, renameErr)
 	}
-	if err := os.Remove(dst); err != nil {
-		return fmt.Errorf("archive: replace %q: %w", dst, err)
+	if !dstInfo.Mode().IsRegular() {
+		// rename 失败且目标是目录等非普通文件：不能把它当旧档 rename 成
+		// 备份，否则整个目录会从原位消失。留给调用方处理。
+		return errors.Join(
+			fmt.Errorf("archive: commit %q: %w", dst, renameErr),
+			fmt.Errorf("%w: destination %q is not a regular file", ErrUnsafeDestination, dst),
+		)
 	}
-	if err := os.Rename(tmpName, dst); err != nil {
+
+	parent := filepath.Dir(dst)
+	backupFile, err := os.CreateTemp(parent, ".archive-old-*")
+	if err != nil {
+		return fmt.Errorf("archive: prepare backup for %q: %w", dst, err)
+	}
+	backupName := backupFile.Name()
+	if err := backupFile.Close(); err != nil {
+		_ = os.Remove(backupName)
+		return fmt.Errorf("archive: prepare backup for %q: %w", dst, err)
+	}
+	// CreateTemp 已创建空文件，rename 需要目标不存在。
+	if err := os.Remove(backupName); err != nil {
+		return fmt.Errorf("archive: prepare backup for %q: %w", dst, err)
+	}
+	if err := ops.rename(dst, backupName); err != nil {
+		return fmt.Errorf("archive: back up %q: %w", dst, err)
+	}
+	if err := ops.rename(tmpName, dst); err != nil {
+		// 回滚：把旧档放回原位。回滚失败时报告两个错误，旧档仍在 backupName。
+		if rollbackErr := ops.rename(backupName, dst); rollbackErr != nil {
+			return errors.Join(
+				fmt.Errorf("archive: commit %q: %w", dst, err),
+				fmt.Errorf("archive: restore %q from %q: %w", dst, backupName, rollbackErr),
+			)
+		}
 		return fmt.Errorf("archive: commit %q: %w", dst, err)
+	}
+	if err := ops.remove(backupName); err != nil {
+		// 新档已经就位，归档本身可用；用专用哨兵让调用方区分“提交失败”
+		// 与“提交成功但旧档备份残留”。
+		return fmt.Errorf("%w: %w", ErrBackupLeftover, fmt.Errorf("archive: %q committed, but backup %q could not be removed: %w", dst, backupName, err))
 	}
 	return nil
 }
@@ -141,13 +193,27 @@ func missingDirs(dir string) ([]string, error) {
 	}
 }
 
+// commitFSOps 抽象提交阶段用到的文件系统操作，便于测试回滚、清理失败等
+// 极端分支；生产路径始终使用 defaultCommitFSOps。
+type commitFSOps struct {
+	rename    func(oldpath, newpath string) error
+	removeAll func(path string) error
+}
+
+var defaultCommitFSOps = commitFSOps{rename: os.Rename, removeAll: os.RemoveAll}
+
 // commitDir 把临时目录落到最终位置。目标不存在时直接 rename；目标已存在
 // 时先把旧目录改名备份，再把解压结果 rename 到位，最后把旧目录中未被
-// 归档覆盖的条目合并回来。任何一步失败都会回滚到原始目标目录。
-func commitDir(tempRoot, dst string) (err error) {
+// 归档覆盖的条目合并回来。正常失败路径会回滚到原始目标目录；若回滚本身
+// 失败，旧内容保留在备份目录中（目标可能已部分合并），错误中会给出路径。
+func commitDir(tempRoot, dst string) error {
+	return commitDirWith(tempRoot, dst, defaultCommitFSOps)
+}
+
+func commitDirWith(tempRoot, dst string, ops commitFSOps) (err error) {
 	dstInfo, err := os.Lstat(dst)
 	if errors.Is(err, os.ErrNotExist) {
-		if err := os.Rename(tempRoot, dst); err != nil {
+		if err := ops.rename(tempRoot, dst); err != nil {
 			return fmt.Errorf("archive: commit extraction: %w", err)
 		}
 		return nil
@@ -167,21 +233,26 @@ func commitDir(tempRoot, dst string) (err error) {
 	if err := os.Remove(backup); err != nil {
 		return fmt.Errorf("archive: prepare backup directory: %w", err)
 	}
-	if err := os.Rename(dst, backup); err != nil {
+	if err := ops.rename(dst, backup); err != nil {
 		return fmt.Errorf("archive: backup destination %q: %w", dst, err)
 	}
 	restored := false
+	rollbackBlocked := false
 	defer func() {
-		if restored {
+		if restored || rollbackBlocked {
 			return
 		}
-		// 回滚：删除新目录，恢复备份。回滚本身失败时与原错误合并返回，
-		// 避免目标目录处于未知状态却只报告最初的错误。
+		// 回滚：删除新目录，去掉暂存标记，恢复备份。回滚本身失败时与原
+		// 错误合并返回，避免目标目录处于未知状态却只报告最初的错误。
 		var rollbackErr error
-		if rmErr := os.RemoveAll(dst); rmErr != nil {
+		if rmErr := ops.removeAll(dst); rmErr != nil {
 			rollbackErr = fmt.Errorf("remove new destination: %w", rmErr)
 		}
-		if renameErr := os.Rename(backup, dst); renameErr != nil {
+		markerErr := removeStagingMarker(backup)
+		if markerErr != nil {
+			// 标记没去掉就不要再 rename，否则标记会被带进恢复后的目标目录。
+			rollbackErr = errors.Join(rollbackErr, markerErr)
+		} else if renameErr := ops.rename(backup, dst); renameErr != nil {
 			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore backup: %w", renameErr))
 		}
 		if rollbackErr != nil {
@@ -189,21 +260,61 @@ func commitDir(tempRoot, dst string) (err error) {
 		}
 	}()
 
-	if err := os.Rename(tempRoot, dst); err != nil {
+	if err := writeStagingMarker(backup, StagingBackup); err != nil {
+		return err
+	}
+
+	if err := ops.rename(tempRoot, dst); err != nil {
 		return fmt.Errorf("archive: commit extraction: %w", err)
 	}
 	moves := make([]mergeMove, 0, 8)
-	if err := mergeMissing(backup, dst, &moves); err != nil {
+	if err := mergeMissing(backup, dst, &moves, ops.rename); err != nil {
+		// 先撤销已移动的旧条目；若撤销本身失败，不能继续删除新目标，
+		// 否则未还原的条目会永久丢失。此时保留备份目录供人工恢复。
+		var undoErr error
 		for i := len(moves) - 1; i >= 0; i-- {
-			_ = os.Rename(moves[i].to, moves[i].from)
+			if moveErr := ops.rename(moves[i].to, moves[i].from); moveErr != nil {
+				undoErr = errors.Join(undoErr, fmt.Errorf("undo merge of %q: %w", moves[i].to, moveErr))
+			}
+		}
+		if undoErr != nil {
+			rollbackBlocked = true
+			return errors.Join(err, fmt.Errorf("archive: merge rollback failed, old destination preserved at %q: %w", backup, undoErr))
 		}
 		return err
 	}
 	restored = true
-	if err := os.RemoveAll(backup); err != nil {
-		return fmt.Errorf("archive: remove backup directory %q: %w", backup, err)
+	// 目标内容已提交，备份清理是尽力而为：清理失败不应把成功的解压报告
+	// 为失败，最多遗留一个 .archive-backup-* 目录。测试可通过 ops 注入
+	// removeAll 失败来覆盖该分支。
+	if rmErr := ops.removeAll(backup); rmErr == nil {
+		_ = removeStagingMarker(backup)
 	}
 	return nil
+}
+
+// quotaReader 在压缩时按实际读取的源字节数复核单文件与总量上限。遍历阶段
+// 的预检基于 stat 大小；源文件在扫描后继续增长时可能绕过预检，这里以真实
+// 读取量为准兜底（zip 统计未压缩字节，tar 同理，与声明大小口径一致）。
+type quotaReader struct {
+	r        io.Reader
+	read     int64
+	total    *int64
+	maxFile  int64
+	maxTotal int64
+}
+
+func (q *quotaReader) Read(p []byte) (int, error) {
+	n, err := q.r.Read(p)
+	q.read += int64(n)
+	*q.total += int64(n)
+	if q.maxFile > 0 && q.read > q.maxFile {
+		return n, ErrFileSizeExceeded
+	}
+	if q.maxTotal > 0 && *q.total > q.maxTotal {
+		return n, ErrTotalSizeExceeded
+	}
+	return n, err
 }
 
 // mergeMove 记录合并过程中移动过的条目，用于失败时按相反顺序回滚。
@@ -215,7 +326,7 @@ type mergeMove struct {
 // mergeMissing 把旧目标目录 backupRoot 中未被新解压结果覆盖的条目合并到
 // dstRoot。dstRoot 中已存在的路径优先（归档内容获胜）；只有“旧目录对
 // 新文件”的类型冲突会返回 ErrDestinationConflict，与历史行为保持一致。
-func mergeMissing(backupRoot, dstRoot string, moves *[]mergeMove) error {
+func mergeMissing(backupRoot, dstRoot string, moves *[]mergeMove, rename func(oldpath, newpath string) error) error {
 	entries, err := os.ReadDir(backupRoot)
 	if err != nil {
 		return fmt.Errorf("archive: read backup directory: %w", err)
@@ -229,7 +340,7 @@ func mergeMissing(backupRoot, dstRoot string, moves *[]mergeMove) error {
 		}
 		dstInfo, statErr := os.Lstat(dstPath)
 		if errors.Is(statErr, os.ErrNotExist) {
-			if err := os.Rename(srcPath, dstPath); err != nil {
+			if err := rename(srcPath, dstPath); err != nil {
 				return fmt.Errorf("archive: merge %q: %w", dstPath, err)
 			}
 			*moves = append(*moves, mergeMove{from: srcPath, to: dstPath})
@@ -240,7 +351,7 @@ func mergeMissing(backupRoot, dstRoot string, moves *[]mergeMove) error {
 		}
 		if srcInfo.IsDir() {
 			if dstInfo.IsDir() {
-				if err := mergeMissing(srcPath, dstPath, moves); err != nil {
+				if err := mergeMissing(srcPath, dstPath, moves, rename); err != nil {
 					return err
 				}
 				continue

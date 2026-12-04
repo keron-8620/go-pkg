@@ -213,10 +213,12 @@ jobs:
         run: GOWORK=off go vet ./...
       - name: go test -race
         run: GOWORK=off go test -race -count=1 ./...
-      - name: go test -cover
-        run: GOWORK=off go test -count=1 -coverprofile=coverage.out ./...
-      - name: coverage report
-        run: GOWORK=off go tool cover -func=coverage.out | tail -n 1
+      - name: coverage
+        run: |
+          GOWORK=off go test -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -n 1
+          total="$(go tool cover -func=coverage.out | awk '/^total:/ {sub("%","",$3); print $3}')"
+          awk -v t="$total" 'BEGIN { if (t+0 < 90) { print "coverage below 90%: " t "%"; exit 1 } }'
       - name: benchmark smoke
         run: GOWORK=off go test -run '^$' -bench . -benchtime 1x ./...
 

@@ -1,7 +1,6 @@
 package archive
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,18 +13,22 @@ import (
 // archiveEntry 是解压过程中从归档读出的一个条目。open 只在 read 的回调
 // 期间有效（tar 读取依赖流位置）。
 type archiveEntry struct {
-	name  string
-	clean string
-	kind  entryKind
-	mode  os.FileMode
-	size  int64
-	link  string
-	open  func() (io.ReadCloser, error)
+	name    string
+	rawName string
+	clean   string
+	kind    entryKind
+	mode    os.FileMode
+	size    int64
+	link    string
+	open    func() (io.ReadCloser, error)
+	// streamed 表示读取器在 consume 之后仍会继续读取该条目内容（tar.gz
+	// 必须如此才能推进到下一条目）；zip 中被跳过的条目不会被解压。
+	streamed bool
 }
 
 // archiveFormatReader 遍历归档条目，对每个条目调用 consume。consume 返回
 // 后读取器才会移动到下一条目，因此条目内容必须在此期间读完。
-type archiveFormatReader func(f *os.File, size int64, ctx context.Context, consume func(archiveEntry) error) error
+type archiveFormatReader func(f *os.File, size int64, o ArchiveOptions, consume func(archiveEntry) error) error
 
 // decompress 是解压的统一入口：全部条目先解压到 dst 同级的临时目录，成功
 // 后再 rename 或合并到 dst。
@@ -41,7 +44,9 @@ func decompress(src, dst string, read archiveFormatReader, opts ...ArchiveOption
 		return fmt.Errorf("%w: empty source or destination path", ErrInvalidPath)
 	}
 
-	f, err := os.Open(src)
+	// 解压源必须是常规文件。Unix 上用 O_NONBLOCK 打开：即使源在检查后
+	// 被替换成 FIFO，打开也不会阻塞，随后的 fstat 类型检查会拒绝它。
+	f, err := openArchiveSource(src)
 	if err != nil {
 		return fmt.Errorf("archive: open archive %q: %w", src, err)
 	}
@@ -52,6 +57,9 @@ func decompress(src, dst string, read archiveFormatReader, opts ...ArchiveOption
 	}
 	if info.IsDir() {
 		return fmt.Errorf("%w: archive %q is a directory", ErrInvalidPath, src)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: archive %q is not a regular file", ErrInvalidPath, src)
 	}
 
 	absDst, err := filepath.Abs(dst)
@@ -70,6 +78,8 @@ func decompress(src, dst string, read archiveFormatReader, opts ...ArchiveOption
 	}
 
 	parent := filepath.Dir(absDst)
+	// #nosec G301 -- 0755 is intentional for user-facing destination directories;
+	// extracted entries keep their own recorded permissions.
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return fmt.Errorf("archive: create destination parent %q: %w", parent, err)
 	}
@@ -77,10 +87,23 @@ func decompress(src, dst string, read archiveFormatReader, opts ...ArchiveOption
 	if err != nil {
 		return fmt.Errorf("archive: create temporary directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(tempRoot) }()
+	release, err := createStagingMarkerWithHeartbeat(tempRoot, StagingExtract, options.StagingLeaseHeartbeat)
+	if err != nil {
+		// 标记可能已创建（或截断），一并清理。
+		_ = removeStagingMarker(tempRoot)
+		_ = os.RemoveAll(tempRoot)
+		return err
+	}
+	// release 必须最后执行：先删除标记与目录，再释放租约，避免清理流程在
+	// 收尾期间取得锁并重复删除。
+	defer release()
+	defer func() {
+		_ = removeStagingMarker(tempRoot)
+		_ = os.RemoveAll(tempRoot)
+	}()
 
 	ex := newExtractor(tempRoot, options)
-	if err := read(f, info.Size(), options.Context, ex.handle); err != nil {
+	if err := read(f, info.Size(), options, ex.handle); err != nil {
 		return err
 	}
 	// 硬链接可能在目标条目之前出现，统一延后到所有条目写入后再解析。
@@ -94,14 +117,15 @@ func decompress(src, dst string, read archiveFormatReader, opts ...ArchiveOption
 }
 
 type extractor struct {
-	root      string
-	options   ArchiveOptions
-	filter    *entryFilter
-	buf       []byte
-	entries   int
-	total     int64
-	lastWrite map[string]int
-	hardlinks []pendingHardlink
+	root        string
+	options     ArchiveOptions
+	filter      *entryFilter
+	buf         []byte
+	entries     int
+	total       int64
+	actualTotal int64
+	seen        map[string]string // clean 路径 → 首次出现的原始条目名
+	hardlinks   []pendingHardlink
 }
 
 // pendingHardlink 记录待解析的硬链接。tar 允许链接先于目标出现，因此需要
@@ -110,17 +134,32 @@ type pendingHardlink struct {
 	entry  string // 归档内条目名
 	target string // 归档内链接目标（已归一化）
 	path   string // 解压后的目标路径
-	seq    int    // 该硬链接条目在归档中的顺序号
 }
 
 func newExtractor(root string, options ArchiveOptions) *extractor {
 	return &extractor{
-		root:      root,
-		options:   options,
-		filter:    newEntryFilter(options),
-		buf:       make([]byte, options.BufferSize),
-		lastWrite: make(map[string]int),
+		root:    root,
+		options: options,
+		filter:  newEntryFilter(options),
+		buf:     make([]byte, options.BufferSize),
+		seen:    make(map[string]string),
 	}
+}
+
+// countSize 按条目声明大小执行单文件/总量配额检查并累计解压总量。调用方
+// 必须保证同一常规条目只会调用一次。
+func (e *extractor) countSize(entry archiveEntry) error {
+	if entry.size < 0 {
+		return fmt.Errorf("%w: invalid size %d for %q", ErrSizeMismatch, entry.size, entry.clean)
+	}
+	if e.options.MaxFileSize > 0 && entry.size > e.options.MaxFileSize {
+		return fmt.Errorf("%w: %q", ErrFileSizeExceeded, entry.clean)
+	}
+	if e.options.MaxTotalSize > 0 && e.total+entry.size > e.options.MaxTotalSize {
+		return fmt.Errorf("%w: %d", ErrTotalSizeExceeded, e.options.MaxTotalSize)
+	}
+	e.total += entry.size
+	return nil
 }
 
 func (e *extractor) handle(entry archiveEntry) error {
@@ -132,25 +171,46 @@ func (e *extractor) handle(entry archiveEntry) error {
 		return fmt.Errorf("%w: %d", ErrEntryCountExceeded, e.options.MaxFiles)
 	}
 	if entry.clean == "" {
-		return nil
+		// "." 或 "./" 是 tar 中表示归档根目录的目录条目，直接跳过；其他
+		// 类型解析到根意味着文件名信息丢失，必须报错而不是静默丢弃内容。
+		if entry.kind == kindDir {
+			return nil
+		}
+		return fmt.Errorf("%w: entry name %q resolves to the archive root", ErrInvalidPath, entry.name)
 	}
 	if e.options.MaxExtractPathDepth > 0 && pathDepth(entry.clean) > e.options.MaxExtractPathDepth {
 		return fmt.Errorf("%w: %q", ErrPathDepthExceeded, entry.clean)
 	}
-	if e.filter.skipPath(entry.clean, entry.kind == kindDir) {
-		return nil
-	}
+	isDir := entry.kind == kindDir
+	skip := e.filter.skipPath(entry.clean, isDir)
 	if entry.kind == kindRegular && !e.filter.extensionAllowed(entry.clean) {
+		skip = true
+	}
+	// 大小配额按归档中的声明大小统计。只有“会被读取”的常规条目才计数：
+	// tar.gz 中被跳过的条目仍会被读取器读尽，必须计入；zip 中被跳过的条目
+	// 不会被解压，因此不计入。
+	if entry.kind == kindRegular && (!skip || entry.streamed) {
+		if err := e.countSize(entry); err != nil {
+			return err
+		}
+	}
+	if skip {
 		return nil
 	}
+	// 不同原始名归一化后落入同一路径（反斜杠/斜杠混用等）会在解压时
+	// 互相覆盖，必须拒绝。同名条目仍按归档顺序覆盖，保持既有 tar 语义。
+	raw := entry.rawName
+	if raw == "" {
+		raw = entry.name
+	}
+	if prev, dup := e.seen[entry.clean]; dup && prev != raw {
+		return fmt.Errorf("%w: entry %q collides with %q after normalization (%q)", ErrDestinationConflict, raw, prev, entry.clean)
+	}
+	e.seen[entry.clean] = raw
 
 	target, err := secureJoin(e.root, entry.clean)
 	if err != nil {
 		return err
-	}
-	seq := e.entries
-	if entry.kind != kindHardlink {
-		e.lastWrite[entry.clean] = seq
 	}
 	switch entry.kind {
 	case kindDir:
@@ -160,7 +220,7 @@ func (e *extractor) handle(entry archiveEntry) error {
 	case kindSymlink:
 		return e.writeSymlink(target, entry)
 	case kindHardlink:
-		return e.queueHardlink(target, entry, seq)
+		return e.queueHardlink(target, entry)
 	default:
 		return fmt.Errorf("%w: %q", ErrUnsupportedEntryType, entry.clean)
 	}
@@ -172,9 +232,6 @@ func (e *extractor) writeFile(target string, entry archiveEntry) error {
 	}
 	if e.options.MaxFileSize > 0 && entry.size > e.options.MaxFileSize {
 		return fmt.Errorf("%w: %q", ErrFileSizeExceeded, entry.clean)
-	}
-	if e.options.MaxTotalSize > 0 && e.total+entry.size > e.options.MaxTotalSize {
-		return fmt.Errorf("%w: %d", ErrTotalSizeExceeded, e.options.MaxTotalSize)
 	}
 	if entry.open == nil {
 		return fmt.Errorf("%w: %q has no content", ErrInvalidPath, entry.clean)
@@ -215,7 +272,17 @@ func (e *extractor) writeFile(target string, entry archiveEntry) error {
 	if err != nil {
 		return fmt.Errorf("archive: create %q: %w", entry.clean, err)
 	}
-	written, copyErr := copyWithLimit(e.options.Context, f, rc, e.options.MaxFileSize, e.buf, ErrFileSizeExceeded)
+	// 总量按实际写入字节强制约束：声明大小可能被伪造，等读完再检查会
+	// 允许在失败前写入远超配额的数据。
+	dst := io.Writer(f)
+	if e.options.MaxTotalSize > 0 {
+		dst = &totalBudgetWriter{
+			w:         f,
+			remaining: e.options.MaxTotalSize - e.actualTotal,
+			limit:     e.options.MaxTotalSize,
+		}
+	}
+	written, copyErr := copyWithLimit(e.options.Context, dst, rc, e.options.MaxFileSize, e.buf, ErrFileSizeExceeded)
 	closeErr := f.Close()
 	if copyErr != nil {
 		return fmt.Errorf("archive: extract %q: %w", entry.clean, copyErr)
@@ -226,11 +293,28 @@ func (e *extractor) writeFile(target string, entry archiveEntry) error {
 	if written != entry.size {
 		return fmt.Errorf("%w: %q declared %d bytes, extracted %d", ErrSizeMismatch, entry.clean, entry.size, written)
 	}
+	e.actualTotal += written
 	if err := os.Chmod(target, mode); err != nil {
 		return fmt.Errorf("archive: chmod %q: %w", entry.clean, err)
 	}
-	e.total += written
 	return nil
+}
+
+// totalBudgetWriter 在写入超过剩余总量预算时立即返回错误，避免伪造声明
+// 大小的条目在触发 ErrSizeMismatch 之前写满磁盘。
+type totalBudgetWriter struct {
+	w         io.Writer
+	remaining int64
+	limit     int64
+}
+
+func (b *totalBudgetWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > b.remaining {
+		return 0, fmt.Errorf("%w: extracted content exceeds %d bytes", ErrTotalSizeExceeded, b.limit)
+	}
+	n, err := b.w.Write(p)
+	b.remaining -= int64(n)
+	return n, err
 }
 
 func (e *extractor) writeSymlink(target string, entry archiveEntry) error {
@@ -247,6 +331,9 @@ func (e *extractor) writeSymlink(target string, entry archiveEntry) error {
 	if err := validateSymlinkTarget(entry.clean, link); err != nil {
 		return fmt.Errorf("archive: symlink %q: %w", entry.clean, err)
 	}
+	// 校验按“反斜杠即分隔符”的语义进行，创建时必须使用同一形式；否则会
+	// 创建出指向字面反斜杠文件名的链接（Unix）或路径分隔符未转换的链接。
+	link = normalizeLinkTarget(link)
 	dir := path.Dir(entry.clean)
 	if dir != "." {
 		if err := createDirAllSecure(e.root, dir, e.options.ExtractDirMode); err != nil {
@@ -273,8 +360,10 @@ func (e *extractor) writeSymlink(target string, entry archiveEntry) error {
 	return nil
 }
 
-// queueHardlink 校验硬链接目标并登记，等全部条目处理完后再建立链接。
-func (e *extractor) queueHardlink(target string, entry archiveEntry, seq int) error {
+// queueHardlink 校验硬链接并尽量立即建立链接，使后续对目标名的覆盖不会
+// 改变已经建立的链接（与 GNU tar 的按序语义一致）。目标尚未出现时登记，
+// 等全部条目处理完后再解析前向引用。
+func (e *extractor) queueHardlink(target string, entry archiveEntry) error {
 	linkName, err := normalizeEntryName(entry.link)
 	if err != nil || linkName == "" {
 		return fmt.Errorf("%w: hardlink %q target %q", ErrInvalidPath, entry.clean, entry.link)
@@ -285,7 +374,14 @@ func (e *extractor) queueHardlink(target string, entry archiveEntry, seq int) er
 	if _, err := secureJoin(e.root, linkName); err != nil {
 		return err
 	}
-	e.hardlinks = append(e.hardlinks, pendingHardlink{entry: entry.clean, target: linkName, path: target, seq: seq})
+	link := pendingHardlink{entry: entry.clean, target: linkName, path: target}
+	done, err := e.createHardlink(link)
+	if err != nil {
+		return err
+	}
+	if !done {
+		e.hardlinks = append(e.hardlinks, link)
+	}
 	return nil
 }
 
@@ -300,11 +396,6 @@ func (e *extractor) resolveHardlinks() error {
 		progress := false
 		remaining := pending[:0]
 		for _, link := range pending {
-			// 后续同名条目已经覆盖了该路径时，硬链接不应再回写目标内容。
-			if writeSeq, ok := e.lastWrite[link.entry]; ok && writeSeq > link.seq {
-				progress = true
-				continue
-			}
 			done, err := e.createHardlink(link)
 			if err != nil {
 				return err

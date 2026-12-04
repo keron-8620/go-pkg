@@ -22,7 +22,8 @@ var (
 	// 而不仅是常规文件。
 	ErrFileCountExceeded = ErrEntryCountExceeded
 
-	// ErrTotalSizeExceeded 表示解压写出的总字节数超过 MaxTotalSize。
+	// ErrTotalSizeExceeded 表示被读取（解压）或写入（压缩）的常规条目
+	// 总字节数超过 MaxTotalSize。
 	ErrTotalSizeExceeded = errors.New("archive: total size exceeds limit")
 
 	// ErrPathDepthExceeded 表示条目路径层级超过 MaxExtractPathDepth。
@@ -68,4 +69,13 @@ var (
 
 	// ErrMissingHardlinkTarget 表示硬链接的目标最终没有被解压出来。
 	ErrMissingHardlinkTarget = errors.New("archive: hardlink target was not extracted")
+
+	// ErrBackupLeftover 表示新归档已经提交成功，但旧归档的备份副本未能删除。
+	// 归档本身可用，旧数据可能残留在错误信息给出的备份路径中。
+	ErrBackupLeftover = errors.New("archive: archive committed but its backup was not removed")
+
+	// ErrStagingCleanupUnsupported 表示当前平台没有 flock，或文件系统不提供
+	// 锁能力，CleanupStaging 无法判断暂存目录是否正被使用，因此拒绝删除；
+	// 确认没有并发操作时可改用 CleanupStagingUnsafe。
+	ErrStagingCleanupUnsupported = errors.New("archive: staging cleanup requires flock support")
 )

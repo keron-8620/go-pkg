@@ -8,9 +8,11 @@ import (
 	"strings"
 )
 
-// entryMeta 是校验阶段需要的条目最小信息。
+// entryMeta 是校验阶段需要的条目最小信息。raw 保留归一化前的原始条目名，
+// 用于区分“同名重复（按顺序覆盖）”与“不同名归一化后碰撞（必须拒绝）”。
 type entryMeta struct {
 	name  string
+	raw   string
 	isDir bool
 }
 
@@ -21,11 +23,20 @@ type entryMeta struct {
 // 同一条目既作为文件又作为目录祖先出现时返回 ErrInconsistentArchive。
 func validateSingleDir(metas []entryMeta) (string, error) {
 	isDirByName := make(map[string]bool, len(metas))
+	rawByName := make(map[string]string, len(metas))
 	names := make([]string, 0, len(metas))
 	for _, m := range metas {
 		if m.name == "" {
 			continue
 		}
+		raw := m.raw
+		if raw == "" {
+			raw = m.name
+		}
+		if prev, ok := rawByName[m.name]; ok && prev != raw {
+			return "", fmt.Errorf("%w: entry %q collides with %q after normalization (%q)", ErrDestinationConflict, raw, prev, m.name)
+		}
+		rawByName[m.name] = raw
 		if prev, ok := isDirByName[m.name]; ok && prev != m.isDir {
 			return "", fmt.Errorf("%w: %q is both a file and a directory", ErrInconsistentArchive, m.name)
 		}
@@ -86,8 +97,9 @@ func validateSingleDir(metas []entryMeta) (string, error) {
 	return "", ErrEmptyArchive
 }
 
-// validateSingleDirFile 读取归档并校验其顶层结构。选项中的 MaxFiles 与
-// Context 会约束校验过程，避免校验大归档时无上限地消耗内存或时间。
+// validateSingleDirFile 读取归档并校验其顶层结构。选项中的 MaxFiles、
+// MaxFileSize、MaxTotalSize 与 Context 会约束校验过程，避免校验大归档时
+// 无上限地消耗内存、时间或解压量。
 func validateSingleDirFile(src string, read archiveFormatReader, opts ...ArchiveOption) (string, error) {
 	options, err := resolveOptions(opts...)
 	if err != nil {
@@ -96,6 +108,8 @@ func validateSingleDirFile(src string, read archiveFormatReader, opts ...Archive
 	if err := checkContext(options.Context); err != nil {
 		return "", err
 	}
+	// #nosec G304 -- src is the archive path supplied by the library caller; it
+	// is a path-based API and the opened file is validated with Stat below.
 	f, err := os.Open(src)
 	if err != nil {
 		return "", fmt.Errorf("archive: open archive %q: %w", src, err)
@@ -111,7 +125,7 @@ func validateSingleDirFile(src string, read archiveFormatReader, opts ...Archive
 
 	metas := make([]entryMeta, 0, 16)
 	var total int64
-	if err := read(f, info.Size(), options.Context, func(entry archiveEntry) error {
+	if err := read(f, info.Size(), options, func(entry archiveEntry) error {
 		if err := checkContext(options.Context); err != nil {
 			return err
 		}
@@ -127,7 +141,7 @@ func validateSingleDirFile(src string, read archiveFormatReader, opts ...Archive
 			}
 			total += entry.size
 		}
-		metas = append(metas, entryMeta{name: entry.clean, isDir: entry.kind == kindDir})
+		metas = append(metas, entryMeta{name: entry.clean, raw: entry.rawName, isDir: entry.kind == kindDir})
 		return nil
 	}); err != nil {
 		return "", err
