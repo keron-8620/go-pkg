@@ -9,7 +9,7 @@ import (
 func ExampleMarshalJSON() {
 	data := map[string]string{"name": "gopher"}
 
-	encoded, _, err := MarshalJSON(data, WithIndent(2))
+	encoded, err := MarshalJSON(data, WithIndent(2))
 	if err != nil {
 		fmt.Println("error:", err)
 
@@ -34,7 +34,7 @@ func ExampleWriteJSON() {
 
 	path := filepath.Join(dir, "config.json")
 
-	result, err := WriteJSON(path, map[string]int{"value": 1})
+	_, err = WriteJSON(path, map[string]int{"value": 1})
 	if err != nil {
 		fmt.Println("error:", err)
 
@@ -48,7 +48,7 @@ func ExampleWriteJSON() {
 		return
 	}
 
-	fmt.Printf("success=%t content=%s\n", result.Success, content)
+	fmt.Printf("success=%t content=%s\n", err == nil, content)
 	// Output:
 	// success=true content={"value":1}
 }
@@ -71,10 +71,10 @@ func ExampleReadJSON() {
 
 	var got map[string]string
 
-	result, err := ReadJSON(path, &got)
-	fmt.Println(err == nil, result.Success, got["key"])
+	_, err = ReadJSON(path, &got)
+	fmt.Println(err == nil, got["key"])
 	// Output:
-	// true true value
+	// true value
 }
 
 func ExampleWriteYAML() {
@@ -88,7 +88,7 @@ func ExampleWriteYAML() {
 
 	path := filepath.Join(dir, "config.yaml")
 
-	result, err := WriteYAML(path, map[string]string{"key": "value"})
+	_, err = WriteYAML(path, map[string]string{"key": "value"})
 	if err != nil {
 		fmt.Println("error:", err)
 
@@ -102,7 +102,7 @@ func ExampleWriteYAML() {
 		return
 	}
 
-	fmt.Printf("success=%t content=%s", result.Success, content)
+	fmt.Printf("success=%t content=%s", err == nil, content)
 	// Output:
 	// success=true content=key: value
 }

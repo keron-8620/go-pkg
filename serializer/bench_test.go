@@ -15,7 +15,7 @@ func BenchmarkMarshalJSON(b *testing.B) {
 	b.ReportAllocs()
 
 	for b.Loop() {
-		if _, _, err := MarshalJSON(data); err != nil {
+		if _, err := MarshalJSON(data); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -29,7 +29,7 @@ func BenchmarkUnmarshalJSON(b *testing.B) {
 	for b.Loop() {
 		var value map[string]any
 
-		if _, err := UnmarshalJSON(data, &value); err != nil {
+		if err := UnmarshalJSON(data, &value); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -74,6 +74,50 @@ func BenchmarkReadJSON(b *testing.B) {
 		var value map[string]string
 
 		if _, err := ReadJSON(path, &value); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMarshalYAML(b *testing.B) {
+	data := map[string]any{
+		"name":  "gopher",
+		"tags":  []string{"fast", "safe", "simple"},
+		"count": 42,
+	}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		if _, err := MarshalYAML(data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUnmarshalYAML(b *testing.B) {
+	data := []byte("name: gopher\ntags:\n  - fast\n  - safe\n  - simple\ncount: 42\n")
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		var value map[string]any
+
+		if err := UnmarshalYAML(data, &value); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUnmarshalYAMLAnchors(b *testing.B) {
+	data := []byte("base: &b {name: gopher, tags: [fast, safe, simple], count: 42}\ncopy: *b\n")
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		var value map[string]any
+
+		if err := UnmarshalYAML(data, &value); err != nil {
 			b.Fatal(err)
 		}
 	}

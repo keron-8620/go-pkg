@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -20,14 +21,9 @@ func TestReadJSONSuccess(t *testing.T) {
 	path := createFile(t, dir, "config.json", content)
 
 	var got map[string]string
-	result, err := ReadJSON(path, &got)
+	size, err := ReadJSON(path, &got)
 	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.Equal(t, path, result.FilePath)
-	require.Equal(t, int64(len(content)), result.Size)
-	require.True(t, result.Success)
-	require.Empty(t, result.Error)
-	require.GreaterOrEqual(t, result.Duration, time.Duration(0))
+	require.Equal(t, int64(len(content)), size)
 	require.Equal(t, map[string]string{"key": "value"}, got)
 }
 
@@ -44,8 +40,11 @@ func TestReadJSONRelativePath(t *testing.T) {
 	var got map[string]bool
 	_, err = ReadJSON(rel, &got)
 	if err != nil {
-		// Windows 跨卷时无法构造相对路径，跳过即可。
-		t.Skipf("相对路径不可用: %v", err)
+		if runtime.GOOS == "windows" {
+			// Windows 跨卷时无法构造可用的相对路径。
+			t.Skipf("相对路径不可用: %v", err)
+		}
+		t.Fatalf("相对路径读取失败: %v", err)
 	}
 	require.True(t, got["ok"])
 }
@@ -54,13 +53,12 @@ func TestReadJSONMissingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.json")
 
 	var got any
-	result, err := ReadJSON(path, &got)
+	_, err := ReadJSON(path, &got)
 	require.Error(t, err)
 	require.ErrorIs(t, err, fs.ErrNotExist)
-	require.NotNil(t, result)
-	require.False(t, result.Success)
-	require.NotEmpty(t, result.Error)
-	require.Equal(t, path, result.FilePath)
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
+	require.Equal(t, path, pathErr.Path)
 }
 
 func TestReadJSONEmptyAndWhitespace(t *testing.T) {
@@ -74,11 +72,8 @@ func TestReadJSONEmptyAndWhitespace(t *testing.T) {
 			path := createFile(t, t.TempDir(), "empty.json", content)
 
 			var got any
-			result, err := ReadJSON(path, &got)
-			require.ErrorContains(t, err, "JSON文件为空")
-			require.NotNil(t, result)
-			require.False(t, result.Success)
-			require.NotEmpty(t, result.Error)
+			_, err := ReadJSON(path, &got)
+			require.ErrorIs(t, err, ErrEmptyFile)
 		})
 	}
 }
@@ -87,10 +82,8 @@ func TestReadJSONInvalidContent(t *testing.T) {
 	path := createFile(t, t.TempDir(), "invalid.json", []byte(`{"key":`))
 
 	var got any
-	result, err := ReadJSON(path, &got)
-	require.ErrorContains(t, err, "解析JSON文件失败")
-	require.NotNil(t, result)
-	require.False(t, result.Success)
+	_, err := ReadJSON(path, &got)
+	require.ErrorContains(t, err, "unmarshal JSON")
 
 	var syntaxErr *json.SyntaxError
 	require.ErrorAs(t, err, &syntaxErr)
@@ -111,10 +104,8 @@ func TestReadJSONReceiverValidation(t *testing.T) {
 
 	for name, target := range cases {
 		t.Run(name, func(t *testing.T) {
-			result, err := ReadJSON(path, target)
+			_, err := ReadJSON(path, target)
 			require.Error(t, err)
-			require.NotNil(t, result)
-			require.False(t, result.Success)
 		})
 	}
 }
@@ -126,39 +117,44 @@ func TestReadJSONContextAndTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	result, err := ReadJSON(path, &got, WithContext(ctx))
+	_, err := ReadJSON(path, &got, WithContext(ctx))
 	require.ErrorIs(t, err, context.Canceled)
-	require.NotNil(t, result)
 
-	result, err = ReadJSON(path, &got, WithTimeout(time.Nanosecond))
+	_, err = ReadJSON(path, &got, WithTimeout(time.Nanosecond))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotNil(t, result)
 
-	result, err = ReadJSONWithTimeout(path, &got, 0)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotNil(t, result)
+	_, err = ReadJSONWithTimeout(path, &got, 0)
+	require.NoError(t, err)
+
+	_, err = ReadJSONWithTimeout(path, &got, -time.Second)
+	require.NoError(t, err)
+}
+
+func TestReadJSONNullIntoMap(t *testing.T) {
+	path := createFile(t, t.TempDir(), "null.json", []byte("null"))
+
+	got := map[string]string{"stale": "value"}
+	_, err := ReadJSON(path, &got)
+	require.NoError(t, err)
+	require.Nil(t, got)
 }
 
 func TestReadJSONMaxFileSize(t *testing.T) {
-	path := createFile(t, t.TempDir(), "large.json", []byte(`{"key":"value"}`))
+	content := []byte(`{"key":"value"}`)
+	path := createFile(t, t.TempDir(), "large.json", content)
 
 	var got any
-	result, err := ReadJSON(path, &got, WithMaxFileSize(4))
-	require.ErrorContains(t, err, "超过限制")
-	require.NotNil(t, result)
-	require.False(t, result.Success)
+	size, err := ReadJSON(path, &got, WithMaxFileSize(4))
+	require.ErrorContains(t, err, "exceeds limit")
+	require.Equal(t, int64(len(content)), size, "错误路径也应保留已获知的大小")
 }
 
 func TestWriteJSONSuccess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "config.json")
 
-	result, err := WriteJSON(path, map[string]string{"key": "value"})
+	size, err := WriteJSON(path, map[string]string{"key": "value"})
 	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.Equal(t, path, result.FilePath)
-	require.Equal(t, int64(len(`{"key":"value"}`)), result.Size)
-	require.True(t, result.Success)
-	require.Empty(t, result.Error)
+	require.Equal(t, int64(len(`{"key":"value"}`)), size)
 
 	content := mustReadFile(t, path)
 	require.Equal(t, []byte(`{"key":"value"}`), content)
@@ -175,10 +171,8 @@ func TestWriteJSONAtomicAndDirect(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.json")
 
-			result, err := WriteJSON(path, map[string]int{"value": 1}, WithAtomic(atomic))
+			_, err := WriteJSON(path, map[string]int{"value": 1}, WithAtomic(atomic))
 			require.NoError(t, err)
-			require.NotNil(t, result)
-			require.True(t, result.Success)
 
 			var got map[string]int
 			require.NoError(t, json.Unmarshal(mustReadFile(t, path), &got))
@@ -338,10 +332,8 @@ func TestWriteJSONMarshalFailurePreservesFile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			path := createFile(t, t.TempDir(), "keep.json", []byte(`{"keep":true}`))
 
-			result, err := WriteJSON(path, make(chan int), WithAtomic(atomic))
-			require.ErrorContains(t, err, "序列化JSON数据失败")
-			require.NotNil(t, result)
-			require.False(t, result.Success)
+			_, err := WriteJSON(path, make(chan int), WithAtomic(atomic))
+			require.ErrorContains(t, err, "marshal JSON")
 
 			require.JSONEq(t, `{"keep":true}`, string(mustReadFile(t, path)))
 
@@ -354,10 +346,9 @@ func TestWriteJSONMarshalFailurePreservesFile(t *testing.T) {
 func TestWriteJSONMaxFileSizePreservesFile(t *testing.T) {
 	path := createFile(t, t.TempDir(), "limit.json", []byte(`{"keep":true}`))
 
-	result, err := WriteJSON(path, map[string]string{"key": "value"}, WithMaxFileSize(4))
-	require.ErrorContains(t, err, "超过限制")
-	require.NotNil(t, result)
-	require.False(t, result.Success)
+	_, err := WriteJSON(path, map[string]string{"key": "value"}, WithMaxFileSize(4))
+	require.ErrorContains(t, err, "exceeds limit")
+	require.ErrorIs(t, err, ErrFileTooLarge)
 	require.JSONEq(t, `{"keep":true}`, string(mustReadFile(t, path)))
 }
 
@@ -367,7 +358,7 @@ func TestWriteJSONMatchesMarshal(t *testing.T) {
 		"tags": []string{"a", "b"},
 	}
 
-	want, _, err := MarshalJSON(data, WithIndent(2))
+	want, err := MarshalJSON(data, WithIndent(2))
 	require.NoError(t, err)
 
 	path := filepath.Join(t.TempDir(), "consistent.json")
@@ -413,10 +404,8 @@ func TestWriteJSONCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	result, err := WriteJSON(path, map[string]int{"a": 1}, WithContext(ctx))
+	_, err := WriteJSON(path, map[string]int{"a": 1}, WithContext(ctx))
 	require.ErrorIs(t, err, context.Canceled)
-	require.NotNil(t, result)
-	require.False(t, result.Success)
 
 	_, statErr := os.Stat(path)
 	require.ErrorIs(t, statErr, fs.ErrNotExist)
@@ -426,50 +415,45 @@ func TestReadJSONWithTimeoutSuccess(t *testing.T) {
 	path := createFile(t, t.TempDir(), "timeout.json", []byte(`{"key":"value"}`))
 
 	var got map[string]string
-	result, err := ReadJSONWithTimeout(path, &got, time.Second)
+	_, err := ReadJSONWithTimeout(path, &got, time.Second)
 	require.NoError(t, err)
-	require.NotNil(t, result)
 	require.Equal(t, "value", got["key"])
 }
 
 func TestWriteJSONWithTimeoutSuccess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "timeout.json")
 
-	result, err := WriteJSONWithTimeout(path, map[string]string{"key": "value"}, time.Second, 2)
+	_, err := WriteJSONWithTimeout(path, map[string]string{"key": "value"}, time.Second, WithIndent(2))
 	require.NoError(t, err)
-	require.NotNil(t, result)
 	require.Contains(t, string(mustReadFile(t, path)), "\n  \"key\"")
+
+	zeroPath := filepath.Join(t.TempDir(), "timeout-zero.json")
+	_, err = WriteJSONWithTimeout(zeroPath, map[string]string{"key": "value"}, 0)
+	require.NoError(t, err)
 }
 
 func TestMarshalJSON(t *testing.T) {
 	data := map[string]string{"key": "value"}
 
-	encoded, result, err := MarshalJSON(data)
+	encoded, err := MarshalJSON(data)
 	require.NoError(t, err)
-	require.NotNil(t, result)
 	require.JSONEq(t, `{"key":"value"}`, string(encoded))
-	require.Equal(t, int64(len(encoded)), result.Size)
-	require.True(t, result.Success)
 	require.NotContains(t, string(encoded), "\n")
 
-	indented, result, err := MarshalJSON(data, WithIndent(2))
+	indented, err := MarshalJSON(data, WithIndent(2))
 	require.NoError(t, err)
-	require.NotNil(t, result)
 	require.Contains(t, string(indented), "\n  \"key\"")
 	require.False(t, strings.HasSuffix(string(indented), "\n"))
 
-	tabbed, _, err := MarshalJSON(data, WithIndentString("\t"))
+	tabbed, err := MarshalJSON(data, WithIndentString("\t"))
 	require.NoError(t, err)
 	require.Contains(t, string(tabbed), "\n\t\"key\"")
 }
 
 func TestMarshalJSONError(t *testing.T) {
-	encoded, result, err := MarshalJSON(make(chan int))
+	encoded, err := MarshalJSON(make(chan int))
 	require.Error(t, err)
 	require.Nil(t, encoded)
-	require.NotNil(t, result)
-	require.False(t, result.Success)
-	require.NotEmpty(t, result.Error)
 
 	var unsupported *json.UnsupportedTypeError
 	require.ErrorAs(t, err, &unsupported)
@@ -479,24 +463,19 @@ func TestMarshalJSONContextAndTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	encoded, result, err := MarshalJSON(map[string]int{"a": 1}, WithContext(ctx))
+	encoded, err := MarshalJSON(map[string]int{"a": 1}, WithContext(ctx))
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, encoded)
-	require.NotNil(t, result)
 
-	_, result, err = MarshalJSON(map[string]int{"a": 1}, WithTimeout(time.Nanosecond))
+	_, err = MarshalJSON(map[string]int{"a": 1}, WithTimeout(time.Nanosecond))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotNil(t, result)
 }
 
 func TestUnmarshalJSON(t *testing.T) {
 	var got map[string]string
 
-	result, err := UnmarshalJSON([]byte(`{"key":"value"}`), &got)
+	err := UnmarshalJSON([]byte(`{"key":"value"}`), &got)
 	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.True(t, result.Success)
-	require.Equal(t, int64(len(`{"key":"value"}`)), result.Size)
 	require.Equal(t, "value", got["key"])
 }
 
@@ -509,10 +488,9 @@ func TestUnmarshalJSONEmptyData(t *testing.T) {
 		"whitespace": []byte(" \n\t"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			result, err := UnmarshalJSON(data, &got)
-			require.ErrorContains(t, err, "JSON数据不能为空")
-			require.NotNil(t, result)
-			require.False(t, result.Success)
+			err := UnmarshalJSON(data, &got)
+			require.ErrorIs(t, err, ErrEmptyData)
+			require.ErrorContains(t, err, ErrEmptyData.Error())
 		})
 	}
 }
@@ -520,10 +498,8 @@ func TestUnmarshalJSONEmptyData(t *testing.T) {
 func TestUnmarshalJSONInvalidData(t *testing.T) {
 	var got any
 
-	result, err := UnmarshalJSON([]byte(`{"key":`), &got)
-	require.ErrorContains(t, err, "反序列化JSON数据失败")
-	require.NotNil(t, result)
-	require.False(t, result.Success)
+	err := UnmarshalJSON([]byte(`{"key":`), &got)
+	require.ErrorContains(t, err, "unmarshal JSON")
 
 	var syntaxErr *json.SyntaxError
 	require.ErrorAs(t, err, &syntaxErr)
@@ -541,10 +517,8 @@ func TestUnmarshalJSONReceiverValidation(t *testing.T) {
 
 	for name, target := range cases {
 		t.Run(name, func(t *testing.T) {
-			result, err := UnmarshalJSON(valid, target)
+			err := UnmarshalJSON(valid, target)
 			require.Error(t, err)
-			require.NotNil(t, result)
-			require.False(t, result.Success)
 		})
 	}
 }
@@ -556,11 +530,156 @@ func TestUnmarshalJSONContextAndTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	result, err := UnmarshalJSON(data, &got, WithContext(ctx))
+	err := UnmarshalJSON(data, &got, WithContext(ctx))
 	require.ErrorIs(t, err, context.Canceled)
-	require.NotNil(t, result)
 
-	result, err = UnmarshalJSON(data, &got, WithTimeout(time.Nanosecond))
+	err = UnmarshalJSON(data, &got, WithTimeout(time.Nanosecond))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotNil(t, result)
+}
+
+// slowJSONMarshaler 用于验证编码耗时超过 deadline 后是否被取消。
+type slowJSONMarshaler struct {
+	delay time.Duration
+}
+
+func (m slowJSONMarshaler) MarshalJSON() ([]byte, error) {
+	time.Sleep(m.delay)
+
+	return []byte(`{}`), nil
+}
+
+// slowJSONUnmarshaler 用于验证解码耗时超过 deadline 后是否被取消。
+type slowJSONUnmarshaler struct {
+	delay time.Duration
+}
+
+func (m *slowJSONUnmarshaler) UnmarshalJSON([]byte) error {
+	time.Sleep(m.delay)
+
+	return nil
+}
+
+func TestReadJSONPostDecodeContextCheck(t *testing.T) {
+	const (
+		timeout = 20 * time.Millisecond
+		delay   = 80 * time.Millisecond
+	)
+
+	path := createFile(t, t.TempDir(), "slow.json", []byte(`{}`))
+
+	target := slowJSONUnmarshaler{delay: delay}
+	_, err := ReadJSON(path, &target, WithTimeout(timeout))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	target = slowJSONUnmarshaler{delay: delay}
+	_, err = ReadJSONWithTimeout(path, &target, timeout)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestJSONPostCodecContextCheck(t *testing.T) {
+	const (
+		timeout = 20 * time.Millisecond
+		delay   = 80 * time.Millisecond
+	)
+
+	encoded, err := MarshalJSON(slowJSONMarshaler{delay: delay}, WithTimeout(timeout))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, encoded)
+
+	target := slowJSONUnmarshaler{delay: delay}
+	err = UnmarshalJSON([]byte(`{}`), &target, WithTimeout(timeout))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestJSONTimeoutHelpersCombineOptions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "timeout.json")
+
+	_, err := WriteJSONWithTimeout(
+		path,
+		map[string]string{"key": "value"},
+		time.Minute,
+		WithAtomic(true),
+		WithIndent(2),
+	)
+	require.NoError(t, err)
+
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Contains(t, string(content), "  \"key\": \"value\"")
+
+	var got map[string]string
+	_, err = ReadJSONWithTimeout(path, &got, time.Minute, WithMaxFileSize(1<<20))
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"key": "value"}, got)
+}
+
+func TestWriteJSONCleansLexicalPath(t *testing.T) {
+	dir := t.TempDir()
+	sep := string(os.PathSeparator)
+	target := dir + sep + "missing" + sep + ".." + sep + "out.json"
+
+	_, err := WriteJSON(target, map[string]int{"a": 1})
+	require.NoError(t, err)
+
+	// "missing/.." 归一化后不应留下多余目录。
+	_, statErr := os.Stat(filepath.Join(dir, "missing"))
+	require.ErrorIs(t, statErr, fs.ErrNotExist)
+
+	content, err := os.ReadFile(filepath.Join(dir, "out.json"))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"a":1}`, string(content))
+}
+
+func TestWriteJSONAtomicCleansLexicalPath(t *testing.T) {
+	dir := t.TempDir()
+	sep := string(os.PathSeparator)
+	target := dir + sep + "missing" + sep + ".." + sep + "out.json"
+
+	_, err := WriteJSON(target, map[string]int{"a": 1}, WithAtomic(true))
+	require.NoError(t, err)
+
+	_, statErr := os.Stat(filepath.Join(dir, "missing"))
+	require.ErrorIs(t, statErr, fs.ErrNotExist)
+	assertNoTempFiles(t, dir, "out.json")
+}
+
+func TestWriteJSONLexicalPathKeepsKernelSemanticsWithSymlink(t *testing.T) {
+	skipOnWindows(t)
+
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	other := filepath.Join(dir, "other")
+	require.NoError(t, os.MkdirAll(sub, 0o755))
+	require.NoError(t, os.MkdirAll(other, 0o755))
+
+	link := filepath.Join(sub, "link")
+	if err := os.Symlink(other, link); err != nil {
+		t.Skipf("无法创建符号链接: %v", err)
+	}
+
+	// 内核解析：link -> dir/other，link/.. 回到 dir，因此目标是 dir/out.json。
+	// filepath.Clean 的词法结果是 dir/sub/out.json，不能采用。
+	sep := string(os.PathSeparator)
+	target := sub + sep + "link" + sep + ".." + sep + "out.json"
+
+	_, err := WriteJSON(target, map[string]int{"a": 1})
+	require.NoError(t, err)
+
+	content, err := os.ReadFile(filepath.Join(dir, "out.json"))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"a":1}`, string(content))
+
+	_, statErr := os.Stat(filepath.Join(sub, "out.json"))
+	require.ErrorIs(t, statErr, fs.ErrNotExist)
+}
+
+func TestUnmarshalJSONDeepNestingReturnsError(t *testing.T) {
+	const depth = 20000
+
+	data := strings.Repeat("[", depth) + strings.Repeat("]", depth)
+
+	var got any
+
+	err := UnmarshalJSON([]byte(data), &got)
+	require.Error(t, err)
 }

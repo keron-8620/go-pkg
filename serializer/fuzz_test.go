@@ -2,6 +2,7 @@ package serializer
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -20,22 +21,16 @@ func FuzzUnmarshalJSON(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var value any
 
-		result, err := UnmarshalJSON(data, &value)
-		if result == nil {
-			t.Fatal("UnmarshalJSON 返回了 nil Result")
-		}
-
-		if err != nil {
-			if result.Success {
-				t.Fatal("返回错误时 Success 不应为 true")
+		err := UnmarshalJSON(data, &value)
+		if len(bytes.TrimSpace(data)) == 0 {
+			if !errors.Is(err, ErrEmptyData) {
+				t.Fatalf("empty input should return ErrEmptyData, got err=%v", err)
 			}
 
 			return
 		}
 
-		if !result.Success {
-			t.Fatal("无错误时 Success 应为 true")
-		}
+		_ = err
 	})
 }
 
@@ -53,25 +48,15 @@ func FuzzUnmarshalYAML(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var value any
 
-		result, err := UnmarshalYAML(data, &value)
-		if result == nil {
-			t.Fatal("UnmarshalYAML 返回了 nil Result")
-		}
-
-		if err != nil {
-			if result.Success {
-				t.Fatal("返回错误时 Success 不应为 true")
+		err := UnmarshalYAML(data, &value)
+		if len(bytes.TrimSpace(data)) == 0 {
+			if !errors.Is(err, ErrEmptyData) {
+				t.Fatalf("empty input should return ErrEmptyData, got err=%v", err)
 			}
 
 			return
 		}
 
-		if !result.Success {
-			t.Fatal("无错误时 Success 应为 true")
-		}
-
-		if len(bytes.TrimSpace(data)) == 0 {
-			t.Fatal("空数据不应解析成功")
-		}
+		_ = err
 	})
 }

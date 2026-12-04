@@ -2,13 +2,12 @@ package serializer
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
-	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,6 +22,8 @@ func TestDefaultOptions(t *testing.T) {
 	require.EqualValues(t, 0, options.MaxFileSize)
 	require.Equal(t, time.Duration(0), options.Timeout)
 	require.True(t, options.EscapeHTML)
+	require.Equal(t, defaultMaxYAMLExpansion, options.MaxYAMLExpansion)
+	require.Equal(t, defaultMaxYAMLExpansionBytes, options.MaxYAMLExpansionBytes)
 	require.NotNil(t, options.Context)
 }
 
@@ -90,12 +91,6 @@ func TestSerializerOptionsIndentString(t *testing.T) {
 	require.Equal(t, "\t", SerializerOptions{Indent: 2, IndentString: "\t"}.indentString())
 }
 
-var (
-	_ ReadResult      = Result{}
-	_ WriteResult     = Result{}
-	_ SerializeResult = Result{}
-)
-
 type testContextKey struct{}
 
 func TestSerializerOptionsWithContext(t *testing.T) {
@@ -118,40 +113,6 @@ func TestSerializerOptionsWithContext(t *testing.T) {
 	require.True(t, hasDeadline)
 	require.WithinDuration(t, time.Now().Add(time.Second), deadline, 2*time.Second)
 	require.NoError(t, derived.Err())
-}
-
-func TestResultMarshalJSON(t *testing.T) {
-	result := Result{
-		FilePath: "/tmp/a.json",
-		Size:     10,
-		Duration: time.Microsecond,
-		Success:  true,
-	}
-
-	encoded, err := json.Marshal(result)
-	require.NoError(t, err)
-	require.JSONEq(t, `{"file_path":"/tmp/a.json","size":10,"duration":1000,"success":true}`, string(encoded))
-
-	failed := Result{Size: 0, Success: false, Error: "boom"}
-	encoded, err = json.Marshal(failed)
-	require.NoError(t, err)
-	require.NotContains(t, string(encoded), "file_path")
-	require.Contains(t, string(encoded), `"error":"boom"`)
-	require.Contains(t, string(encoded), `"duration":0`)
-}
-
-func TestResultMarshalYAML(t *testing.T) {
-	encoded, err := yaml.Marshal(Result{
-		FilePath: "/tmp/a.yaml",
-		Size:     3,
-		Duration: time.Millisecond,
-		Success:  true,
-	})
-	require.NoError(t, err)
-
-	require.Contains(t, string(encoded), "file_path: /tmp/a.yaml")
-	require.Contains(t, string(encoded), "duration: 1ms")
-	require.Contains(t, string(encoded), "success: true")
 }
 
 func TestWithOptions(t *testing.T) {
@@ -184,10 +145,8 @@ func TestWriteJSONWithOptions(t *testing.T) {
 	options.Atomic = true
 	options.Indent = 2
 
-	result, err := WriteJSON(path, map[string]int{"a": 1}, WithOptions(options))
+	_, err := WriteJSON(path, map[string]int{"a": 1}, WithOptions(options))
 	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.True(t, result.Success)
 	require.Contains(t, string(mustReadFile(t, path)), "\n  \"a\"")
 
 	info, err := os.Stat(path)
@@ -195,11 +154,67 @@ func TestWriteJSONWithOptions(t *testing.T) {
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 }
 
+func TestWithOptionsNormalizesZeroValues(t *testing.T) {
+	options := applyOptions(WithOptions(SerializerOptions{}))
+	require.Equal(t, os.FileMode(0o644), options.FileMode)
+	require.Equal(t, os.FileMode(0o755), options.DirMode)
+	require.NotNil(t, options.Context)
+	require.False(t, options.Atomic)
+	require.False(t, options.EscapeHTML)
+
+	path := filepath.Join(t.TempDir(), "nested", "zero.json")
+	_, err := WriteJSON(path, map[string]int{"a": 1}, WithOptions(SerializerOptions{Atomic: true}))
+	require.NoError(t, err)
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	if runtime.GOOS != "windows" {
+		require.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+	}
+}
+
 func TestWriteJSONWithNilOption(t *testing.T) {
 	path := t.TempDir() + "/nil-option.json"
 
-	result, err := WriteJSON(path, map[string]int{"a": 1}, nil, WithAtomic(true), nil)
+	_, err := WriteJSON(path, map[string]int{"a": 1}, nil, WithAtomic(true), nil)
 	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.True(t, result.Success)
+}
+
+func TestApplyOptionsNormalizesNegativeValues(t *testing.T) {
+	options := applyOptions(WithOptions(SerializerOptions{
+		Indent:                -1,
+		MaxFileSize:           -1,
+		Timeout:               -time.Second,
+		MaxYAMLExpansion:      -1,
+		MaxYAMLExpansionBytes: -1,
+	}))
+
+	require.Zero(t, options.Indent)
+	require.Zero(t, options.MaxFileSize)
+	require.Zero(t, options.Timeout)
+	require.Equal(t, defaultMaxYAMLExpansion, options.MaxYAMLExpansion)
+	require.Equal(t, defaultMaxYAMLExpansionBytes, options.MaxYAMLExpansionBytes)
+	require.NotNil(t, options.Context, "WithOptions 后 Context 也应归一化")
+}
+
+func TestWithMaxYAMLExpansionValidation(t *testing.T) {
+	options := applyOptions(WithMaxYAMLExpansion(-1))
+	require.Equal(t, defaultMaxYAMLExpansion, options.MaxYAMLExpansion)
+
+	options = applyOptions(WithMaxYAMLExpansion(42))
+	require.Equal(t, 42, options.MaxYAMLExpansion)
+
+	options = applyOptions(WithMaxYAMLExpansion(42), WithOptions(SerializerOptions{}))
+	require.Equal(t, defaultMaxYAMLExpansion, options.MaxYAMLExpansion)
+}
+
+func TestWithMaxYAMLExpansionBytesValidation(t *testing.T) {
+	options := applyOptions(WithMaxYAMLExpansionBytes(-1))
+	require.Equal(t, defaultMaxYAMLExpansionBytes, options.MaxYAMLExpansionBytes)
+
+	options = applyOptions(WithMaxYAMLExpansionBytes(64 << 20))
+	require.Equal(t, int64(64<<20), options.MaxYAMLExpansionBytes)
+
+	options = applyOptions(WithMaxYAMLExpansionBytes(64<<20), WithOptions(SerializerOptions{}))
+	require.Equal(t, defaultMaxYAMLExpansionBytes, options.MaxYAMLExpansionBytes)
 }

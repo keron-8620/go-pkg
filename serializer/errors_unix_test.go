@@ -21,10 +21,8 @@ func TestReadJSONPermissionDenied(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 
 	var got map[string]string
-	result, err := ReadJSON(path, &got)
+	_, err := ReadJSON(path, &got)
 	require.ErrorIs(t, err, fs.ErrPermission)
-	require.NotNil(t, result)
-	require.False(t, result.Success)
 }
 
 func TestWriteJSONPermissionDenied(t *testing.T) {
