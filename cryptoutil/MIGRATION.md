@@ -31,6 +31,21 @@ v0.1.1 修复了评估中发现的 API 不对称与边界问题，以下调用�
 - `GenerateECDSAKeyPair` 与签名路径一样按曲线实现身份校验，自报标准名的包装曲线
   现在会被拒绝。
 
+## v0.1.2 错误分类精度调整
+
+v0.1.2 没有签名或文件格式变更，但收紧了若干错误分类（只影响依赖 `errors.Is` 的调用点）：
+
+| 调用点 | 变化 |
+| --- | --- |
+| `DecryptStreamWithAAD`（header/payload 读取失败） | 只有 `io.EOF`/`io.ErrUnexpectedEOF` 截断带 `ErrInvalidCiphertext`；其它 I/O 错误不再带该哨兵，改为保留底层错误链（`errors.Is` 对原错误仍成立） |
+| `DecryptOAEPString` 非法 Base64 | 现在带 `ErrInvalidCiphertext`（之前只有消息文本） |
+| `DecryptOAEPWithHash`（本地 `*rsa.PrivateKey` 解密失败） | 现在带 `ErrInvalidCiphertext` |
+| `DecryptOAEPWithHash`（`crypto.Decrypter`/KMS 后端失败） | 不带哨兵，保留后端错误链（可能是瞬时错误） |
+| `VerifyStringSignature` 非法 Base64 | 现在带 `ErrInvalidParameter` |
+
+若之前用 `errors.Is(err, ErrInvalidCiphertext)` 同时判断"流损坏"和"读取失败"，
+需要把读取失败分支改为检查底层错误（如 `net.Error`、`io.ErrClosedPipe`）。
+
 ## 文件格式：只保留 v1
 
 - 旧版本曾写入 V1、V2、V3 三种流格式，并通过 `SetVersion` 切换。

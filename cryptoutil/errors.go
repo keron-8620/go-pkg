@@ -15,10 +15,14 @@ import (
 // Which failures carry which sentinel:
 //   - Authentication failures of the AEAD ciphers and of the encrypted file
 //     format (corrupted tag, wrong key, wrong AAD, truncated chunk, trailing
-//     data) wrap ErrInvalidCiphertext. Base64-decoding failures on decrypt
-//     helpers wrap it as well.
+//     data) wrap ErrInvalidCiphertext. So do RSA-OAEP decryption failures with
+//     a local *rsa.PrivateKey, and Base64-decoding failures on decrypt helpers.
+//     I/O errors from a failing reader/writer keep their own chain instead;
+//     only an EOF that truncates a stream is reported as ErrInvalidCiphertext.
 //   - A signature that simply does not match is not an error: the Verify*
-//     functions return (false, nil).
+//     functions return (false, nil). A malformed Base64 signature or hash
+//     encoding is an input error instead (ErrInvalidParameter for signatures,
+//     ErrInvalidHashFormat for hashes).
 //   - I/O failures keep their underlying error chain (for example
 //     os.ErrNotExist), optionally annotated with context, so errors.Is on those
 //     sentinels still works.

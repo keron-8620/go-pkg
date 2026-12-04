@@ -839,7 +839,9 @@ func SignString(priv crypto.PrivateKey, hash crypto.Hash, data string, opts *RSA
 func VerifyStringSignature(pub crypto.PublicKey, hash crypto.Hash, data string, sigBase64 string, opts *RSASignatureOptions) (bool, error) {
 	sigBytes, err := DecodeBase64(sigBase64)
 	if err != nil {
-		return false, wrapIf(err, "failed to decode base64 signature")
+		// A malformed signature encoding is caller input, not a verification
+		// mismatch: classify it as an invalid parameter.
+		return false, wrapSentinel(err, ErrInvalidParameter, "failed to decode base64 signature")
 	}
 	return VerifyMessageSignature(pub, hash, []byte(data), sigBytes, opts)
 }
@@ -906,7 +908,10 @@ func DecryptOAEPWithHash(priv crypto.PrivateKey, hashID crypto.Hash, ciphertext,
 		}
 		plaintext, err := rsa.DecryptOAEP(hashID.New(), rand.Reader, k, ciphertext, label)
 		if err != nil {
-			return nil, wrapIf(err, "RSA-OAEP decryption failed")
+			// A local RSA-OAEP failure is deterministic: the key or the
+			// ciphertext (or label) is wrong. Remote crypto.Decrypter backends
+			// keep their own chain below, because their errors may be transient.
+			return nil, wrapSentinel(err, ErrInvalidCiphertext, "RSA-OAEP decryption failed")
 		}
 		return plaintext, nil
 	default:
@@ -945,7 +950,7 @@ func EncryptOAEPString(pub *rsa.PublicKey, plaintext string, label []byte) (stri
 func DecryptOAEPString(priv crypto.PrivateKey, ciphertextBase64 string, label []byte) (string, error) {
 	rawCiphertext, err := DecodeBase64(ciphertextBase64)
 	if err != nil {
-		return "", wrapIf(err, "failed to decode base64 ciphertext")
+		return "", wrapSentinel(err, ErrInvalidCiphertext, "failed to decode base64 ciphertext")
 	}
 	plaintext, err := DecryptOAEPWithHash(priv, crypto.SHA256, rawCiphertext, label)
 	if err != nil {

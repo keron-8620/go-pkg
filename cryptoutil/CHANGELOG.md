@@ -6,6 +6,37 @@ module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (with `cryptoutil/vX.Y.Z` tags, as required by Go modules in a multi-module
 repository).
 
+## [0.1.2] - 2026-12-04
+
+Sentinel-precision release based on a re-evaluation. No file-format change and
+no exported API signature change; ciphertext and KAT vectors remain compatible
+with 0.1.0/0.1.1.
+
+### Fixed
+
+- `DecryptOAEPString` now classifies malformed Base64 ciphertext as
+  `ErrInvalidCiphertext`, matching the documented contract for decrypt helpers.
+- `DecryptOAEPWithHash` with a local `*rsa.PrivateKey` now wraps
+  `ErrInvalidCiphertext` on decryption failure (wrong key, corrupted ciphertext,
+  wrong label). Failures from a `crypto.Decrypter` backend (KMS/HSM) keep their
+  own error chain, because those errors may be transient.
+- `VerifyStringSignature` classifies a malformed Base64 signature as
+  `ErrInvalidParameter` instead of a generic error, keeping it distinct from the
+  `(false, nil)` verification-mismatch contract.
+- `DecryptStreamWithAAD` no longer classifies every `io.ReadFull` error as
+  `ErrInvalidCiphertext`: only an `io.EOF`/`io.ErrUnexpectedEOF` truncation does;
+  transport failures keep their chain so `errors.Is` on the underlying error
+  still works.
+
+### Documentation
+
+- `errors.go` now states which sentinel covers local RSA-OAEP decryption
+  failures, Base64 failures on decrypt versus verification helpers, and the
+  truncation-versus-transport-error split for stream reads.
+- New `fixes_v012_test.go` locks the 0.1.2 behaviors: Base64 classification for
+  decrypt vs. verify helpers, the local OAEP sentinel, the `crypto.Decrypter`
+  error chain, and the stream transport-error vs. truncation split.
+
 ## [0.1.1] - 2026-12-04
 
 Security/API-consistency release based on a package evaluation. No file-format

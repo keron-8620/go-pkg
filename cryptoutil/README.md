@@ -16,10 +16,10 @@ English version: [README.en.md](README.en.md).
 
 本仓库是多模块仓库，模块路径为 `github.com/keron-8620/go-pkg/cryptoutil`。多模块仓库中的
 子模块必须使用带模块前缀的 tag（形如 `cryptoutil/vX.Y.Z`）才能被 `go get` 解析。
-当前发布版本为 `cryptoutil/v0.1.1`（首版为 `cryptoutil/v0.1.0`）：
+当前发布版本为 `cryptoutil/v0.1.2`（首版为 `cryptoutil/v0.1.0`）：
 
 ```bash
-go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.1
+go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.2
 ```
 
 也可以固定到某个 commit（伪版本）以保证可复现。最低 Go 版本为 `go 1.26.0`，该下限来自

@@ -439,7 +439,10 @@ func (fe *AESFileEncryptor) DecryptStreamWithAAD(ctx context.Context, src io.Rea
 
 	header := make([]byte, FileHeaderSize)
 	if _, err := io.ReadFull(src, header); err != nil {
-		return wrapSentinel(err, ErrInvalidCiphertext, "failed to read stream header")
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return sentinelf(ErrInvalidCiphertext, "failed to read stream header: truncated ciphertext")
+		}
+		return wrapIf(err, "failed to read stream header")
 	}
 
 	if string(header[:4]) != FileMagic {
@@ -536,7 +539,10 @@ func (fe *AESFileEncryptor) DecryptStreamWithAAD(ctx context.Context, src io.Rea
 
 		encryptedChunk := encBuf[:chunkLen]
 		if _, err := io.ReadFull(src, encryptedChunk); err != nil {
-			return wrapSentinel(err, ErrInvalidCiphertext, "failed to read encrypted frame payload")
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return sentinelf(ErrInvalidCiphertext, "failed to read encrypted frame payload: truncated ciphertext")
+			}
+			return wrapIf(err, "failed to read encrypted frame payload")
 		}
 
 		computeChunkNonceInto(nonce, baseNonce, chunkIndex)

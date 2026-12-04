@@ -22,11 +22,11 @@ derivation, message authentication, asymmetric keys/signatures, and secure helpe
 This repository is a multi-module repository (module path
 `github.com/keron-8620/go-pkg/cryptoutil`). Sub-modules in such a repository must
 be tagged with a module-prefixed tag (`cryptoutil/vX.Y.Z`) to resolve via
-`go get`. The current release line is `cryptoutil/v0.1.1` (the first tagged
+`go get`. The current release line is `cryptoutil/v0.1.2` (the first tagged
 release was `cryptoutil/v0.1.0`):
 
 ```bash
-go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.1
+go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.2
 ```
 
 Pinning a commit (pseudo-version) also works for reproducible builds. The
