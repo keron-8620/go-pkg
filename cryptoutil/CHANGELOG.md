@@ -23,6 +23,12 @@ intentional (pre-1.0); see `MIGRATION.md` for call-site updates.
   `Scheme: RSASchemePKCS1v15`.
 - scrypt and Argon2id derivation now both require salts in `[8, 1024]` bytes;
   `DeriveKeyFromBytes` previously accepted any non-empty salt.
+- `AESGCMCipher.Block()` and `XChaCha20Poly1305Cipher.AEAD()` are renamed to
+  `UnsafeBlock()` and `UnsafeAEAD()`. Both hand out the raw primitive, which lets
+  callers encrypt with their own nonce and bypass the per-instance 2^32 nonce
+  budget (AES-GCM) or reuse a nonce outright (XChaCha20-Poly1305); the `Unsafe`
+  prefix and the doc comments now state that contract. Prefer
+  `EncryptWithAAD`/`DecryptWithAAD`.
 
 ### Added
 
@@ -35,6 +41,22 @@ intentional (pre-1.0); see `MIGRATION.md` for call-site updates.
 
 - AES-GCM nonce generation now happens before the usage counter is incremented,
   so a `crypto/rand` failure does not consume the per-key 2^32 budget.
+- PHC verification rejects digests shorter than 16 bytes. Previously an
+  attacker-supplied hash with a 1-byte digest made `VerifyString` derive to that
+  length, so a wrong password matched with ~1/256 probability per attempt.
+- Legacy scrypt hashes in the non-PHC `base64(salt||hash)` form now require a
+  digest of at least 16 bytes, closing the same ~1/256 wrong-password acceptance
+  that the PHC fix above closed. Regression test:
+  `TestLegacyScryptVerificationRejectsTruncatedDigest`.
+- `GenerateRandomKeyWithSize` rejects sizes below 16 bytes (and above the
+  existing 16 MiB cap) with `ErrInvalidKeySize` instead of returning weak key
+  material.
+- `EncryptFile`/`DecryptFile` document that an existing `dstPath` is replaced
+  and that abnormal termination during decryption can leave a plaintext
+  `.grain-dec-tmp-*` file on disk.
+- `EncryptStream*`/`DecryptStream*` reject a nil `src` or `dst` with
+  `ErrInvalidParameter` instead of panicking inside `io.ReadFull`/`Write`;
+  the README sentinel list now also documents `ErrTooManyChunks`.
 
 ### Performance
 
@@ -47,6 +69,11 @@ intentional (pre-1.0); see `MIGRATION.md` for call-site updates.
   authenticated ciphertext prefix in `dst`; use `EncryptFile` for atomic install.
 - Fixed `NewKeyManagerWithParams` doc (no nil parameter exists).
 - Clarified that nil RSA options select PSS on both signing and verification.
+- `SafeEqual`/`SafeEqualBytes` no longer claim constant time for inputs of
+  different lengths (the length is observed), and `ZeroBytes` no longer calls
+  `runtime.KeepAlive` a memory barrier; it is an optimizer liveness hint.
+- Version references in README/README.en/SECURITY now state that `v0.1.2` is the
+  newest tag while the 0.2.0 hardening refactor is already on `main`.
 
 ## [0.1.2] - 2026-12-04
 

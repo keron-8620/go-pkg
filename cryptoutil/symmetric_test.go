@@ -17,8 +17,8 @@ func TestXChaCha20Poly1305_KeySize(t *testing.T) {
 	cipher, err := NewXChaCha20Poly1305Cipher(validKey)
 	require.NoError(t, err)
 	assert.NotNil(t, cipher)
-	assert.Equal(t, chacha20poly1305.NonceSizeX, cipher.AEAD().NonceSize())
-	assert.Equal(t, chacha20poly1305.Overhead, cipher.AEAD().Overhead())
+	assert.Equal(t, chacha20poly1305.NonceSizeX, cipher.UnsafeAEAD().NonceSize())
+	assert.Equal(t, chacha20poly1305.Overhead, cipher.UnsafeAEAD().Overhead())
 
 	// Invalid key sizes
 	invalidSizes := []int{0, 15, 16, 24, 31, 33, 64}

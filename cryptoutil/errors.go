@@ -47,7 +47,9 @@ var (
 	// or followed by trailing data, and when a base64-encoded ciphertext cannot be decoded.
 	ErrInvalidCiphertext = errors.New("cryptoutil: invalid ciphertext")
 	// ErrNonceExhausted is returned when AES-GCM has reached its per-key invocation
-	// budget (MaxGCMEncryptionsPerKey). Retire the key and continue with a fresh one.
+	// budget (MaxGCMEncryptionsPerKey), and by the file stream encryptor when a stream
+	// would exceed its chunk limit (the decryption side reports ErrTooManyChunks for the
+	// same condition). Retire the key and continue with a fresh one.
 	ErrNonceExhausted = errors.New("cryptoutil: AES-GCM nonce budget exhausted")
 	// ErrTooManyChunks is returned when a stream contains more chunks than the configured
 	// per-stream limit (default 2^32). It bounds the work and memory an attacker-supplied

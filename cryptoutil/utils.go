@@ -248,18 +248,25 @@ func TruncateString(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
-// SafeEqual compares two strings in constant time using crypto/subtle to prevent timing attacks.
+// SafeEqual compares two strings using crypto/subtle. The comparison itself is
+// constant time, which matters when one side is a secret (a MAC, a token): content
+// differences are not observable through timing. Length is not hidden, though:
+// subtle.ConstantTimeCompare returns false immediately when the lengths differ, so
+// only the (non-secret) length of either input can be inferred.
 func SafeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// SafeEqualBytes compares two byte slices in constant time using crypto/subtle to prevent timing attacks.
+// SafeEqualBytes is SafeEqual for byte slices: constant time for equal-length inputs,
+// immediate false (and therefore a length observation) when the lengths differ.
 func SafeEqualBytes(a, b []byte) bool {
 	return subtle.ConstantTimeCompare(a, b) == 1
 }
 
 // ZeroBytes securely wipes a byte slice by overwriting all elements with zero.
-// A memory barrier via runtime.KeepAlive is applied to prevent dead-store elimination by the compiler.
+// runtime.KeepAlive keeps the backing array reachable so the compiler cannot treat the
+// zeroing loop as dead stores: it is a liveness hint for the optimizer, not a hardware
+// memory barrier. Wiping is still best-effort (see below).
 //
 // Wiping is best-effort, not a guarantee. It clears exactly the slice passed in; it cannot
 // reach copies already produced by string conversions, the garbage collector's relocation,

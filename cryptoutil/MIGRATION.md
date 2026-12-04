@@ -15,9 +15,15 @@ v0.2.0 是一次安全加固重构，不保留旧行为。升级时需调整：
 | `NewBcryptHasherWithLegacyTruncation(cost) *BcryptHasher` | `(*BcryptHasher, error)` | 同上；旧数据验证仍可用，但必须显式处理错误 |
 | `VerifySignature(..., nil)` 接受 PSS→PKCS#1 v1.5 双 scheme | 仅接受 PSS（自动盐长） | 验证 PKCS#1 v1.5 必须传 `&RSASignatureOptions{Scheme: RSASchemePKCS1v15}`；`VerifyMessageSignature` / `VerifyStringSignature` 同理 |
 | `DeriveKeyFromBytes(password, salt)` 接受任意非空 salt | salt 长度必须为 `[8, 1024]` | scrypt 与 Argon2id 路径现在一致；短/超长 salt 返回 `ErrInvalidParameter` |
+| `(*AESGCMCipher).Block()`、`(*XChaCha20Poly1305Cipher).AEAD()` | `UnsafeBlock()`、`UnsafeAEAD()` | 两者都直接交出原始原语：可自建 AEAD 用任意 nonce 加密，绕过 GCM 的 2^32 预算或直接复用 nonce。仅用于互操作/测试，常规路径请用 `EncryptWithAAD`/`DecryptWithAAD` |
 
 新增哨兵 `ErrTooManyChunks`：解密流超过 `chunkLimit`（默认 2^32 帧）时返回，
 避免对不可信输入做无界工作。加密路径的 `ErrNonceExhausted` 保持不变。
+
+存量口令哈希注意：legacy 形式 `base64(salt||hash)` 现在与 PHC 一样要求摘要 ≥16 字节，
+摘要更短的旧存量会返回 `ErrInvalidHashFormat`，需要重新哈希；该形式不携带盐长，
+校验按 `ScryptHasher` 的 `saltLen`（默认 16）切分，用其他盐长写出的哈希无法验证，
+请改用 PHC 格式或按 `NewScryptHasherWithParams` 传入匹配的 saltLen。
 
 `EncryptStream` 在流中途出错时可能已向 `dst` 写出部分“已认证但未完成”的密文前缀；
 需要原子落盘请用 `EncryptFile`。

@@ -16,10 +16,13 @@ English version: [README.en.md](README.en.md).
 
 本仓库是多模块仓库，模块路径为 `github.com/keron-8620/go-pkg/cryptoutil`。多模块仓库中的
 子模块必须使用带模块前缀的 tag（形如 `cryptoutil/vX.Y.Z`）才能被 `go get` 解析。
-当前发布版本为 `cryptoutil/v0.1.2`（首版为 `cryptoutil/v0.1.0`）：
+线上最新标签为 `cryptoutil/v0.1.2`（首版为 `cryptoutil/v0.1.0`）；`main` 上已合入
+0.2.0 的安全加固重构（破坏性变更见 [CHANGELOG.md](CHANGELOG.md) 与
+[MIGRATION.md](MIGRATION.md)），`cryptoutil/v0.2.0` 打标签后请改用 `@v0.2.0`：
 
 ```bash
-go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.2
+go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.2   # 0.2.0 打标签前
+go get github.com/keron-8620/go-pkg/cryptoutil@v0.2.0   # 0.2.0 打标签后
 ```
 
 也可以固定到某个 commit（伪版本）以保证可复现。最低 Go 版本为 `go 1.26.0`，该下限来自
@@ -87,7 +90,7 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
 
 可用哨兵：`ErrInvalidKey`、`ErrInvalidKeySize`、`ErrInvalidParameter`、
 `ErrUnsupportedAlgorithm`、`ErrEmptyKey`、`ErrInvalidHashFormat`、
-`ErrInvalidCiphertext`、`ErrNonceExhausted`、`ErrUnsupportedFormat`、
+`ErrInvalidCiphertext`、`ErrNonceExhausted`、`ErrTooManyChunks`、`ErrUnsupportedFormat`、
 `ErrKeyIDMismatch`、`ErrNotRegularFile`、`ErrDirSyncAfterRename`。
 
 ## 流式文件格式
@@ -173,7 +176,7 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
   控制只读位，无法表达 0600，临时文件继承目标目录 ACL，请改为保护目录权限。
 - 口令哈希/KDF 的外部互操作边界：bcrypt cost ≤14（可显式放宽）、密码 ≤72 字节；
   Argon2id 要求 `v=19` 且 m∈[1 MiB,256 MiB]、t∈[1,10]、p∈[1,16]；scrypt 要求
-  N≤2^20、r≤16、p≤16 且 128·N·r≤128 MiB；PHC 解析拒绝重复/未知参数。超出这些
+  N≤2^20、r≤16、p≤16 且 128·N·r≤128 MiB；PHC 解析拒绝重复/未知参数；外部 PHC 与 legacy `base64(salt||hash)` 形式都要求摘要 ≥16 字节。超出这些
   边界的外部哈希无法验证，这是有意的 DoS 防护。
 - 加密的 PEM 私钥（RFC 1423 `Proc-Type: 4,ENCRYPTED` 或 PKCS#8
   `ENCRYPTED PRIVATE KEY`）会被 `ParsePrivateKeyPEM` 以 `ErrUnsupportedAlgorithm`

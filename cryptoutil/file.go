@@ -259,6 +259,10 @@ func writeFull(w io.Writer, p []byte) error {
 // On a mid-stream error dst may already contain a partial authenticated prefix of the
 // stream; the final frame and terminator are never emitted. Callers writing to a file
 // should discard the output on error, or use EncryptFile, which installs atomically.
+//
+// If the input would exceed the encryptor's chunk limit, encryption fails with
+// ErrNonceExhausted; the decryption-side limit reports the same condition as
+// ErrTooManyChunks. Split the input across multiple files in that case.
 func (fe *AESFileEncryptor) EncryptStream(ctx context.Context, src io.Reader, dst io.Writer) error {
 	return fe.EncryptStreamWithAAD(ctx, src, dst, nil)
 }
@@ -269,6 +273,12 @@ func (fe *AESFileEncryptor) EncryptStream(ctx context.Context, src io.Reader, ds
 // so that whole-file substitution and rollback under one shared master key fail authentication. Pass nil
 // to produce a stream identical to EncryptStream (the zero per-chunk allocation fast path).
 func (fe *AESFileEncryptor) EncryptStreamWithAAD(ctx context.Context, src io.Reader, dst io.Writer, contextAAD []byte) error {
+	if src == nil {
+		return sentinelf(ErrInvalidParameter, "src must not be nil")
+	}
+	if dst == nil {
+		return sentinelf(ErrInvalidParameter, "dst must not be nil")
+	}
 	return fe.encryptStream(ctx, src, dst, contextAAD, rand.Reader)
 }
 
@@ -442,6 +452,12 @@ func (fe *AESFileEncryptor) DecryptStream(ctx context.Context, src io.Reader, ds
 // the bytes supplied to EncryptStreamWithAAD: it is not stored in the stream, and a mismatch fails
 // authentication on the first chunk. Pass nil for streams produced by EncryptStream.
 func (fe *AESFileEncryptor) DecryptStreamWithAAD(ctx context.Context, src io.Reader, dst io.Writer, contextAAD []byte) error {
+	if src == nil {
+		return sentinelf(ErrInvalidParameter, "src must not be nil")
+	}
+	if dst == nil {
+		return sentinelf(ErrInvalidParameter, "dst must not be nil")
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -656,6 +672,10 @@ func openRegularSource(path string) (*os.File, error) {
 }
 
 // EncryptFile encrypts srcPath to dstPath with atomic temporary file writes and strict 0600 permissions.
+//
+// If dstPath already exists it is replaced; srcPath == dstPath performs an
+// in-place encryption. The ciphertext is built in a 0600 temporary file next to
+// dstPath and renamed into place, so srcPath is never left partially written.
 func (fe *AESFileEncryptor) EncryptFile(ctx context.Context, srcPath, dstPath string) error {
 	return fe.encryptFile(ctx, srcPath, dstPath, nil)
 }
@@ -730,6 +750,13 @@ func (fe *AESFileEncryptor) encryptFile(ctx context.Context, srcPath, dstPath st
 }
 
 // DecryptFile decrypts srcPath to dstPath with atomic temporary file writes and strict 0600 permissions.
+//
+// If dstPath already exists it is replaced; srcPath == dstPath performs an
+// in-place decryption. Decrypted bytes are written to a 0600 temporary file in
+// dstPath's directory before the rename. On abnormal termination (SIGKILL,
+// power loss) that temporary file (.grain-dec-tmp-*) can remain on disk with
+// plaintext content, so callers handling sensitive data should use an
+// encrypted destination volume and remove such leftovers on startup.
 func (fe *AESFileEncryptor) DecryptFile(ctx context.Context, srcPath, dstPath string) error {
 	return fe.decryptFile(ctx, srcPath, dstPath, nil)
 }

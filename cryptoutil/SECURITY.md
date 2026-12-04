@@ -5,8 +5,9 @@
 `cryptoutil` is a pre-1.0 module. Releases are published as `cryptoutil/vX.Y.Z`
 tags (a multi-module repository requires the module prefix) and are listed in
 [CHANGELOG.md](CHANGELOG.md). Security fixes are applied to `main` and, when a
-release exists, backported to the latest tagged minor version; currently
-`cryptoutil/v0.1.2` is the only supported line, and there are no maintained
+release exists, backported to the latest tagged minor version; the newest tag is
+`cryptoutil/v0.1.2`, and the 0.2.0 hardening refactor on `main` becomes the
+supported line when `cryptoutil/v0.2.0` is tagged. There are no maintained
 branches for older minors. Pin a tag or a specific commit
 (pseudo-version) for reproducible builds.
 

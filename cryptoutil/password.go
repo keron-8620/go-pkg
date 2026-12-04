@@ -24,6 +24,12 @@ const (
 	passwordSymbolChars  = "!@#$%^&*()-_=+[]{}"
 	passwordAllChars     = passwordLowerChars + passwordUpperChars + passwordDigitChars + passwordSymbolChars
 	minGeneratedPassword = 12
+
+	// minPHCHashLength 是验证外部 PHC 哈希时允许的最短摘要长度。验证按
+	// 哈希自报的长度派生密钥；若接受 1 字节摘要，错误口令只需约 256 次
+	// 猜测就能碰撞成功，等同于绕过认证。生成端始终 >= 8 字节盐和默认
+	// 摘要长度（32 字节），16 字节下限不影响与常见实现的互操作。
+	minPHCHashLength = 16
 )
 
 // GeneratePassword returns a cryptographically random password that satisfies
@@ -284,6 +290,16 @@ const (
 
 // ScryptHasher implements scrypt password hashing using standard PHC string format.
 // Formatted hash: $scrypt$ln=<ln>,r=<r>,p=<p>$<salt-b64>$<hash-b64>
+//
+// Verification also accepts the legacy non-PHC form base64(salt || digest) for externally
+// produced stores. Both forms require a digest of at least minPHCHashLength bytes: the
+// digest length comes from the stored hash, so a shorter one would let an attacker-supplied
+// hash authenticate wrong passwords.
+//
+// The legacy form does not encode a salt length, so verification splits the payload at the
+// hasher's configured saltLen (16 by default). Hashes written with a different salt length
+// never verify; re-hash them as PHC strings or construct the hasher with the matching
+// NewScryptHasherWithParams saltLen.
 type ScryptHasher struct {
 	saltLen int
 	n       int
@@ -504,7 +520,7 @@ func (h *ScryptHasher) verifyBytes(data []byte, hashStr string) (bool, error) {
 		// Verification intentionally accepts salts as short as one byte for
 		// interoperability with externally produced PHC hashes; generation always uses
 		// at least 8 bytes.
-		if len(salt) == 0 || len(salt) > MaxScryptMaterialLen || len(expectedHash) == 0 || len(expectedHash) > MaxScryptMaterialLen {
+		if len(salt) == 0 || len(salt) > MaxScryptMaterialLen || len(expectedHash) < minPHCHashLength || len(expectedHash) > MaxScryptMaterialLen {
 			return false, sentinelf(ErrInvalidHashFormat, "scrypt salt or hash length is invalid or exceeds safety limits")
 		}
 
@@ -527,7 +543,12 @@ func (h *ScryptHasher) verifyBytes(data []byte, hashStr string) (bool, error) {
 		return false, wrapSentinel(err, ErrInvalidHashFormat, "failed to decode hash")
 	}
 
-	if len(hashBytes) <= h.saltLen || len(hashBytes) > MaxScryptMaterialLen*2 {
+	// The digest must be at least minPHCHashLength bytes, exactly like the PHC path
+	// above: scrypt.Key is asked for len(expectedHash) bytes, so a 1-byte digest
+	// makes a wrong password match with ~1/256 probability per attempt. Rejecting
+	// short digests keeps the legacy format from reintroducing that bypass.
+	if len(hashBytes) <= h.saltLen || len(hashBytes)-h.saltLen < minPHCHashLength ||
+		len(hashBytes) > MaxScryptMaterialLen*2 {
 		return false, sentinelf(ErrInvalidHashFormat, "invalid hash length for legacy format")
 	}
 
@@ -812,10 +833,11 @@ func (h *Argon2idHasher) verify(data []byte, hashStr string) (bool, error) {
 		}
 	}
 
-	if len(salt) == 0 || len(salt) > MaxArgon2MaterialLen || len(expectedHash) == 0 || len(expectedHash) > MaxArgon2MaterialLen {
+	if len(salt) == 0 || len(salt) > MaxArgon2MaterialLen || len(expectedHash) < minPHCHashLength || len(expectedHash) > MaxArgon2MaterialLen {
 		// Verification intentionally accepts salts as short as one byte for
 		// interoperability with externally produced PHC hashes; generation always uses
-		// at least 8 bytes.
+		// at least 8 bytes. The digest itself must be at least minPHCHashLength:
+		// deriving to a attacker-chosen tiny length would make offline guessing trivial.
 		return false, sentinelf(ErrInvalidHashFormat, "argon2 salt or hash length is invalid or exceeds safety limits")
 	}
 

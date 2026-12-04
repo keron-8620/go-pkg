@@ -20,7 +20,7 @@ func TestAESGCMCipher(t *testing.T) {
 
 	gcm, err := NewAESGCMCipher(key)
 	require.NoError(t, err)
-	assert.NotNil(t, gcm.Block())
+	assert.NotNil(t, gcm.UnsafeBlock())
 
 	// Verify AEADCipher interface implementation
 	var aeadCipher AEADCipher = gcm

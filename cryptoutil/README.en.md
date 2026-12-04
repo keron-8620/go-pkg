@@ -22,11 +22,14 @@ derivation, message authentication, asymmetric keys/signatures, and secure helpe
 This repository is a multi-module repository (module path
 `github.com/keron-8620/go-pkg/cryptoutil`). Sub-modules in such a repository must
 be tagged with a module-prefixed tag (`cryptoutil/vX.Y.Z`) to resolve via
-`go get`. The current release line is `cryptoutil/v0.1.2` (the first tagged
-release was `cryptoutil/v0.1.0`):
+`go get`. The newest tag is `cryptoutil/v0.1.2` (the first tagged release was
+`cryptoutil/v0.1.0`); the 0.2.0 hardening refactor (breaking, see
+[CHANGELOG.md](CHANGELOG.md) and [MIGRATION.md](MIGRATION.md)) is already on
+`main`, so switch to `@v0.2.0` once that tag is pushed:
 
 ```bash
-go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.2
+go get github.com/keron-8620/go-pkg/cryptoutil@v0.1.2 # before the 0.2.0 tag
+go get github.com/keron-8620/go-pkg/cryptoutil@v0.2.0 # once 0.2.0 is tagged
 ```
 
 Pinning a commit (pseudo-version) also works for reproducible builds. The
@@ -93,7 +96,7 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
 
 Sentinels: `ErrInvalidKey`, `ErrInvalidKeySize`, `ErrInvalidParameter`,
 `ErrUnsupportedAlgorithm`, `ErrEmptyKey`, `ErrInvalidHashFormat`,
-`ErrInvalidCiphertext`, `ErrNonceExhausted`, `ErrUnsupportedFormat`,
+`ErrInvalidCiphertext`, `ErrNonceExhausted`, `ErrTooManyChunks`, `ErrUnsupportedFormat`,
 `ErrKeyIDMismatch`, `ErrNotRegularFile`, `ErrDirSyncAfterRename`.
 
 ## Streaming file format

@@ -471,7 +471,13 @@ func (km *KeyManager) GenerateRandomKey() ([]byte, error) {
 }
 
 // GenerateRandomKeyWithSize generates a random key of the specified size.
+// The size must be within [minDerivedKeyLen, maxDerivedKeyLen]; a key shorter
+// than minDerivedKeyLen (16 bytes) is not suitable for AES or HMAC and is
+// rejected instead of silently producing weak key material.
 func GenerateRandomKeyWithSize(size int) ([]byte, error) {
+	if size < minDerivedKeyLen || size > maxDerivedKeyLen {
+		return nil, sentinelf(ErrInvalidKeySize, "key length %d out of acceptable range [%d, %d]", size, minDerivedKeyLen, maxDerivedKeyLen)
+	}
 	return GenerateRandomBytes(size)
 }
 

@@ -56,8 +56,13 @@ var (
 	_ AEADCipher = (*AESGCMCipher)(nil)
 )
 
-// Block returns the underlying AES block cipher.
-func (a *AESGCMCipher) Block() cipher.Block {
+// UnsafeBlock returns the underlying AES block cipher, for interop and tests only.
+//
+// Building a cipher.AEAD from this block bypasses the nonce budget enforced by
+// EncryptWithAAD: the returned primitive knows nothing about the usage counter, so a
+// caller that encrypts through it must enforce the NIST 2^32 random-96-bit-nonce limit
+// (and nonce uniqueness) itself. Prefer EncryptWithAAD / DecryptWithAAD.
+func (a *AESGCMCipher) UnsafeBlock() cipher.Block {
 	return a.block
 }
 
@@ -207,8 +212,13 @@ func NewXChaCha20Poly1305Cipher(key []byte) (*XChaCha20Poly1305Cipher, error) {
 	}, nil
 }
 
-// AEAD returns the underlying cipher.AEAD instance.
-func (c *XChaCha20Poly1305Cipher) AEAD() cipher.AEAD {
+// UnsafeAEAD returns the underlying XChaCha20-Poly1305 cipher.AEAD, for interop and tests only.
+//
+// XChaCha20-Poly1305 has no per-key usage counter, and this handle bypasses the nonce
+// generation in EncryptWithAAD: a caller that seals through it must generate a fresh random
+// 24-byte nonce per message itself, or confidentiality and integrity both break. Prefer
+// EncryptWithAAD / DecryptWithAAD.
+func (c *XChaCha20Poly1305Cipher) UnsafeAEAD() cipher.AEAD {
 	return c.aead
 }
 
