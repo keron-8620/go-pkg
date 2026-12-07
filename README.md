@@ -1,6 +1,6 @@
 # go-pkg
 
-通用的 Go 语言公共库，以多模块仓库的形式组织，包含 `archive`、`cryptoutil`、`errorx`、`fileutils`、`serializer` 等可独立引用的模块。
+通用的 Go 语言公共库，以多模块仓库的形式组织，包含 `archive`、`cryptoutil`、`db`、`errorx`、`fileutils`、`serializer` 等可独立引用的模块。
 
 ## 模块一览
 
@@ -8,7 +8,8 @@
 | --- | --- | --- |
 | `archive` | `github.com/keron-8620/go-pkg/archive` | 安全归档：zip 与 tar.gz 压缩/解压、单顶层目录校验、路径穿越与符号链接防护、原子落盘、条目数/大小/路径深度配额、包含/排除过滤器 |
 | `cryptoutil` | `github.com/keron-8620/go-pkg/cryptoutil` | 加密与安全工具：AES-GCM、XChaCha20-Poly1305、Argon2id、bcrypt、scrypt、HKDF、HMAC、SHA-256/512、RSA/ECDSA 非对称加解密与签名、密钥生成、随机密码生成、流式文件加解密 |
-| `errorx` | `github.com/keron-8620/go-pkg/errorx` | 结构化业务错误码与错误处理：错误码分段与 HTTP 状态映射、错误包裹与堆栈记录、数据库错误映射、Web 响应输出与 panic 兜底；详见 [errorx/README.md](errorx/README.md) |
+| `db` | `github.com/keron-8620/go-pkg/db` | 数据库访问辅助：基于 `database/sql` 的连接池创建、超时/慢查询/日志包装与数据库错误映射（含常见驱动/ORM 文案识别）；详见 [db/README.md](db/README.md) |
+| `errorx` | `github.com/keron-8620/go-pkg/errorx` | 结构化业务错误码与错误处理：错误码分段与 HTTP 状态映射、错误包裹与堆栈记录、Web 响应输出与 panic 兜底；详见 [errorx/README.md](errorx/README.md) |
 | `fileutils` | `github.com/keron-8620/go-pkg/fileutils` | 文件与目录工具：复制、移动、删除、创建目录、原子写入、私钥安全读写、路径校验与递归列举；详见 [fileutils/README.md](fileutils/README.md) |
 | `serializer` | `github.com/keron-8620/go-pkg/serializer` | JSON/YAML 序列化与文件读写：函数式选项、原子写入、大小限制、协作式取消、符号链接与权限处理；详见 [serializer/README.md](serializer/README.md) |
 
@@ -18,6 +19,7 @@
 go-pkg/
 ├── archive/            # 安全归档模块
 ├── cryptoutil/         # 加密与安全工具模块
+├── db/                 # 数据库访问与错误映射模块
 ├── errorx/             # 业务错误码与错误处理模块
 ├── fileutils/          # 文件与目录工具模块
 ├── serializer/         # JSON/YAML 序列化与文件读写模块
@@ -28,12 +30,12 @@ go-pkg/
 
 ## 环境要求
 
-- Go `1.24.0` 及以上：`errorx` 与 `serializer` 声明 `go 1.24.0`（`errorx` 的基准测试使用 `testing.B.Loop`，`serializer` 使用 `testing.B.Loop` 等 1.24 特性）；`cryptoutil` 声明 `go 1.26.0`（受 x/crypto 要求）；`archive`、`fileutils` 声明 `1.27.0`。
+- Go `1.24.0` 及以上：`errorx` 与 `serializer` 声明 `go 1.24.0`（`errorx` 的基准测试使用 `testing.B.Loop`，`serializer` 使用 `testing.B.Loop` 等 1.24 特性）；`cryptoutil` 声明 `go 1.26.0`（受 x/crypto 要求）；`archive` 与 `fileutils` 声明 `go 1.27.0`，`db` 声明 `go 1.27.4`。
 - 静态检查工具需使用 Go 1.27 构建：`golangci-lint` 2.15.0 等以旧版本 Go 构建的二进制无法加载本仓库（会报 `package requires newer Go version`）。请使用与 Go 版本匹配的 lint 工具，或直接使用 `go vet`。
 
 ## 安装与引用
 
-模块已声明完整导入路径 `github.com/keron-8620/go-pkg/<module>`。发布前请先阅读 [RELEASING.md](RELEASING.md)：`archive`、`fileutils`、`serializer` 尚未推送 tag，`errorx`/`cryptoutil` 的 tag 也尚未同步到远端，因此 `go get ...@latest` 目前取不到这些模块。首次发布前，请在 `go.mod` 中用 `replace` 指向本仓库的本地 clone（或把各模块加入 `go.work`）。
+模块已声明完整导入路径 `github.com/keron-8620/go-pkg/<module>`。发布前请先阅读 [RELEASING.md](RELEASING.md)：`archive`、`db`、`fileutils`、`serializer` 尚未推送 tag，`errorx`/`cryptoutil` 的 tag 也尚未同步到远端，因此 `go get ...@latest` 目前取不到这些模块。首次发布前，请在 `go.mod` 中用 `replace` 指向本仓库的本地 clone（或把各模块加入 `go.work`）。
 
 在仓库内开发时，可直接进入各模块目录构建；如需跨模块引用，可将各模块加入 `go.work` 工作区：
 
@@ -50,17 +52,20 @@ cd go-pkg/archive && go build ./...    # 每个模块目录下都有独立的 go
 
 ```go
 import (
+	"github.com/keron-8620/go-pkg/db"
 	"github.com/keron-8620/go-pkg/errorx"
 )
 
+var reg = errorx.NewRegistry(errorx.Options{})
+
 func loadUser(id string) error {
 	if id == "" {
-		return errorx.New(errorx.CodeMissingParam, "用户 ID 不能为空")
+		return reg.New(errorx.CodeMissingParam, "用户 ID 不能为空")
 	}
 	row, err := queryUser(id)
 	if err != nil {
-		// gorm.ErrRecordNotFound / 驱动文本等会被统一映射，无需逐层判断
-		return errorx.FromDBError(err, "查询用户失败")
+		// sql.ErrNoRows / 驱动文本等会被统一映射，无需逐层判断
+		return db.MapError(err)
 	}
 	_ = row
 	return nil
@@ -69,7 +74,7 @@ func loadUser(id string) error {
 // Web 框架中输出统一响应体；5xx 会自动记录错误日志
 func handle(c ResponseContext) {
 	if err := loadUser("u-1"); err != nil {
-		errorx.RespondWithError(c, err) // {"code":10404,"msg":"请求的资源不存在"}
+		reg.RespondWithError(c, err) // {"code":10404,"msg":"请求的资源不存在"}
 	}
 }
 ```

@@ -5,9 +5,9 @@
 - AEAD 对称加密：AES-GCM（128/192/256 位密钥）、XChaCha20-Poly1305（`NewAESGCMCipher`、`NewXChaCha20Poly1305Cipher`）。
 - 流式文件/数据加密：`AESFileEncryptor`（64 KiB 分块 + STREAM 构造、原子替换、POSIX 上 0600 权限）。
 - 口令哈希：Argon2id、scrypt、bcrypt（PHC 格式 + 常量时间比较）。
-- 密钥派生：HKDF-SHA256、`KeyManager`（scrypt/Argon2id）。
+- 密钥派生：HKDF（SHA-2 家族；拒绝 MD5/SHA-1）、`KeyManager`（scrypt/Argon2id）。
 - 消息认证：HMAC-SHA256 / HMAC-SHA512、SHA-256 / SHA-512。
-- 非对称：RSA（2048–16384 位；OAEP/PSS/PKCS#1 v1.5）、ECDSA P-256/384/521、Ed25519 的生成、加解密、签名与 PEM 编解码。
+- 非对称：RSA（生成与校验均强制 2048–16384 位；OAEP/PSS/PKCS#1 v1.5）、ECDSA P-256/384/521、Ed25519 的生成、加解密、签名与 PEM 编解码。
 - 随机数/随机密码/密钥生成，PEM/DER 解析，敏感内存擦除（`ZeroBytes`）。
 
 English version: [README.en.md](README.en.md).
@@ -156,7 +156,9 @@ if errors.Is(err, cryptoutil.ErrNotRegularFile) {
   P-256/P-384/P-521（生成器也按实现身份校验，自报标准曲线名的包装类型会被拒绝）；
   `Sign`/`VerifySignature` 要求 digest 长度等于所选哈希长度，底层 `SignECDSA`/
   `VerifyECDSA` 没有 hash 参数，按 FIPS 186-4 允许任意非空 digest 并截断。
-  `RSASignatureOptions` 传 `nil` 时签名与验证均使用 PSS（验证自动盐长）；
+  `RSASignatureOptions` 传 `nil` 时签名与验证均使用 PSS：签名盐长等于哈希长度
+  （`DefaultRSASaltLength`），验证自动识别盐长；传入 `rsa.PSSOptions` 时其 `Hash`
+  必须为 0 或与声明的哈希一致，否则返回 `ErrInvalidParameter`。
   验证 PKCS#1 v1.5 必须显式传 `Scheme: "PKCS1v15"`。显式传入时 `Scheme` 必须
   精确为 `"PSS"` 或 `"PKCS1v15"`，空值或拼写错误在签名和验证两端都会被拒绝。
 - 哈希字符串编码约定：`HashHex` / `HashBase64` 显式指定编码；`HashStringAuto`

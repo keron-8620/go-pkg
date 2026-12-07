@@ -1,4 +1,4 @@
-package errorx
+package db
 
 import (
 	"context"
@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/keron-8620/go-pkg/errorx"
 	"github.com/stretchr/testify/assert"
 )
 
-// 以下测试 sentinel 的文案与 GORM 内置错误保持一致。
-// errorx 模块本身不依赖 gorm；真实 GORM 错误对象的文案契约由
-// internal/gormcontract 独立模块的测试钉住，GORM 升级导致文案变化时会先在那里失败。
+// 以下测试 sentinel 的文案与常见 ORM 内置错误保持一致；db 包不依赖任何 ORM。
+var testRegistry = NewRegistry(errorx.Options{})
+
 var (
 	errDBRecordNotFound                = errors.New("record not found")
 	errDBDuplicatedKey                 = errors.New("duplicated key not allowed")
@@ -42,21 +43,21 @@ var (
 func TestFromDBError_Nil(t *testing.T) {
 	assert.Nil(t, testRegistry.FromDBError(nil))
 
-	// typed-nil（接口非 nil、底层指针为 nil）按无错误处理，不映射成 CodeDBError。
-	var typedNil *Error
+	// typed-nil（接口非 nil、底层指针为 nil）按无错误处理，不映射成 errorx.CodeDBError。
+	var typedNil *errorx.Error
 	assert.Nil(t, testRegistry.FromDBError(typedNil))
 	assert.Nil(t, testRegistry.FromDBError(typedNil, "ignored"))
 }
 
 func TestFromDBError_AlreadyError(t *testing.T) {
-	original := testRegistry.New(CodeResourceNotFound, "资源不存在")
+	original := testRegistry.New(errorx.CodeResourceNotFound, "资源不存在")
 	mapped := testRegistry.FromDBError(original)
 	assert.Same(t, original, mapped)
 
 	// 带自定义 msg 时覆盖并返回 Clone
 	overridden := testRegistry.FromDBError(original, "用户不存在")
 	assert.NotSame(t, original, overridden)
-	assert.Equal(t, CodeResourceNotFound, overridden.Code())
+	assert.Equal(t, errorx.CodeResourceNotFound, overridden.Code())
 	assert.Equal(t, "用户不存在", overridden.Msg())
 }
 
@@ -64,7 +65,7 @@ func TestFromDBError_RecordNotFound(t *testing.T) {
 	// errDBRecordNotFound
 	err1 := testRegistry.FromDBError(errDBRecordNotFound)
 	assert.NotNil(t, err1)
-	assert.Equal(t, CodeRecordNotFound, err1.Code())
+	assert.Equal(t, errorx.CodeResourceNotFound, err1.Code())
 	assert.Equal(t, "请求的资源不存在", err1.Msg())
 	assert.Empty(t, err1.Stack(), "10404 属客户端错误，默认不记录堆栈")
 	assert.True(t, errors.Is(err1, errDBRecordNotFound))
@@ -76,7 +77,7 @@ func TestFromDBError_RecordNotFound(t *testing.T) {
 	// sql.ErrNoRows
 	err2 := testRegistry.FromDBError(sql.ErrNoRows, "指定用户不存在")
 	assert.NotNil(t, err2)
-	assert.Equal(t, CodeRecordNotFound, err2.Code())
+	assert.Equal(t, errorx.CodeResourceNotFound, err2.Code())
 	assert.Equal(t, "指定用户不存在", err2.Msg())
 	assert.True(t, IsRecordNotFound(err2))
 	assert.True(t, IsRecordNotFound(sql.ErrNoRows))
@@ -84,7 +85,7 @@ func TestFromDBError_RecordNotFound(t *testing.T) {
 	// 驱动原生文本特征
 	driverErr := errors.New("sql: no rows in result set")
 	err3 := testRegistry.FromDBError(driverErr)
-	assert.Equal(t, CodeRecordNotFound, err3.Code())
+	assert.Equal(t, errorx.CodeResourceNotFound, err3.Code())
 	assert.True(t, IsRecordNotFound(err3))
 	assert.True(t, IsRecordNotFound(driverErr))
 
@@ -95,19 +96,19 @@ func TestFromDBError_RecordNotFound(t *testing.T) {
 	// 非 RecordNotFound
 	assert.False(t, IsRecordNotFound(nil))
 	assert.False(t, IsRecordNotFound(errors.New("connection failed")))
-	assert.False(t, IsRecordNotFound(testRegistry.New(CodeInvalidParam, "")))
+	assert.False(t, IsRecordNotFound(testRegistry.New(errorx.CodeInvalidParam, "")))
 }
 
 func TestFromDBError_Constraints(t *testing.T) {
 	// errDBDuplicatedKey
 	dupErr := testRegistry.FromDBError(errDBDuplicatedKey)
-	assert.Equal(t, CodeDuplicatedKey, dupErr.Code())
+	assert.Equal(t, errorx.CodeDuplicatedKey, dupErr.Code())
 	assert.True(t, IsDuplicatedKey(dupErr))
 	assert.True(t, IsDuplicatedKey(errDBDuplicatedKey))
 
 	// 驱动原生唯一键冲突文本
 	driverDup := errors.New("Error 1062: Duplicate entry 'admin' for key 'users.idx_username'")
-	assert.Equal(t, CodeDuplicatedKey, testRegistry.FromDBError(driverDup).Code())
+	assert.Equal(t, errorx.CodeDuplicatedKey, testRegistry.FromDBError(driverDup).Code())
 	assert.True(t, IsDuplicatedKey(driverDup))
 
 	// 非 DuplicatedKey
@@ -116,26 +117,26 @@ func TestFromDBError_Constraints(t *testing.T) {
 
 	// errDBForeignKeyViolated
 	fkErr := testRegistry.FromDBError(errDBForeignKeyViolated)
-	assert.Equal(t, CodeForeignKeyViolated, fkErr.Code())
+	assert.Equal(t, errorx.CodeForeignKeyViolated, fkErr.Code())
 	assert.True(t, IsForeignKeyViolated(fkErr))
 	assert.True(t, IsForeignKeyViolated(errDBForeignKeyViolated))
 
 	// 驱动原生外键约束文本
 	driverFK := errors.New("violates foreign key constraint 'fk_users_role'")
-	assert.Equal(t, CodeForeignKeyViolated, testRegistry.FromDBError(driverFK).Code())
+	assert.Equal(t, errorx.CodeForeignKeyViolated, testRegistry.FromDBError(driverFK).Code())
 	assert.True(t, IsForeignKeyViolated(driverFK))
 	assert.False(t, IsForeignKeyViolated(nil))
 	assert.False(t, IsForeignKeyViolated(errors.New("other error")))
 
 	// errDBCheckConstraintViolated
 	chkErr := testRegistry.FromDBError(errDBCheckConstraintViolated)
-	assert.Equal(t, CodeCheckConstraintViolated, chkErr.Code())
+	assert.Equal(t, errorx.CodeCheckConstraintViolated, chkErr.Code())
 	assert.True(t, IsCheckConstraintViolated(chkErr))
 	assert.True(t, IsCheckConstraintViolated(errDBCheckConstraintViolated))
 
 	// 驱动原生 check 约束文本
 	driverChk := errors.New("error 3819: check constraint 'chk_age' is violated")
-	assert.Equal(t, CodeCheckConstraintViolated, testRegistry.FromDBError(driverChk).Code())
+	assert.Equal(t, errorx.CodeCheckConstraintViolated, testRegistry.FromDBError(driverChk).Code())
 	assert.True(t, IsCheckConstraintViolated(driverChk))
 	assert.False(t, IsCheckConstraintViolated(nil))
 	assert.False(t, IsCheckConstraintViolated(errors.New("other error")))
@@ -143,38 +144,38 @@ func TestFromDBError_Constraints(t *testing.T) {
 
 func TestFromDBError_ContextErrors(t *testing.T) {
 	cancelErr := testRegistry.FromDBError(context.Canceled)
-	assert.Equal(t, CodeCanceled, cancelErr.Code())
+	assert.Equal(t, errorx.CodeCanceled, cancelErr.Code())
 
 	timeoutErr := testRegistry.FromDBError(context.DeadlineExceeded)
-	assert.Equal(t, CodeDeadlineExceeded, timeoutErr.Code())
+	assert.Equal(t, errorx.CodeDeadlineExceeded, timeoutErr.Code())
 }
 
 func TestFromDBError_SystemAndQueryErrors(t *testing.T) {
 	txErr := testRegistry.FromDBError(errDBInvalidTransaction)
-	assert.Equal(t, CodeInvalidTransaction, txErr.Code())
+	assert.Equal(t, errorx.CodeInvalidTransaction, txErr.Code())
 
 	whereErr := testRegistry.FromDBError(errDBMissingWhereClause)
-	assert.Equal(t, CodeMissingWhereClause, whereErr.Code())
+	assert.Equal(t, errorx.CodeMissingWhereClause, whereErr.Code())
 
 	notImplErr := testRegistry.FromDBError(errDBNotImplemented)
-	assert.Equal(t, CodeNotImplemented, notImplErr.Code())
+	assert.Equal(t, errorx.CodeNotImplemented, notImplErr.Code())
 
 	dbConnErr := testRegistry.FromDBError(errDBInvalidDB)
-	assert.Equal(t, CodeInvalidDB, dbConnErr.Code())
+	assert.Equal(t, errorx.CodeInvalidDB, dbConnErr.Code())
 
-	// 未知数据库错误兜底为 CodeDBError
+	// 未知数据库错误兜底为 errorx.CodeDBError
 	unknownErr := testRegistry.FromDBError(errors.New("dial tcp 127.0.0.1:3306: connect: connection refused"))
-	assert.Equal(t, CodeDBError, unknownErr.Code())
+	assert.Equal(t, errorx.CodeDBError, unknownErr.Code())
 	assert.Equal(t, "数据服务异常", unknownErr.Msg())
 }
 
 type customBizCodeErr struct {
-	code BizCode
+	code errorx.BizCode
 	msg  string
 }
 
-func (e *customBizCodeErr) Error() string    { return e.msg }
-func (e *customBizCodeErr) BizCode() BizCode { return e.code }
+func (e *customBizCodeErr) Error() string           { return e.msg }
+func (e *customBizCodeErr) BizCode() errorx.BizCode { return e.code }
 
 type customErrorCodeErr struct {
 	code int
@@ -186,68 +187,68 @@ func (e *customErrorCodeErr) ErrorCode() int { return e.code }
 
 func TestFromDBError_InterfaceCoders(t *testing.T) {
 	// 1. 测试 BizCoder 接口支持
-	bizErr := &customBizCodeErr{code: CodeRecordNotFound, msg: "custom record not found"}
+	bizErr := &customBizCodeErr{code: errorx.CodeResourceNotFound, msg: "custom record not found"}
 	mappedBizErr := testRegistry.FromDBError(bizErr)
-	assert.Equal(t, CodeRecordNotFound, mappedBizErr.Code())
+	assert.Equal(t, errorx.CodeResourceNotFound, mappedBizErr.Code())
 	assert.True(t, IsRecordNotFound(mappedBizErr))
 	assert.True(t, IsRecordNotFound(bizErr))
 
 	// 2. 测试 ErrorCoder 接口支持（返回整型，解耦 errorx）
-	intErr := &customErrorCodeErr{code: int(CodeDuplicatedKey), msg: "custom duplicate key"}
+	intErr := &customErrorCodeErr{code: int(errorx.CodeDuplicatedKey), msg: "custom duplicate key"}
 	mappedIntErr := testRegistry.FromDBError(intErr)
-	assert.Equal(t, CodeDuplicatedKey, mappedIntErr.Code())
+	assert.Equal(t, errorx.CodeDuplicatedKey, mappedIntErr.Code())
 	assert.True(t, IsDuplicatedKey(mappedIntErr))
 	assert.True(t, IsDuplicatedKey(intErr))
 
 	// 3. 测试外键与 Check 约束识别
-	fkErr := &customErrorCodeErr{code: int(CodeForeignKeyViolated), msg: "custom fk error"}
-	assert.Equal(t, CodeForeignKeyViolated, testRegistry.FromDBError(fkErr).Code())
+	fkErr := &customErrorCodeErr{code: int(errorx.CodeForeignKeyViolated), msg: "custom fk error"}
+	assert.Equal(t, errorx.CodeForeignKeyViolated, testRegistry.FromDBError(fkErr).Code())
 	assert.True(t, IsForeignKeyViolated(fkErr))
 
-	chkErr := &customBizCodeErr{code: CodeCheckConstraintViolated, msg: "custom chk error"}
-	assert.Equal(t, CodeCheckConstraintViolated, testRegistry.FromDBError(chkErr).Code())
+	chkErr := &customBizCodeErr{code: errorx.CodeCheckConstraintViolated, msg: "custom chk error"}
+	assert.Equal(t, errorx.CodeCheckConstraintViolated, testRegistry.FromDBError(chkErr).Code())
 	assert.True(t, IsCheckConstraintViolated(chkErr))
 
 	// 4. 包装嵌套错误 (wrapped error)
 	wrappedErr := fmt.Errorf("repo query failed: %w", bizErr)
 	mappedWrapped := testRegistry.FromDBError(wrappedErr)
-	assert.Equal(t, CodeRecordNotFound, mappedWrapped.Code())
+	assert.Equal(t, errorx.CodeResourceNotFound, mappedWrapped.Code())
 	assert.True(t, IsRecordNotFound(wrappedErr))
 
 	// 5. 错误码返回 0 时回退到默认匹配机制
 	zeroErr := &customErrorCodeErr{code: 0, msg: "no specific code"}
 	mappedZero := testRegistry.FromDBError(zeroErr)
-	assert.Equal(t, CodeDBError, mappedZero.Code())
+	assert.Equal(t, errorx.CodeDBError, mappedZero.Code())
 }
 
 // TestFromDBError_DriverDialectSamples 验证常见数据库方言（MySQL/PostgreSQL/SQLite）错误文本的识别样例。
-// 文本匹配规则属于 Biz 层兜底；若 Data 层有独立的错误映射实现，请保持两处规则同步。
+// 文本匹配是最后一道兜底；新增方言或规则时请同步更新本测试。
 func TestFromDBError_DriverDialectSamples(t *testing.T) {
 	tests := []struct {
 		name         string
 		rawMsg       string
-		expectedCode BizCode
+		expectedCode errorx.BizCode
 		assertFn     func(error) bool
 	}{
 		// Duplicate key violations (MySQL, PostgreSQL, SQLite)
-		{"MySQL 1062 duplicate", "Error 1062 (23000): Duplicate entry 'admin' for key 'users.idx_username'", CodeDuplicatedKey, IsDuplicatedKey},
-		{"PostgreSQL 23505 duplicate", "ERROR: duplicate key value violates unique constraint \"users_pkey\" (SQLSTATE 23505)", CodeDuplicatedKey, IsDuplicatedKey},
-		{"SQLite UNIQUE constraint", "UNIQUE constraint failed: users.username", CodeDuplicatedKey, IsDuplicatedKey},
+		{"MySQL 1062 duplicate", "Error 1062 (23000): Duplicate entry 'admin' for key 'users.idx_username'", errorx.CodeDuplicatedKey, IsDuplicatedKey},
+		{"PostgreSQL 23505 duplicate", "ERROR: duplicate key value violates unique constraint \"users_pkey\" (SQLSTATE 23505)", errorx.CodeDuplicatedKey, IsDuplicatedKey},
+		{"SQLite UNIQUE constraint", "UNIQUE constraint failed: users.username", errorx.CodeDuplicatedKey, IsDuplicatedKey},
 
 		// Foreign key violations (MySQL, PostgreSQL, SQLite)
-		{"MySQL 1451 FK", "Error 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails", CodeForeignKeyViolated, IsForeignKeyViolated},
-		{"MySQL 1452 FK", "Error 1452 (23000): Cannot add or update a child row: a foreign key constraint fails", CodeForeignKeyViolated, IsForeignKeyViolated},
-		{"PostgreSQL 23503 FK", "ERROR: insert or update on table \"user_roles\" violates foreign key constraint \"fk_role\" (SQLSTATE 23503)", CodeForeignKeyViolated, IsForeignKeyViolated},
-		{"SQLite FK constraint", "constraint failed: foreign key", CodeForeignKeyViolated, IsForeignKeyViolated},
+		{"MySQL 1451 FK", "Error 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails", errorx.CodeForeignKeyViolated, IsForeignKeyViolated},
+		{"MySQL 1452 FK", "Error 1452 (23000): Cannot add or update a child row: a foreign key constraint fails", errorx.CodeForeignKeyViolated, IsForeignKeyViolated},
+		{"PostgreSQL 23503 FK", "ERROR: insert or update on table \"user_roles\" violates foreign key constraint \"fk_role\" (SQLSTATE 23503)", errorx.CodeForeignKeyViolated, IsForeignKeyViolated},
+		{"SQLite FK constraint", "constraint failed: foreign key", errorx.CodeForeignKeyViolated, IsForeignKeyViolated},
 
 		// Check constraint violations (MySQL, PostgreSQL, SQLite)
-		{"MySQL 3819 CHECK", "Error 3819 (HY000): Check constraint 'chk_age' is violated", CodeCheckConstraintViolated, IsCheckConstraintViolated},
-		{"PostgreSQL 23514 CHECK", "ERROR: new row for relation \"users\" violates check constraint \"users_age_check\" (SQLSTATE 23514)", CodeCheckConstraintViolated, IsCheckConstraintViolated},
-		{"SQLite CHECK constraint", "constraint failed: check", CodeCheckConstraintViolated, IsCheckConstraintViolated},
+		{"MySQL 3819 CHECK", "Error 3819 (HY000): Check constraint 'chk_age' is violated", errorx.CodeCheckConstraintViolated, IsCheckConstraintViolated},
+		{"PostgreSQL 23514 CHECK", "ERROR: new row for relation \"users\" violates check constraint \"users_age_check\" (SQLSTATE 23514)", errorx.CodeCheckConstraintViolated, IsCheckConstraintViolated},
+		{"SQLite CHECK constraint", "constraint failed: check", errorx.CodeCheckConstraintViolated, IsCheckConstraintViolated},
 
 		// Record not found text
-		{"Record not found exact", "record not found", CodeRecordNotFound, IsRecordNotFound},
-		{"No rows in result set text", "sql: no rows in result set", CodeRecordNotFound, IsRecordNotFound},
+		{"Record not found exact", "record not found", errorx.CodeResourceNotFound, IsRecordNotFound},
+		{"No rows in result set text", "sql: no rows in result set", errorx.CodeResourceNotFound, IsRecordNotFound},
 	}
 
 	for _, tt := range tests {
@@ -261,45 +262,43 @@ func TestFromDBError_DriverDialectSamples(t *testing.T) {
 	}
 }
 
-// TestFromDBError_BuiltinErrorTextContract 钉住 GORM 内置错误文案的映射规则（使用本地 sentinel）。
-//
-// 真实 GORM 错误对象的兼容性由 internal/gormcontract 独立模块的契约测试保障；
-// 本测试保证 errorx 模块自身不依赖 gorm 也能覆盖全部内置文案分支。
+// TestFromDBError_BuiltinErrorTextContract 钉住常见 ORM 内置错误文案的映射规则
+// （使用本地 sentinel，不引入任何 ORM 依赖）。
 func TestFromDBError_BuiltinErrorTextContract(t *testing.T) {
 	cases := []struct {
 		err  error
-		code BizCode
+		code errorx.BizCode
 	}{
-		{errDBRecordNotFound, CodeResourceNotFound},
-		{errDBDuplicatedKey, CodeDuplicatedKey},
-		{errDBForeignKeyViolated, CodeForeignKeyViolated},
-		{errDBCheckConstraintViolated, CodeCheckConstraintViolated},
-		{errDBMissingWhereClause, CodeMissingWhereClause},
-		{errDBPrimaryKeyRequired, CodePrimaryKeyRequired},
-		{errDBModelValueRequired, CodeModelValueRequired},
-		{errDBModelAccessibleFieldsRequired, CodeModelAccessibleFieldsRequired},
-		{errDBSubQueryRequired, CodeSubQueryRequired},
-		{errDBUnsupportedDriver, CodeUnsupportedDriver},
-		{errDBUnsupportedDataType, CodeInvalidData},
-		{errDBInvalidData, CodeInvalidData},
-		{errDBInvalidField, CodeInvalidField},
-		{errDBEmptySlice, CodeEmptySlice},
-		{errDBInvalidValue, CodeInvalidValue},
-		{errDBInvalidValueOfLength, CodeInvalidValueOfLength},
-		{errDBPreloadNotAllowed, CodePreloadNotAllowed},
-		{errDBInvalidTransaction, CodeInvalidTransaction},
-		{errDBNotImplemented, CodeNotImplemented},
-		{errDBUnsupportedRelation, CodeUnsupportedRelation},
-		{errDBRegistered, CodeRegistered},
-		{errDBDryRunModeUnsupported, CodeDryRunModeUnsupported},
-		{errDBInvalidDB, CodeInvalidDB},
+		{errDBRecordNotFound, errorx.CodeResourceNotFound},
+		{errDBDuplicatedKey, errorx.CodeDuplicatedKey},
+		{errDBForeignKeyViolated, errorx.CodeForeignKeyViolated},
+		{errDBCheckConstraintViolated, errorx.CodeCheckConstraintViolated},
+		{errDBMissingWhereClause, errorx.CodeMissingWhereClause},
+		{errDBPrimaryKeyRequired, errorx.CodePrimaryKeyRequired},
+		{errDBModelValueRequired, errorx.CodeModelValueRequired},
+		{errDBModelAccessibleFieldsRequired, errorx.CodeModelAccessibleFieldsRequired},
+		{errDBSubQueryRequired, errorx.CodeSubQueryRequired},
+		{errDBUnsupportedDriver, errorx.CodeUnsupportedDriver},
+		{errDBUnsupportedDataType, errorx.CodeInvalidData},
+		{errDBInvalidData, errorx.CodeInvalidData},
+		{errDBInvalidField, errorx.CodeInvalidField},
+		{errDBEmptySlice, errorx.CodeEmptySlice},
+		{errDBInvalidValue, errorx.CodeInvalidValue},
+		{errDBInvalidValueOfLength, errorx.CodeInvalidValueOfLength},
+		{errDBPreloadNotAllowed, errorx.CodePreloadNotAllowed},
+		{errDBInvalidTransaction, errorx.CodeInvalidTransaction},
+		{errDBNotImplemented, errorx.CodeNotImplemented},
+		{errDBUnsupportedRelation, errorx.CodeUnsupportedRelation},
+		{errDBRegistered, errorx.CodeRegistered},
+		{errDBDryRunModeUnsupported, errorx.CodeDryRunModeUnsupported},
+		{errDBInvalidDB, errorx.CodeInvalidDB},
 	}
 	for _, tc := range cases {
 		t.Run(tc.err.Error(), func(t *testing.T) {
 			mapped := testRegistry.FromDBError(tc.err)
-			assert.Equal(t, tc.code, mapped.Code(), "内置文案 %q 的映射结果发生变化，请同步 matchGormErrorText", tc.err.Error())
+			assert.Equal(t, tc.code, mapped.Code(), "内置文案 %q 的映射结果发生变化，请同步 textRules", tc.err.Error())
 			// 文案契约同时用于 IsRecordNotFound 等便捷判断。
-			if tc.code == CodeResourceNotFound {
+			if tc.code == errorx.CodeResourceNotFound {
 				assert.True(t, IsRecordNotFound(tc.err))
 			}
 		})

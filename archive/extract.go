@@ -116,6 +116,12 @@ func decompress(src, dst string, read archiveFormatReader, opts ...ArchiveOption
 	if err := os.Chmod(tempRoot, options.ExtractDirMode); err != nil {
 		return fmt.Errorf("archive: chmod extraction root: %w", err)
 	}
+	// 同一进程内并发解压到同一目标时，提交阶段必须串行化：两个 commitDir
+	// 交错执行会把对方刚 rename 到位的结果当成旧目标备份走，失败回滚还会
+	// 删除胜者的整棵树。跨进程的并发由 commitDirWith 的目标身份校验兜底。
+	lock := destinationCommitLock(absDst)
+	lock.Lock()
+	defer lock.Unlock()
 	return commitDir(tempRoot, absDst)
 }
 
@@ -398,34 +404,87 @@ func (e *extractor) queueHardlink(target string, entry archiveEntry) error {
 	return nil
 }
 
-// resolveHardlinks 反复尝试建立尚未完成的硬链接；每轮至少成功一个才继续，
-// 否则说明目标条目根本没有被解压出来。
+// resolveHardlinks 解析尚未建立的硬链接。先尝试立即建立（目标已存在），
+// 失败则沿目标链找到链尾——一个已经建立的链接或实际存在的普通文件——
+// 再逆序逐级建立，避免每轮全表重扫的 O(N²) 行为，并显式报告环形链。
 func (e *extractor) resolveHardlinks() error {
 	pending := e.hardlinks
-	for len(pending) > 0 {
+	if len(pending) == 0 {
+		return nil
+	}
+	byName := make(map[string]int, len(pending))
+	for i, link := range pending {
+		// 同名条目只把第一个作为链路节点，后出现的重复条目独立处理。
+		if _, ok := byName[link.entry]; !ok {
+			byName[link.entry] = i
+		}
+	}
+	resolved := make([]bool, len(pending))
+	for i := range pending {
+		if resolved[i] {
+			continue
+		}
 		if err := checkContext(e.options.Context); err != nil {
 			return err
 		}
-		progress := false
-		remaining := pending[:0]
-		for _, link := range pending {
-			done, err := e.createHardlink(link)
+		if done, err := e.createHardlink(pending[i]); err != nil {
+			return err
+		} else if done {
+			resolved[i] = true
+			continue
+		}
+		// 沿 pending[i].target 追踪链路，直到目标不是待建立链接（说明它
+		// 是已存在的文件，或根本不存在）或发现环。
+		chain := make([]int, 0, 4)
+		seen := make(map[int]int, 4)
+		cur := i
+		for {
+			if resolved[cur] {
+				break
+			}
+			if pos, ok := seen[cur]; ok {
+				return hardlinkCycleError(pending, chain[pos:])
+			}
+			seen[cur] = len(chain)
+			chain = append(chain, cur)
+			next, ok := byName[pending[cur].target]
+			if !ok {
+				break
+			}
+			cur = next
+		}
+		// 逆序建立：链尾的目标已经存在，逐级向前才能保证每一环的目标
+		// 在建立时已经就绪。
+		for k := len(chain) - 1; k >= 0; k-- {
+			if err := checkContext(e.options.Context); err != nil {
+				return err
+			}
+			idx := chain[k]
+			if resolved[idx] {
+				continue
+			}
+			done, err := e.createHardlink(pending[idx])
 			if err != nil {
 				return err
 			}
-			if done {
-				progress = true
-				continue
+			if !done {
+				link := pending[idx]
+				return fmt.Errorf("%w: hardlink %q target %q", ErrMissingHardlinkTarget, link.entry, link.target)
 			}
-			remaining = append(remaining, link)
+			resolved[idx] = true
 		}
-		if !progress {
-			link := remaining[0]
-			return fmt.Errorf("%w: hardlink %q target %q", ErrMissingHardlinkTarget, link.entry, link.target)
-		}
-		pending = remaining
 	}
 	return nil
+}
+
+// hardlinkCycleError 构造环形硬链接链的错误：给出环上各节点并回到起点。
+func hardlinkCycleError(pending []pendingHardlink, cycle []int) error {
+	path := make([]string, 0, len(cycle)+1)
+	for _, idx := range cycle {
+		path = append(path, pending[idx].entry)
+	}
+	path = append(path, pending[cycle[0]].entry)
+	return fmt.Errorf("%w: hardlink cycle detected: %s", ErrMissingHardlinkTarget, strings.Join(path, " -> "))
 }
 
 // createHardlink 尝试建立一个硬链接；目标尚不存在时返回 done=false 以便
@@ -455,6 +514,11 @@ func (e *extractor) createHardlink(link pendingHardlink) (done bool, err error) 
 	}
 	if !info.Mode().IsRegular() {
 		return false, fmt.Errorf("%w: hardlink target %q is not a regular file", ErrUnsupportedEntryType, link.target)
+	}
+	// 链接自身的路径也必须经过符号链接父目录检查：否则 s -> d 这样的
+	// 目录符号链接会让链接被写到解压根之外。与普通文件条目保持一致。
+	if err := ensureNoSymlinkParents(e.root, link.entry); err != nil {
+		return false, err
 	}
 	if existing, statErr := os.Lstat(link.path); statErr == nil {
 		if existing.IsDir() {

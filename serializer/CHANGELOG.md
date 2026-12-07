@@ -26,3 +26,7 @@ repository).
 - Genuine directory-sync failures during atomic writes are no longer discarded,
   so a successful return means the rename was actually flushed where the platform
   supports it; only unsupported-directory-fsync `EINVAL` is ignored.
+- When the parent-directory sync fails after the `rename` has already committed,
+  `Write` now returns the number of bytes written together with the error instead
+  of `0`. The file content may already be visible, so the error means "committed
+  but directory entry not confirmed durable", not "nothing was written".

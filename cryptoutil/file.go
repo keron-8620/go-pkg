@@ -646,6 +646,27 @@ func requireRegularFile(path string) error {
 	return nil
 }
 
+// rejectSymlinkInPlace fails an in-place file operation (srcPath and dstPath name
+// the same path) when that path is a symlink. The atomic rename would replace
+// the link itself, destroying it, and any plaintext at the link target would be
+// left behind. Rejecting before the source is opened and before any output is
+// produced keeps both the link and its target untouched. A symlinked source with
+// a distinct destination remains supported.
+func rejectSymlinkInPlace(srcPath, dstPath string) error {
+	cleanDst := filepath.Clean(dstPath)
+	if filepath.Clean(srcPath) != cleanDst {
+		return nil
+	}
+	info, err := os.Lstat(cleanDst)
+	if err != nil {
+		return wrapIf(err, "failed to inspect destination path")
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return sentinelf(ErrInvalidParameter, "in-place file operation on symlink %s would replace the link and leave plaintext at its target; pass the resolved target path as both source and destination", cleanDst)
+	}
+	return nil
+}
+
 // openRegularSource opens path as a regular file and re-validates the opened
 // descriptor. The path is opened through openKeyFile, which uses O_NONBLOCK on
 // Unix: a path swapped for a FIFO between the Stat check and the open cannot
@@ -689,6 +710,9 @@ func (fe *AESFileEncryptor) EncryptFileWithAAD(ctx context.Context, srcPath, dst
 func (fe *AESFileEncryptor) encryptFile(ctx context.Context, srcPath, dstPath string, contextAAD []byte) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if err := rejectSymlinkInPlace(srcPath, dstPath); err != nil {
+		return err
 	}
 	srcFile, err := openRegularSource(srcPath)
 	if err != nil {
@@ -771,6 +795,9 @@ func (fe *AESFileEncryptor) DecryptFileWithAAD(ctx context.Context, srcPath, dst
 func (fe *AESFileEncryptor) decryptFile(ctx context.Context, srcPath, dstPath string, contextAAD []byte) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if err := rejectSymlinkInPlace(srcPath, dstPath); err != nil {
+		return err
 	}
 	srcFile, err := openRegularSource(srcPath)
 	if err != nil {

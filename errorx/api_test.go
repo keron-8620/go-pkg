@@ -174,13 +174,6 @@ func TestPublicAPI_UnmarshalJSONValidation(t *testing.T) {
 	assert.Equal(t, errorx.BizCode(98765), e.Code())
 }
 
-func TestPublicAPI_FromDBErrorTypedNil(t *testing.T) {
-	reg := quietRegistry(t)
-	var e *errorx.Error
-	assert.Nil(t, reg.FromDBError(e))
-	assert.Nil(t, reg.FromDBError(e, "ignored"))
-}
-
 func TestPublicAPI_RespondWithError(t *testing.T) {
 	reg := quietRegistry(t)
 	ctx := &captureContext{}
@@ -220,31 +213,6 @@ func TestPublicAPI_Recover(t *testing.T) {
 		defer reg.Recover(nil)
 		panic("no response context")
 	})
-}
-
-// customCoder 模拟数据层自定义错误码。
-type customCoder struct{}
-
-func (customCoder) Error() string           { return "duplicated" }
-func (customCoder) BizCode() errorx.BizCode { return errorx.CodeDuplicatedKey }
-
-func TestPublicAPI_FromDBError(t *testing.T) {
-	reg := quietRegistry(t)
-
-	assert.Equal(t, errorx.CodeDuplicatedKey, reg.FromDBError(customCoder{}).Code())
-	assert.Equal(t, errorx.CodeRecordNotFound, reg.FromDBError(errors.New("record not found")).Code())
-	assert.Equal(t, errorx.CodeDBError, reg.FromDBError(errors.New("unknown driver failure")).Code())
-
-	inner := reg.New(errorx.CodeResourceNotFound, "资源不存在")
-	wrapped := fmt.Errorf("order repo: %w", inner)
-	got := reg.FromDBError(wrapped)
-	assert.Equal(t, errorx.CodeResourceNotFound, got.Code())
-	assert.Equal(t, "资源不存在", got.Msg(), "FromDBError 不能丢失原始错误码与文案")
-
-	var target *errorx.Error
-	require.True(t, errors.As(got, &target))
-	assert.Equal(t, errorx.CodeResourceNotFound, target.Code())
-	assert.True(t, errors.Is(got, reg.New(errorx.CodeResourceNotFound, "")), "Is 按错误码匹配")
 }
 
 func TestPublicAPI_ConcurrentUse(t *testing.T) {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"testing"
 
@@ -208,7 +207,7 @@ func TestRegisterHTTPStatus_InvalidRejected(t *testing.T) {
 	assert.Contains(t, buf.String(), "invalid HTTP status ignored")
 }
 
-// TestCode_ServerProgrammingErrors 验证 GORM 误用类错误码归类为 2xxxx（500 + 抓栈）。
+// TestCode_ServerProgrammingErrors 验证数据访问层误用类错误码归类为 2xxxx（500 + 抓栈）。
 func TestCode_ServerProgrammingErrors(t *testing.T) {
 	for code := CodeMissingWhereClause; code <= CodePreloadNotAllowed; code++ {
 		assert.Equal(t, httpStatusInternalServerError, testRegistry.HTTPStatus(code), "code %d", code)
@@ -242,37 +241,6 @@ func TestWithCause_KeepsOriginalStack(t *testing.T) {
 	assert.Nil(t, nilErr.WithCause(errors.New("cause")))
 }
 
-// TestFromDBError_NoFalsePositives 验证非数据库错误不会因泛化词被误判。
-func TestFromDBError_NoFalsePositives(t *testing.T) {
-	for _, msg := range []string{
-		"config record not found in yaml",
-		"duplicate entry in cache",
-		"unique constraint on config key",
-		"user already registered",
-		"invalid field name in config",
-		"record not found in table users",
-	} {
-		mapped := testRegistry.FromDBError(errors.New(msg))
-		assert.Equal(t, CodeDBError, mapped.Code(), "msg %q", msg)
-	}
-}
-
-// TestFromDBError_UnwrapsExactSentinel 验证逐层 unwrap 后仍能识别精确 GORM 文案。
-func TestFromDBError_UnwrapsExactSentinel(t *testing.T) {
-	err := testRegistry.FromDBError(fmt.Errorf("repo: %w (retryable)", errors.New("WHERE conditions required")))
-	assert.Equal(t, CodeMissingWhereClause, err.Code())
-	assert.NotEmpty(t, err.Stack(), "2xxxx should capture stack")
-}
-
-// TestFromDBError_WrappedErrorKeepsInnerPointer 验证已明确的包装 *Error 行为。
-func TestFromDBError_WrappedErrorKeepsInnerPointer(t *testing.T) {
-	inner := testRegistry.New(CodeInvalidParam, "bad input")
-	got := testRegistry.FromDBError(fmt.Errorf("repo layer: %w", inner))
-	assert.Same(t, inner, got)
-	assert.Equal(t, CodeInvalidParam, got.Code())
-	assert.Empty(t, got.Stack())
-}
-
 // TestRespondWithError_ContextErrors 验证 raw/包装的 context 错误映射为 499/504。
 func TestRespondWithError_ContextErrors(t *testing.T) {
 	_ = captureSlog(t)
@@ -301,38 +269,6 @@ func TestRespondWithError_ContextErrors(t *testing.T) {
 			assert.Nil(t, mock.body["data"])
 		})
 	}
-}
-
-// TestFromDBError_Join 验证 errors.Join 的多错误展开可被 GORM 文本规则识别。
-func TestFromDBError_Join(t *testing.T) {
-	joined := errors.Join(errors.New("record not found"), errors.New("context: retry later"))
-	got := testRegistry.FromDBError(joined)
-	assert.Equal(t, CodeResourceNotFound, got.Code())
-	assert.True(t, IsRecordNotFound(got))
-
-	// 多错误中任意一条命中即可；未知文本仍兜底。
-	assert.Equal(t, CodeDBError, testRegistry.FromDBError(errors.Join(errors.New("cache miss"), errors.New("other"))).Code())
-}
-
-// TestFromDBError_NormalizesCodeOK 验证误用 CodeOK 时归一为 500 并补栈。
-func TestFromDBError_NormalizesCodeOK(t *testing.T) {
-	got := testRegistry.FromDBError(testRegistry.New(CodeOK, "ok"))
-	assert.Equal(t, CodeSystemError, got.Code())
-	assert.Equal(t, testRegistry.Message(CodeSystemError), got.Msg())
-	assert.NotEmpty(t, got.Stack(), "normalized CodeOK should capture a stack")
-}
-
-// TestFromDBError_MsgOverrideClearsPublicMsg 验证覆盖文案时同步清空旧公开文案。
-func TestFromDBError_MsgOverrideClearsPublicMsg(t *testing.T) {
-	inner := testRegistry.New(CodeInvalidParam, "internal detail").WithPublicMessage("safe old message")
-	got := testRegistry.FromDBError(fmt.Errorf("repo: %w", inner), "override detail")
-	assert.NotSame(t, inner, got)
-	assert.Equal(t, "override detail", got.Msg())
-	assert.Empty(t, got.PublicMsg())
-
-	mock := &mockResponseContext{}
-	testRegistry.RespondWithError(mock, got)
-	assert.Equal(t, "override detail", mock.body["msg"])
 }
 
 // TestError_LogValuePublicMsg 验证日志中的公开文案字段。
@@ -364,28 +300,4 @@ func TestRegistry_ConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-}
-
-// FuzzFromDBError 验证任意错误文本都不会导致映射 panic（种子同时作为普通测试运行）。
-func FuzzFromDBError(f *testing.F) {
-	for _, seed := range []string{
-		"",
-		"record not found",
-		"error 1062: duplicate entry",
-		"config record not found in yaml",
-		"SQLSTATE 23505",
-		CodeInvalidValueOfLength.String(),
-	} {
-		f.Add(seed)
-	}
-	f.Fuzz(func(t *testing.T, msg string) {
-		mapped := testRegistry.FromDBError(errors.New(msg))
-		if mapped == nil {
-			t.Fatalf("FromDBError returned nil for %q", msg)
-		}
-		_ = mapped.Code()
-		_ = mapped.Stack()
-		_ = IsRecordNotFound(mapped)
-		_ = strings.ToUpper(mapped.Error())
-	})
 }

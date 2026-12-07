@@ -102,7 +102,9 @@ func removeAll(ctx context.Context, filePath string) error {
 //
 // 检查项:
 //  1. 拒绝卷根目录和系统核心路径及其子树；Linux 上通过 /proc/self/mountinfo
-//     识别挂载点，其他 Unix 平台只能识别内置保护列表；
+//     识别挂载点，其他 Unix 平台只能识别内置保护列表。Linux 上读取挂载表
+//     失败时按 fail-closed 处理，返回包装 ErrProtectedPath 的错误而不是继续
+//     删除；
 //  2. 拒绝删除当前工作目录或其父目录；
 //  3. 解析父目录中的符号链接后再做判断，避免通过 symlink 绕过保护；
 //  4. 路径本身是符号链接时只删除链接，不删除链接目标。
@@ -171,8 +173,18 @@ func SafeRemoveAllWithOptions(ctx context.Context, filePath string, opts SafeRem
 	// 路径本身是符号链接时只删除链接，不应因链接目标恰好是挂载点而拒绝。
 	// 同时检查 path 自身及其后代：若删除目标包含挂载点，递归会先进入挂载
 	// 卷并清空其内容，最后才在挂载点本身得到 EBUSY，造成不可逆的数据丢失。
+	// 挂载表不可读时必须 fail-closed：继续删除等于在无法确认挂载点的情况下
+	// 递归清空可能挂着其他文件系统的目录。
 	if info.Mode()&os.ModeSymlink == 0 {
-		if mountPoint, isMount := mountPointWithin(checkPath); isMount {
+		mountPoint, isMount, mountErr := mountPointWithin(checkPath)
+		if mountErr != nil {
+			return newJoinedError(
+				fmt.Sprintf("safety check failed, refusing to remove because the mount table cannot be read, abs_path=%s: %v", checkPath, mountErr),
+				mountErr,
+				ErrProtectedPath,
+			)
+		}
+		if isMount {
 			return fmt.Errorf("safety check failed, refusing to remove a directory containing a mount point, abs_path=%s, mount_point=%s: %w", checkPath, mountPoint, ErrProtectedPath)
 		}
 	}

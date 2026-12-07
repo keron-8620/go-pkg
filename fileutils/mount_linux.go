@@ -3,21 +3,25 @@
 package fileutils
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-const mountInfoPath = "/proc/self/mountinfo"
+// mountInfoPath 是 Linux 挂载表的路径；声明为变量便于测试注入读取失败。
+var mountInfoPath = "/proc/self/mountinfo"
 
 // mountPointWithin 返回 path 自身或其后代中的第一个 Linux 挂载点。
-// 读取失败时返回 "", false；SafeRemoveAll 仍会使用内置的系统路径保护列表。
-func mountPointWithin(path string) (string, bool) {
+// 读取挂载表失败时返回错误：调用方（SafeRemoveAll）必须 fail-closed，
+// 不能把“无法确认挂载点”当成“没有挂载点”继续递归删除。
+func mountPointWithin(path string) (string, bool, error) {
 	data, err := os.ReadFile(mountInfoPath)
 	if err != nil {
-		return "", false
+		return "", false, fmt.Errorf("read mount table, path=%s: %w", mountInfoPath, err)
 	}
-	return mountPointWithinIn(string(data), path)
+	mountPoint, found := mountPointWithinIn(string(data), path)
+	return mountPoint, found, nil
 }
 
 // mountPointWithinIn 解析 mountinfo 内容，判断 path 自身或其后代是否包含

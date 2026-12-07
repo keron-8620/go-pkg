@@ -45,7 +45,9 @@ reasonable disclosure window while a fix is prepared.
   longer input with `ErrInvalidParameter` (`MaxBcryptPasswordLength`) instead of
   silently truncating. A legacy store that already contains hashes of truncated
   passwords can opt in explicitly with `NewBcryptHasherWithLegacyTruncation`
-  (verification only; re-hash on successful login); the default remains reject. Interop bounds are deliberate: Argon2id requires `v=19` with
+  (verification only; re-hash on successful login); the default remains reject.
+  Interop bounds are deliberate policy limits for externally produced hashes:
+  when verifying an Argon2id PHC hash the verifier enforces `v=19` with
   m in [1 MiB, 256 MiB], t in [1, 10], p in [1, 16]; scrypt requires N <= 2^20,
   r <= 16, p <= 16 and 128*N*r <= 128 MiB; PHC parsers reject duplicate or unknown
   parameters. Hashes generated outside these bounds cannot be verified.
@@ -68,8 +70,13 @@ reasonable disclosure window while a fix is prepared.
   `Scheme` must be exactly `"PSS"` or `"PKCS1v15"` on both the signing and the
   verification path: an empty, mis-cased, or misspelled scheme is rejected rather
   than silently defaulting. Passing nil options selects RSA-PSS for signing and
-  verification (automatic salt length); PKCS#1 v1.5 must be requested explicitly
-  with `Scheme: RSASchemePKCS1v15`.
+  verification. Signing uses `DefaultRSASaltLength`
+  (`rsa.PSSSaltLengthEqualsHash`, so the salt length equals the hash length);
+  verification accepts any salt length (`rsa.PSSSaltLengthAuto`). A
+  caller-supplied `rsa.PSSOptions.Hash` must be zero or equal to the declared
+  hash: a mismatch (for example a SHA-1 option on a SHA-256 digest) is rejected
+  with `ErrInvalidParameter` instead of silently honouring a weaker hash.
+  PKCS#1 v1.5 must be requested explicitly with `Scheme: RSASchemePKCS1v15`.
 - AES-GCM with a 96-bit random nonce must rotate keys near 2^32 invocations
   (NIST SP 800-38D). `AESGCMCipher` enforces this per instance and returns
   `ErrNonceExhausted` after `MaxGCMEncryptionsPerKey` encryptions. The counter is

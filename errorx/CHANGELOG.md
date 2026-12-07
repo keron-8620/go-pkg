@@ -8,7 +8,7 @@
   都归属 Registry 实例，不再有包级可变状态。`NewRegistry` 支持在启动时注入
   `Messages`/`HTTPStatuses`/`Logger`/`DisableAutoLog`；Registry 提供
   `Register*`/`Unregister*`/`Reset*`、`Message`/`HTTPStatus`、`New`/`Errorf`/
-  `NewWithStack`/`ErrorfWithStack`/`Wrap`/`Wrapf`、`FromDBError`、
+  `NewWithStack`/`ErrorfWithStack`/`Wrap`/`Wrapf`/`WrapAt`、
   `RespondWithError`、`Recover`/`RecoverWithFilter` 等方法。
 - 新增 `(*Error).HTTPStatus()`：错误创建时把 Registry 解析后的 HTTP 状态固化到
   错误自身，之后修改 Registry 不会改变已存在错误的响应状态。
@@ -43,21 +43,28 @@
 - 新增 `Options.DisableStackCapture`：全局关闭自动抓栈（显式 `NewWithStack`/
   `ErrorfWithStack`/`WithStack` 不受影响），用于高频服务端错误路径或入口已统一采集
   堆栈的场景。
-- 新增 `Options.DBErrorMappers`（`DBErrorMapper`）：在 `FromDBError` 的内置识别前执行
-  自定义数据库错误映射，便于接入 Oracle 等未内置方言；mapper 在构造 Registry 时复制，
-  包级 `Is*` 辅助函数仍只使用内置规则。
-- 新增 `(*Registry).IsDBErrorCode(err, code)`：Registry 作用域的数据库错误判断，
-  会先执行自定义 `DBErrorMappers` 再回退内置规则，弥补包级 `Is*` 不感知 mapper 的差异。
+- 新增 `(*Registry).WrapAt`：可指定栈跳过层数的错误包装，供其它包（如 `db`）把
+  栈顶帧保持在业务调用方。
+- 新增 `(*Registry).Reclassify` / `(*Registry).ReclassifyAt` 与 `(*Error).WithMessage`：
+  支持在不丢失 cause 的前提下重算错误码/文案/HTTP 状态，并可覆盖内部文案同时清空旧
+  公开文案。
+- 导出通用接口 `BizCoder`（`BizCode() BizCode`）与 `ErrorCoder`（`ErrorCode() int`），
+  供自定义错误体系接入分类；数据库相关实现已移至 `db` 模块。
 
 ### 变更
 
-- **破坏性**：移除包级 `New`/`Errorf`/`Wrap`/`Wrapf`/`FromDBError`/`RespondWithError`/
+- **破坏性**：移除包级 `New`/`Errorf`/`Wrap`/`Wrapf`/`RespondWithError`/
   `Recover`/`RecoverWithFilter`/`SetLogger`/`SetAutoLog` 与 `Register*`/`Unregister*`/
   `Reset*`/`GetErrorMessage`；请先 `reg := errorx.NewRegistry(errorx.Options{})`，再调用
-  `reg.New`/`reg.FromDBError`/`reg.RespondWithError` 等方法。
+  `reg.New`/`reg.RespondWithError` 等方法。
 - **破坏性**：移除 `BizCode.Message()`、`BizCode.HTTPStatus()`、`BizCode.Error()`/
   `Errorf()`/`ErrorWithStack()`/`ErrorfWithStack()`；默认文案/状态请用
   `reg.Message(code)`/`reg.HTTPStatus(code)`，构造请用 `reg.New`/`reg.Errorf`。
+- **破坏性**：数据库错误映射整体迁移到独立模块 `github.com/keron-8620/go-pkg/db`。
+  `errorx` 主包删除 `FromDBError`、`DBErrorMapper`、`Options.DBErrorMappers`、
+  `Registry.IsDBErrorCode` 以及包级 `IsRecordNotFound`/`IsDuplicatedKey`/
+  `IsForeignKeyViolated`/`IsCheckConstraintViolated`；请改用 `db.MapError`、
+  `db.DBRegistry.FromDBError` 与 `db.Is*`。`errorx` 运行时不再依赖 `database/sql`。
 - **破坏性**：`Error` 的 `Code`/`Msg`/`Details`/`PublicMsg` 字段改为未导出，读取请使用
   `Code()`/`Msg()`/`Details()`/`PublicMsg()`；直接写 `&errorx.Error{Code: ...}` 不再编译，
   请改用 `New`/`Errorf`/`With*` 构造。
@@ -85,9 +92,6 @@
   指向 `http.go` 的调用栈；真实 panic 栈保存在 `metadata["stack"]`。
 - `(*Registry).RegisterHTTPStatus` 只接受 400–599 的错误响应状态码；2xx/3xx 与
   204/205/304 等不携带响应体的状态码一律拒绝，非法值忽略并记录 Warn。
-- `(*Registry).FromDBError` 对 `CodeOK` 归一为 `CodeSystemError`；传入 msg 覆盖时清空旧 `PublicMsg()`。
-- `Registry.FromDBError` 文档明确：错误链中已有 `*Error` 保留原始堆栈（无栈也不补栈），
-  只有新建错误才抓栈。
 - `go.mod` 的 Go 版本下限由 1.26.0 降至 1.24.0（`errors.AsType` 改用 `errors.As`；基准测试保留 `testing.B.Loop`）。
 - **行为变更**：`RespondWithError` 传给 `ResponseContext.AbortWithStatusJSON` 的响应体
   由 `map[string]any` 改为公开结构体 `errorx.ErrorResponse`；自定义上下文可直接交给
@@ -95,14 +99,10 @@
 
 ### 修复
 
-- DB 便捷判断（`IsRecordNotFound` 等）对已是 `*Error` 的错误只比较其 Code，不再用 cause
-  文本兜底覆盖显式业务码；`Wrap(errors.New("record not found"), CodeDBError, ...)` 不会被误判为 404。
 - `matchErrorText`、`(*Error).LogValue`、`RespondWithError` 增加 typed-nil 防护：接口非 nil、
   底层指针为 nil 的错误不再触发空指针 panic 或被写成 500。
 - `Recover` 对 `http.ErrAbortHandler` 继续上抛，不再把它吞掉并返回 500，保持 `net/http` 的中止语义
   （现按错误文本识别，包本身不 import net/http）。
-- GORM `schema.ErrUnsupportedDataType`（"unsupported data type"）改映射为 `CodeInvalidData`，
-  与“驱动不支持”区分；契约测试同步更新。
 - 文档修正：`Wrap(cause=nil)` 返回 nil（不创建错误；此前误写为返回非 nil）；
   `Clone` 的反射深拷贝无法安全复制 `sync.Mutex`/atomic 等含运行时状态的类型，
   需实现 `DeepCopier` 或不要放入 Details/Metadata。
@@ -112,15 +112,14 @@
 - `errorx` 不再 `import` `net/http`：`Recover` 改为按错误文本识别
   `net/http.ErrAbortHandler` 并原样上抛（文本由测试钉住），仅使用错误码/日志能力的
   CLI 不再被迫链接 net/http（实测单文件二进制约减少 3.9MB），恢复“运行时零重依赖”承诺。
-- 文档补充：`FromDBError` 对已有 `*Error` 不补栈的说明补上 `CodeOK` 归一为
-  `CodeSystemError` 的例外；`(*Error).UnmarshalJSON` 明确解码后的错误只保留 code、
+- 文档补充：`(*Error).UnmarshalJSON` 明确解码后的错误只保留 code、
   自定义 HTTP 状态与 Msg 不会恢复，不应直接交给 `RespondWithError` 写回；
   `Options.DisableStackCapture` 的覆盖范围补充 `WithCause`。
 - 修复 `UnmarshalJSON` 恢复未知非敏感自定义码（如 `45000`/`19999`）后再次序列化时 `msg` 为空的问题：
   无内置文案时回退到 `fallbackMessage` 的分类兜底文案。
 - 文档修正：`Details()` 访问器不做敏感判断（脱敏只作用于响应 `data`）、5xx 自动日志的 stack 表述、
-  `1xxxx` 抓栈例外（`CodeDeadlineExceeded` 与 `CodeNoContext`）、`IsDBErrorCode` 对已有 `*Error`
-  只比较最外层码的语义，以及未导出字段深拷贝的 `DeepCopier` 提示。
+  `1xxxx` 抓栈例外（`CodeDeadlineExceeded` 与 `CodeNoContext`），以及未导出字段深拷贝的
+  `DeepCopier` 提示。
 - `(*Error).UnmarshalJSON` 在 nil 接收者上返回明确错误
   （`errorx: UnmarshalJSON called on nil *Error`），不再 panic，也不再静默成功。
 - 修复深拷贝对同一底层数组切片的记忆键冲突：此前
@@ -128,20 +127,14 @@
   长度；现在按 `(类型, 数据指针, len, cap)` 区分。克隆切片的容量收缩为 `len`，
   避免把 `len` 之外的隐藏尾部一并零填充、也避免按原 `cap` 放大内存分配；需要保留
   容量的类型请实现 `DeepCopier`。
-- 修正 `IsCode`/`Codes`/`FromDBError` 文本遍历的深度边界：深度达到 64 层时截断，
+- 修正 `IsCode`/`Codes` 错误链遍历的深度边界：深度达到 64 层时截断，
   恰好 64 层可完整遍历。
 - `LogValue` 传给 slog handler 的 `details`/`metadata` 改为副本，避免自定义 handler
   修改内部状态。
 - `(*Error).UnmarshalJSON` 只接受正数码值：`{"code":0}`、负数与缺失 `code` 返回
   错误且不修改接收者；未知正数码按原样恢复。
-- `Registry.FromDBError` 把 typed-nil 错误（接口非 nil、底层指针为 nil）按无错误
-  处理，返回 nil，不再映射成携带空 cause 的 `CodeDBError`。
 - `Clone`/`WithDetails`/`WithMetadata` 的深拷贝补上 map key：key 为指针或结构体时
   不再与源错误共享，避免调用方修改 key 指向的数据反向污染错误状态。
-- GORM 文本匹配改为递归遍历错误链，支持 `errors.Join` 的多错误展开；规则切片改为包级
-  变量，避免每次调用重新分配。
-- 驱动错误匹配不再只看最外层文本，可识别被 `fmt.Errorf("...: %w", driverErr)` 包装的
-  错误；同时保留对原生错误号/SQLSTATE 的强特征匹配。
 - `WithDetails`/`WithField`/`WithMetadata` 在写入时深拷贝调用方传入的容器，
   `Details()`/`Metadata()` 返回深拷贝；嵌套 map/slice/指针及循环引用均被隔离，
   避免外部修改反向污染错误内部状态。
@@ -150,7 +143,7 @@
 - 修正文档与实际行为不一致：`Error` 的接口描述（`Unwrap`/`Is` 方法 + `fmt.Formatter`
   + `slog.LogValuer`）、README 中未知错误码的兜底文案、`doc.go` 中 5xx 文案优先级；
   README 补充直接 JSON 序列化的脱敏说明与 4xx `Details()` 警告。
-- 明确 `Registry.New` / `Registry.FromDBError` 的变参/文案语义：只使用第一个参数 `msg[0]`，
+- 明确 `Registry.New` 的变参/文案语义：只使用第一个参数 `msg[0]`，
   为空串时使用默认文案，多余参数忽略。
 - 文档修正：README 响应示例补 `"data": null`、说明 `IsCode`/`Codes` 的 64 层截断行为；
   `WithDetails` 增补敏感数据与循环引用警告；
@@ -192,16 +185,13 @@
 - 自定义 `ResponseContext` 不要再对 `AbortWithStatusJSON` 的 `jsonObj` 做
   `map[string]any` 断言：它现在是 `errorx.ErrorResponse`，可直接交给框架序列化或按
   该类型断言；Gin 等适配器无需改动。
-- `FromDBError` 收到 typed-nil 错误时现在返回 `nil`；此前会得到 `CodeDBError`。
-- `(*Registry).IsDBErrorCode` 对已含 `*Error` 的错误只比较最外层 `Code()`，不会执行
-  `DBErrorMappers`；需要自定义 mapper 语义时请传入原始数据库错误。
 
 ### 测试与工程
 
 - 包内测试不再通过 `helpers_test.go` 模拟已删除的包级 API，统一直接调用
   `Registry` 方法；新增 `api_test.go`（`package errorx_test`）黑盒覆盖公开接口。
 - 根 `Makefile` 的模块发现改用 `find` 递归查找 `go.mod`，不再受通配符目录深度限制；
-  `make test/lint` 会覆盖 `errorx/internal/gormcontract`，此前仅在 CI 中单独执行。
+  `make test/lint` 会覆盖所有模块。
 - 文档明确 `Registry` 零值行为、结构体未导出字段深拷贝的例外，以及 `Error` 值与
   `*Error` 在敏感错误文本上的差异；CI lint 显式 `--config ../.golangci.yml`，并新增
   `FuzzUnmarshalJSON` 冒烟。
@@ -212,16 +202,14 @@
 - 新增直接 JSON 序列化（`MarshalJSON`）、`%#v` 内部字段脱敏、循环错误链、变参文案、
   未知 5xx 抓栈、panic 日志独立于 `autoLog` 的回归测试。
 - 新增 Registry 注入/隔离、Options 校验、状态快照、并发注册、Registry 级 logger/autoLog
-  与 `FromDBError`/`RespondWithError` 使用 Registry 配置的回归测试。
-- 新增 `Registry.IsDBErrorCode` 回归测试，以及 `LogValue` 深拷贝成本的基准测试。
+  与 `RespondWithError` 使用 Registry 配置的回归测试。
+- 新增 `LogValue` 深拷贝成本的基准测试。
 - 新增 `Error` 值/嵌套结构体值序列化的脱敏回归测试（值接收者 `MarshalJSON` 统一脱敏），
   以及 `UnmarshalJSON`、`SetLogger`、`Code()` 等访问器、503 映射的回归测试。
-- 契约测试继续使用真实 GORM v1.31.2 的 23 个 sentinel 钉住文案。
 - 覆盖率保持 100%，CI 覆盖率门槛由 90% 提升至 100%；通过 `go test -race`、`go vet`、
   `gofmt`、`go mod tidy -diff` 与 linux/386、windows/amd64、darwin/arm64、linux/arm64
   交叉编译。`golangci-lint` 由 CI 以 v2.15.0 执行；本机未安装时不把它计为本地验证结果。
-- CI 为 errorx 模块自身增加 `go mod tidy -diff` 校验，并对既有 `FuzzFromDBError`
-  执行短时 fuzz 冒烟。
-- 新增 `clone_test.go`、`hardening_fixes_test.go`、`db_mapper_test.go`，覆盖切片视图
+- CI 为 errorx 模块自身增加 `go mod tidy -diff` 校验，并对既有 fuzz 目标执行短时冒烟。
+- 新增 `clone_test.go`、`hardening_fixes_test.go`、`primitives_test.go`，覆盖切片视图
   隔离、DeepCopier 与 error 身份、`DisableStackCapture`、64/65 层边界、LogValue 副本
-  与自定义 DB mapper 优先级。
+  与 `WrapAt`/`Reclassify`/`WithMessage` 语义。

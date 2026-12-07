@@ -19,8 +19,9 @@ import (
 // MinRSABits is the minimum recommended RSA key length (2048 bits for NIST SP 800-57 compliance).
 const MinRSABits = 2048
 
-// MaxRSABits is the upper bound accepted by GenerateRSAKeyPair (16384 bits). Larger
-// requests are almost always a configuration error and can consume excessive CPU and memory.
+// MaxRSABits is the upper bound accepted by GenerateRSAKeyPair and enforced by
+// ValidateRSAKeySize (16384 bits). Larger requests are almost always a
+// configuration error and can consume excessive CPU and memory.
 const MaxRSABits = 16384
 
 // GenerateRSAKeyPair generates an RSA private and public key pair of the specified bit length.
@@ -307,6 +308,12 @@ func readKeyFile(path string) ([]byte, error) {
 	if !opened.Mode().IsRegular() {
 		return nil, sentinelf(ErrInvalidParameter, "key file is not a regular file: %s", path)
 	}
+	// Stat and Open are separate system calls: a path swapped between them can
+	// make the opened descriptor refer to a different file than the one whose
+	// type and size were just validated. Confirm identity before using the data.
+	if !os.SameFile(info, opened) {
+		return nil, sentinelf(ErrInvalidParameter, "key file changed between stat and open: %s", path)
+	}
 
 	// Read at most maxKeyMaterialBytes+1 bytes so a file that grows after Stat cannot
 	// exhaust memory; the extra byte detects the overflow without an unbounded read.
@@ -338,15 +345,21 @@ func LoadPublicKey(material string) (crypto.PublicKey, error) {
 	return ParsePublicKeyPEM(data)
 }
 
-// ValidateRSAKeySize rejects nil or weaker-than-MinRSABits RSA public keys. All RSA
-// signing, verification, and OAEP helpers apply this check, so keys parsed or loaded
-// from disk cannot silently bypass the generation-time minimum.
+// ValidateRSAKeySize rejects nil RSA public keys and keys outside the supported
+// [MinRSABits, MaxRSABits] range. All RSA signing, verification, and OAEP helpers
+// apply this check, so keys parsed or loaded from disk cannot silently bypass the
+// generation-time bounds. Too-weak keys wrap ErrInvalidKeySize; oversized keys wrap
+// ErrInvalidParameter, mirroring GenerateRSAKeyPair.
 func ValidateRSAKeySize(pub *rsa.PublicKey) error {
 	if pub == nil || pub.N == nil {
 		return sentinelf(ErrInvalidParameter, "RSA public key cannot be nil")
 	}
-	if bits := pub.N.BitLen(); bits < MinRSABits {
+	bits := pub.N.BitLen()
+	if bits < MinRSABits {
 		return sentinelf(ErrInvalidKeySize, "RSA key size %d bits is too weak: minimum is %d bits", bits, MinRSABits)
+	}
+	if bits > MaxRSABits {
+		return sentinelf(ErrInvalidParameter, "RSA key size %d bits is too large: maximum is %d bits", bits, MaxRSABits)
 	}
 	return nil
 }
@@ -450,9 +463,21 @@ func VerifyPKCS1v15(pub *rsa.PublicKey, hash crypto.Hash, digest, sig []byte) (b
 	return true, nil
 }
 
+// validatePSSOptionsHash rejects PSS options that select a hash different from the
+// one the digest was produced with. crypto/rsa otherwise silently switches to
+// opts.Hash, so a caller could sign or verify a SHA-256 digest with SHA-1
+// parameters and bypass ValidateSignatureHash. A zero opts.Hash keeps the declared
+// hash and is accepted.
+func validatePSSOptionsHash(hash crypto.Hash, opts *rsa.PSSOptions) error {
+	if opts == nil || opts.Hash == 0 || opts.Hash == hash {
+		return nil
+	}
+	return sentinelf(ErrInvalidParameter, "RSA-PSS options hash %s does not match digest hash %s", opts.Hash, hash)
+}
+
 // SignPSS signs a pre-hashed digest using RSA-PSS.
 // Weak hash selectors (MD5, SHA-1, RIPEMD-160) are rejected by ValidateSignatureHash;
-// use SHA-224 or stronger.
+// use SHA-224 or stronger. A caller-supplied opts.Hash must be zero or equal to hash.
 func SignPSS(priv *rsa.PrivateKey, hash crypto.Hash, digest []byte, opts *rsa.PSSOptions) ([]byte, error) {
 	if priv == nil {
 		return nil, sentinelf(ErrInvalidParameter, "RSA private key cannot be nil")
@@ -461,6 +486,9 @@ func SignPSS(priv *rsa.PrivateKey, hash crypto.Hash, digest []byte, opts *rsa.PS
 		return nil, err
 	}
 	if err := ValidateSignatureHash(hash); err != nil {
+		return nil, err
+	}
+	if err := validatePSSOptionsHash(hash, opts); err != nil {
 		return nil, err
 	}
 	sig, err := rsa.SignPSS(rand.Reader, priv, hash, digest, opts)
@@ -473,6 +501,7 @@ func SignPSS(priv *rsa.PrivateKey, hash crypto.Hash, digest []byte, opts *rsa.PS
 // VerifyPSS verifies an RSA-PSS signature over a pre-hashed digest.
 // A mismatched signature returns (false, nil); configuration errors (for example an
 // unavailable hash or a key that is too small) are returned to the caller.
+// A caller-supplied opts.Hash must be zero or equal to hash.
 func VerifyPSS(pub *rsa.PublicKey, hash crypto.Hash, digest, sig []byte, opts *rsa.PSSOptions) (bool, error) {
 	if pub == nil {
 		return false, sentinelf(ErrInvalidParameter, "RSA public key cannot be nil")
@@ -481,6 +510,9 @@ func VerifyPSS(pub *rsa.PublicKey, hash crypto.Hash, digest, sig []byte, opts *r
 		return false, err
 	}
 	if err := ValidateSignatureHash(hash); err != nil {
+		return false, err
+	}
+	if err := validatePSSOptionsHash(hash, opts); err != nil {
 		return false, err
 	}
 	err := rsa.VerifyPSS(pub, hash, digest, sig, opts)

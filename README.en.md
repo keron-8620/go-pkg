@@ -1,6 +1,6 @@
 # go-pkg
 
-A general-purpose Go library, organized as a multi-module repository with several independently importable modules, including `archive`, `cryptoutil`, `errorx`, `fileutils` and `serializer`.
+A general-purpose Go library, organized as a multi-module repository with several independently importable modules, including `archive`, `cryptoutil`, `db`, `errorx`, `fileutils` and `serializer`.
 
 ## Modules
 
@@ -8,7 +8,8 @@ A general-purpose Go library, organized as a multi-module repository with severa
 | --- | --- | --- |
 | `archive` | `github.com/keron-8620/go-pkg/archive` | Secure archiving: zip and tar.gz compression/extraction, single-top-level-directory validation, path traversal and symlink protections, atomic commits, entry/size/path-depth quotas, include/exclude filters |
 | `cryptoutil` | `github.com/keron-8620/go-pkg/cryptoutil` | Cryptography and security utilities: AES-GCM, XChaCha20-Poly1305, Argon2id, bcrypt, scrypt, HKDF, HMAC, SHA-256/512, RSA/ECDSA asymmetric encryption and signing, key generation, random password generation, streaming file encryption |
-| `errorx` | `github.com/keron-8620/go-pkg/errorx` | Structured business error codes and error handling: code ranges and HTTP status mapping, error wrapping with stack traces, database error mapping, web response rendering and panic recovery; see [errorx/README.md](errorx/README.md) |
+| `db` | `github.com/keron-8620/go-pkg/db` | Database helpers on top of `database/sql`: connection pool creation, timeout/slow-query/logging wrapper and database error mapping; see [db/README.md](db/README.md) |
+| `errorx` | `github.com/keron-8620/go-pkg/errorx` | Structured business error codes and error handling: code ranges and HTTP status mapping, error wrapping with stack traces, web response rendering and panic recovery; see [errorx/README.md](errorx/README.md) |
 | `fileutils` | `github.com/keron-8620/go-pkg/fileutils` | File and directory utilities: copy, move, remove, mkdir, atomic writes, secure private-key I/O, path validation and recursive listing; see [fileutils/README.md](fileutils/README.md) |
 | `serializer` | `github.com/keron-8620/go-pkg/serializer` | JSON/YAML serialization and file I/O: functional options, atomic writes, size limits, cooperative cancellation, symlink and permission handling; see [serializer/README.md](serializer/README.md) |
 
@@ -28,12 +29,12 @@ go-pkg/
 
 ## Requirements
 
-- Go `1.24.0` or newer: `errorx` and `serializer` declare `go 1.24.0` (`errorx` benchmarks use `testing.B.Loop`, `serializer` uses 1.24 features such as `testing.B.Loop`); `cryptoutil` declares `go 1.26.0` (due to x/crypto); `archive` and `fileutils` declare `1.27.0`.
+- Go `1.24.0` or newer: `errorx` and `serializer` declare `go 1.24.0` (`errorx` benchmarks use `testing.B.Loop`, `serializer` uses 1.24 features such as `testing.B.Loop`); `cryptoutil` declares `go 1.26.0` (due to x/crypto); `archive` and `fileutils` declare `go 1.27.0`, and `db` declares `go 1.27.4`.
 - Static analysis tools must be built with Go 1.27: `golangci-lint` 2.15.0 and similar binaries built with older Go versions cannot load this repository (they fail with `package requires newer Go version`). Use a lint toolchain matching the Go version, or rely on `go vet`.
 
 ## Installation
 
-Every module declares its full import path `github.com/keron-8620/go-pkg/<module>`. Read [RELEASING.md](RELEASING.md) first: `archive`, `fileutils` and `serializer` have no tags yet, and the `errorx`/`cryptoutil` tags have not been pushed to the remote, so `go get ...@latest` cannot resolve these modules today. Until the first release, use a `replace` directive pointing at a local clone (or a `go.work` workspace).
+Every module declares its full import path `github.com/keron-8620/go-pkg/<module>`. Read [RELEASING.md](RELEASING.md) first: `archive`, `db`, `fileutils` and `serializer` have no tags yet, and the `errorx`/`cryptoutil` tags have not been pushed to the remote, so `go get ...@latest` cannot resolve these modules today. Until the first release, use a `replace` directive pointing at a local clone (or a `go.work` workspace).
 
 When working inside this repository you can build each module directly; to share code across modules, add them to a `go.work` workspace:
 
@@ -50,27 +51,30 @@ cd go-pkg/archive && go build ./...    # every module directory has its own go.m
 
 ```go
 import (
+	"github.com/keron-8620/go-pkg/db"
 	"github.com/keron-8620/go-pkg/errorx"
 )
 
+var reg = errorx.NewRegistry(errorx.Options{})
+
 func loadUser(id string) error {
 	if id == "" {
-		return errorx.New(errorx.CodeMissingParam, "user id is required")
+		return reg.New(errorx.CodeMissingParam, "user id is required")
 	}
 	row, err := queryUser(id)
 	if err != nil {
-		// gorm.ErrRecordNotFound, driver text patterns, etc. are mapped uniformly
-		return errorx.FromDBError(err, "query user failed")
+		// sql.ErrNoRows, driver text patterns, etc. are mapped uniformly
+		return db.MapError(err)
 	}
 	_ = row
 	return nil
 }
 
 // Write a uniform JSON response from a web framework context.
-// 5xx errors are logged automatically (disable with errorx.SetAutoLog(false)).
+// 5xx errors are logged automatically (disable with reg.SetAutoLog(false)).
 func handle(c ResponseContext) {
 	if err := loadUser("u-1"); err != nil {
-		errorx.RespondWithError(c, err) // {"code":10404,"msg":"请求的资源不存在"}
+		reg.RespondWithError(c, err) // {"code":10404,"msg":"请求的资源不存在"}
 	}
 }
 ```

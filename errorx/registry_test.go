@@ -2,7 +2,6 @@ package errorx
 
 import (
 	"bytes"
-	"errors"
 	"log/slog"
 	"sync"
 	"testing"
@@ -162,19 +161,6 @@ func TestRegistry_ConcurrentRegistration(t *testing.T) {
 	wg.Wait()
 }
 
-func TestRegistry_FromDBErrorUsesRegistry(t *testing.T) {
-	r := NewRegistry(Options{
-		HTTPStatuses: map[BizCode]int{CodeDBError: httpStatusServiceUnavailable},
-		Messages:     map[BizCode]string{CodeDBError: "数据库暂不可用"},
-	})
-	e := r.FromDBError(errors.New("dial tcp: refused"))
-	require.NotNil(t, e)
-	assert.Equal(t, CodeDBError, e.Code())
-	assert.Equal(t, httpStatusServiceUnavailable, e.HTTPStatus())
-	assert.Equal(t, "数据库暂不可用", e.Msg())
-	assert.NotEmpty(t, e.Stack())
-}
-
 func TestRegistry_RespondWithErrorUsesRegistry(t *testing.T) {
 	var buf bytes.Buffer
 	r := NewRegistry(Options{
@@ -219,11 +205,4 @@ func TestRegistry_OptionsMapsAreCopied(t *testing.T) {
 	messages[CodeInvalidParam] = "外部修改"
 	assert.Equal(t, 418, r.HTTPStatus(CodeInvalidParam))
 	assert.Equal(t, "副本", r.Message(CodeInvalidParam))
-}
-
-func TestFromDBError_CodeOKNormalizesStatus(t *testing.T) {
-	r := NewRegistry(Options{})
-	err := r.FromDBError(r.New(CodeOK, ""))
-	assert.Equal(t, CodeSystemError, err.Code())
-	assert.Equal(t, 500, err.HTTPStatus())
 }

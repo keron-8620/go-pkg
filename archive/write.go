@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // archiveWriter 把 src 写成归档流。skip 是需要从遍历中排除的绝对路径
@@ -202,10 +203,41 @@ type commitFSOps struct {
 
 var defaultCommitFSOps = commitFSOps{rename: os.Rename, removeAll: os.RemoveAll}
 
+// destinationCommitLocks 按目标路径序列化同一进程内的目录提交。并发解压到
+// 同一目标时，如果没有这把锁，两个提交会互相把对方刚 rename 到位的目录
+// 当成“旧目标”移走备份，失败回滚时还会 RemoveAll 掉胜者的整棵树。
+var destinationCommitLocks sync.Map // map[string]*sync.Mutex
+
+// destinationCommitLock 返回 absDst 对应的进程内互斥锁。key 解析父目录的
+// 符号链接，使指向同一目标的不同写法得到同一把锁；父目录尚不可解析时退回
+// filepath.Clean。
+func destinationCommitLock(absDst string) *sync.Mutex {
+	key := destinationCommitKey(absDst)
+	if mu, ok := destinationCommitLocks.Load(key); ok {
+		return mu.(*sync.Mutex)
+	}
+	mu, _ := destinationCommitLocks.LoadOrStore(key, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+func destinationCommitKey(absDst string) string {
+	parent := filepath.Dir(absDst)
+	base := filepath.Base(absDst)
+	if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Join(resolved, base)
+	}
+	return filepath.Clean(absDst)
+}
+
 // commitDir 把临时目录落到最终位置。目标不存在时直接 rename；目标已存在
 // 时先把旧目录改名备份，再把解压结果 rename 到位，最后把旧目录中未被
 // 归档覆盖的条目合并回来。正常失败路径会回滚到原始目标目录；若回滚本身
 // 失败，旧内容保留在备份目录中（目标可能已部分合并），错误中会给出路径。
+//
+// 提交与回滚都带目标身份校验：若目标在 rename 之后被另一个进程的解压替换，
+// 回滚不会删除或覆盖那份结果，而是保留备份（及其 StagingBackup 标记）并
+// 返回 ErrDestinationConflict。进程内的并发解压由 destinationCommitLocks
+// 串行化（见 decompress）。
 func commitDir(tempRoot, dst string) error {
 	return commitDirWith(tempRoot, dst, defaultCommitFSOps)
 }
@@ -223,6 +255,14 @@ func commitDirWith(tempRoot, dst string, ops commitFSOps) (err error) {
 	}
 	if !dstInfo.IsDir() {
 		return fmt.Errorf("%w: destination is not a directory: %s", ErrInvalidPath, dst)
+	}
+
+	// 记录待提交树的身份：rename 之后 dst 应与它相同。若 rename 期间目标
+	// 就被并发解压替换，rename 之后与 mergeMissing 之前的 Lstat 会发现
+	// 不一致，从而避免把别人的结果当成回滚对象。
+	tempRootInfo, tempRootStatErr := os.Lstat(tempRoot)
+	if tempRootStatErr != nil {
+		tempRootInfo = nil
 	}
 
 	parent := filepath.Dir(dst)
@@ -245,9 +285,24 @@ func commitDirWith(tempRoot, dst string, ops commitFSOps) (err error) {
 	}
 	restored := false
 	rollbackBlocked := false
+	// committed 是本次提交成功 rename 到 dst 的目录身份；nil 表示无法确定
+	// 身份（rename 未成功或 Lstat 失败），此时保持原有的回滚行为。
+	var committed os.FileInfo
+	conflictErr := func() error {
+		return fmt.Errorf("%w: destination %q was replaced by a concurrent extraction; backup of the previous destination preserved at %q", ErrDestinationConflict, dst, backup)
+	}
 	defer func() {
 		if restored || rollbackBlocked {
 			return
+		}
+		// 回滚前再次确认 dst 仍是本次提交的那棵树。若已被并发解压替换，
+		// 删除它会造成数据丢失：保留备份（含标记）并报告冲突。
+		if committed != nil {
+			if current, statErr := os.Lstat(dst); statErr == nil && !os.SameFile(committed, current) {
+				rollbackBlocked = true
+				err = errors.Join(err, conflictErr())
+				return
+			}
 		}
 		// 回滚：删除新目录，去掉暂存标记，恢复备份。回滚本身失败时与原
 		// 错误合并返回，避免目标目录处于未知状态却只报告最初的错误。
@@ -267,13 +322,29 @@ func commitDirWith(tempRoot, dst string, ops commitFSOps) (err error) {
 		}
 	}()
 
-	if err := ops.rename(tempRoot, dst); err != nil {
-		return fmt.Errorf("archive: commit extraction: %w", err)
+	if renameErr := ops.rename(tempRoot, dst); renameErr != nil {
+		return fmt.Errorf("archive: commit extraction: %w", renameErr)
+	}
+	// 记录 dst 现在的身份。若与 rename 前 tempRoot 的身份不一致，说明目标
+	// 在 rename 调用内就被并发解压替换；此时不合并、不回滚，保留备份。
+	if info, statErr := os.Lstat(dst); statErr == nil && info != nil {
+		if tempRootInfo != nil && !os.SameFile(tempRootInfo, info) {
+			rollbackBlocked = true
+			return errors.Join(err, conflictErr())
+		}
+		committed = info
 	}
 	// 提交窗口内并发的 CleanupStaging 可能把预留的标记当作孤儿删掉，这里补写
 	// 一次，保证备份目录在合并/清理期间始终可被识别。已存在时忽略。
 	if err := writeStagingMarker(backup, StagingBackup); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
+	}
+	// 合并前复核目标身份：rename 与合并之间同样可能被并发解压替换。
+	if committed != nil {
+		if current, statErr := os.Lstat(dst); statErr == nil && !os.SameFile(committed, current) {
+			rollbackBlocked = true
+			return errors.Join(err, conflictErr())
+		}
 	}
 	moves := make([]mergeMove, 0, 8)
 	if err := mergeMissing(backup, dst, &moves, ops.rename); err != nil {

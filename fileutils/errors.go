@@ -12,7 +12,8 @@ var (
 	ErrPathExist = errors.New("path already exists")
 
 	// ErrDestinationInsideSource 表示目标路径位于源路径内部，继续操作会造成
-	// 无限递归，因此被拒绝。
+	// 无限递归；Move 在目标符号链接解析后与源指向同一文件时也返回该错误，
+	// 因为此时目标只是源的别名，跨文件系统移动会删除源并留下悬空链接。
 	ErrDestinationInsideSource = errors.New("destination is inside the source")
 
 	// ErrIsDirectory 表示路径是目录，但操作要求文件或目录的另一种形态。
@@ -31,8 +32,9 @@ var (
 	ErrDirectoryNotEmpty = errors.New("directory is not empty")
 
 	// ErrProtectedPath 表示 SafeRemoveAll 因路径属于受保护的系统目录、调用
-	// 方追加的保护路径、当前工作目录或其父目录、或包含挂载点而拒绝删除。
-	// 这是“防误删”判定，不是抵御并发符号链接替换的安全保证。
+	// 方追加的保护路径、当前工作目录或其父目录、包含挂载点，或 Linux 上无法
+	// 读取挂载表（fail-closed）而拒绝删除。这是“防误删”判定，不是抵御并发
+	// 符号链接替换的安全保证。
 	ErrProtectedPath = errors.New("path is protected from removal")
 
 	// ErrPartialMove 表示跨文件系统移动已经写入了目标，但删除源失败；此时

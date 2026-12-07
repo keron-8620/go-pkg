@@ -24,11 +24,18 @@ top, err := archive.ValidateSingleDirZip("a.zip") // 要求恰好一个顶层目
 - 解压先在目标同级临时目录完成：目录先 rename 到位，已存在的目标目录改名
   备份后合并（归档内容优先，旧文件中未被覆盖的部分保留），失败回滚。只有
   “目标已有目录 vs 归档同名非目录条目”才返回 `ErrDestinationConflict`。
+  同一进程内并发解压到同一目标时提交阶段按目标路径串行化；跨进程并发提交
+  通过目标身份检测，发现目标已被替换时保留备份（含标记）并返回
+  `ErrDestinationConflict`，不会回滚删除胜者的目录。
+- tar.gz 的 tar 结束标记之后只允许 1 MiB 以内的零字节填充；出现非零字节或
+  超出上限返回 `ErrTrailingData`，追加的 gzip member 被忽略。
 - 符号链接默认保留；目标必须解析到根内，否则 `ErrSymlinkEscapesRoot`。
   可用 `SymlinkSkip` 跳过，或用 `SymlinkError` 直接报错。
-- 硬链接支持前向引用，检测自链/环；目标必须存在且为普通文件，否则
-  `ErrMissingHardlinkTarget` / `ErrUnsupportedEntryType`。FIFO、设备与
-  未知 tar 类型直接拒绝。
+- 硬链接支持前向引用；目标必须存在且为普通文件，否则
+  `ErrMissingHardlinkTarget` / `ErrUnsupportedEntryType`。自链或环形链返回
+  `ErrMissingHardlinkTarget` 并给出链路；链接自身的父路径经过符号链接时与
+  普通文件一致返回 `ErrSymlinkEscapesRoot`。FIFO、设备与未知 tar 类型直接
+  拒绝。
 - 配额：单文件 100 MiB、条目数 10000、解压总量 1 GiB、路径深度 100（均
   默认开启，0 表示不限制）。压缩时先按 stat 大小预检、再按实际读取字节
   复核；解压时 zip 先读 EOCD 预检声明条目数，避免标准库为巨型中央目录
@@ -53,6 +60,10 @@ Linux、macOS、类 BSD 完整支持；Windows 有 CI 覆盖但按实验性对�
 - 只提供路径 API，不支持从 `io.Reader`/`io.Writer` 流式处理，也没有进度回调
   与格式自动嗅探。
 - 归档自带的权限与元数据不会被信任或完整还原（仅执行位可按需保留）。
+- Windows 设备名、备用数据流（内嵌冒号）与尾随点/空格只在 Windows 上拒绝；
+  其他平台按原样保留这些名字。
+- zip 的 SFX 前缀、中央目录与 EOCD 之间的数据以及无法识别的结构返回
+  `ErrUnsupportedFormat`；EOCD 之后的多余数据返回 `ErrTrailingData`。
 
 ## 测试
 

@@ -6,6 +6,32 @@ module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (with `cryptoutil/vX.Y.Z` tags, as required by Go modules in a multi-module
 repository).
 
+## Unreleased
+
+### Fixed
+
+- In-place file encryption/decryption (`EncryptFile(path, path)` and
+  `DecryptFile(path, path)`) now rejects a path that is a symlink before opening
+  the source. The atomic rename used to replace the link itself and leave the
+  plaintext at the link target in place; callers must pass the resolved target
+  path. A symlinked source with a distinct destination remains supported.
+- `SignPSS` / `VerifyPSS` reject caller-supplied `rsa.PSSOptions` whose `Hash` is
+  non-zero and differs from the digest hash, closing a path that could sign or
+  verify a SHA-256 digest with SHA-1 parameters.
+- `ValidateRSAKeySize` now enforces the documented maximum (`MaxRSABits`), so
+  oversized keys loaded from disk or parsed from PEM fail like oversized
+  generation requests.
+- `LoadPrivateKey` / `LoadPublicKey` confirm with `os.SameFile` that the file
+  opened for reading is still the one whose size and type were validated,
+  detecting a swap between `Stat` and `Open`.
+- HKDF helpers reject hash constructors with a 16- or 20-byte digest (MD5,
+  SHA-1/RIPEMD-160), matching the weak-hash policy used for signatures and HMAC.
+- Nil-receiver errors on the bcrypt/scrypt/Argon2id hashers now wrap
+  `ErrInvalidParameter` (via the sentinel helper) instead of being bare errors.
+- Documentation: `SECURITY.md` now describes the actual nil-`RSASignatureOptions`
+  salt-length split (signing `SaltLengthEqualsHash`, verification
+  `SaltLengthAuto`) and documents the Argon2id verification bounds.
+
 ## [0.2.0] - 2026-12-04
 
 Security-hardening refactor based on a full evaluation. Breaking changes are

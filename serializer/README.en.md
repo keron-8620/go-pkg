@@ -63,7 +63,10 @@ reusable across calls.
   write needs only parent-directory permission and can replace a read-only
   target. Windows `MoveFileEx` cannot replace a read-only target, and Unix
   special bits have no Windows equivalent; directory `fsync` is a no-op there.
-  Failed writes clean up the temp file.
+  If the directory `fsync` fails after the rename has committed, the write
+  returns `int64(len(data))` together with the error: the target may already
+  contain the new data and the error only means the directory entry is not
+  confirmed durable. Failed writes clean up the temp file.
 - Non-atomic writes (the default) encode the whole value into memory first.
   Existing targets are opened `O_WRONLY` without truncation; only
   known-nonexistent targets use `O_CREATE|O_EXCL`. After opening, the code
@@ -76,14 +79,26 @@ reusable across calls.
   return does not guarantee durability. Use `WithAtomic(true)` when durability
   or consistency matters.
 - Symlink targets are followed for both atomic and non-atomic writes; the link
-  itself is preserved. Dangling links return an error.
-- Reads and writes `Stat` first to reject directories, FIFOs, devices, and
-  other non-regular files (`ErrNonRegularFile`). A missing target whose path
-  ends with a path separator returns `ErrInvalidPath` without creating parent
-  directories first. On Unix, reads and non-atomic
-  writes also open with `O_NONBLOCK` and recheck with `file.Stat`, so replacing
-  the path with a FIFO between `Stat` and `Open` cannot block the call. Other
-  platforms retain a small race window.
+  itself is preserved. Dangling links return an error. This intentionally
+  differs from the sibling `fileutils` module, whose `CopyFile`,
+  `WriteReaderToFile`, and `Move` replace the destination link itself; be aware
+  of the difference when mixing the two modules.
+- Reads `Stat` first to reject directories, FIFOs, devices, and other
+  non-regular files (`ErrNonRegularFile`) and to pre-check the size limit, then
+  caps the actual read with `io.LimitReader`. Writes never read the target size
+  (it may not exist); they check the encoded length in memory before opening
+  the target. A missing target whose path ends with a path separator returns
+  `ErrInvalidPath` without creating parent directories first. On Unix, reads
+  and non-atomic writes also open with `O_NONBLOCK` and recheck with
+  `file.Stat`, so replacing the path with a FIFO between `Stat` and `Open`
+  cannot block the call. Other platforms retain a small race window.
+- Decoding JSON numbers into `interface{}` uses `float64`, so integers beyond
+  2^53 lose precision. Use `json.Decoder.UseNumber`, `json.Number`, or a
+  concrete typed field when exact integers matter; this package does not change
+  the behavior.
+- A UTF-8 BOM is left to the underlying libraries: JSON fails to decode, while
+  YAML does not error but treats the BOM as part of the first key (for example
+  `\ufeffkey`), so looking up `key` fails. This package does not strip BOMs.
 - Every returned error supports `errors.Is` for the underlying cause
   (`fs.ErrNotExist`, `fs.ErrPermission`, `context.Canceled`,
   `context.DeadlineExceeded`); a missing file keeps the original

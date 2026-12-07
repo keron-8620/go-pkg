@@ -267,6 +267,19 @@ func (e *Error) WithCause(cause error) *Error {
 	return err
 }
 
+// WithMessage 返回克隆并替换用于日志/诊断的文案，同时清空旧的 PublicMsg，
+// 避免调用方覆盖内部文案后旧的公开文案继续生效。e 为 nil 时返回 nil。
+func (e *Error) WithMessage(message string) *Error {
+	if e == nil {
+		return nil
+	}
+	cloned := Clone(e)
+	d := cloned.mutable()
+	d.msg = message
+	d.publicMsg = ""
+	return cloned
+}
+
 // WithStack 为当前错误挂载或确保包含调用栈（返回克隆的新实例）。
 // 若尚未捕获堆栈则记录当前位置调用栈；已捕获时保留原栈（避免丢失更早的现场）。
 func (e *Error) WithStack() *Error {

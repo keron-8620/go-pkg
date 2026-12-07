@@ -3,6 +3,7 @@
 package serializer
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -72,4 +73,29 @@ func TestSyncDirReturnsOtherErrors(t *testing.T) {
 func TestSyncDirOpenError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing")
 	require.Error(t, syncDirWith(path, func(*os.File) error { return nil }))
+}
+
+// rename 已提交后目录 fsync 失败属于“部分成功”：目标内容已更新，写入必须
+// 返回实际写入的字节数而不是 0，同时保留错误。
+func TestWriteFileAtomicSyncDirFailureReturnsWrittenBytes(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 用户不受目录权限限制")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "atomic.bin")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+	// 0300：可写、可进入，但不能打开目录做 fsync；rename 本身仍会成功。
+	require.NoError(t, os.Chmod(dir, 0o300))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	data := []byte("new-data")
+	written, err := writeFileAtomic(context.Background(), path, data, DefaultOptions())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "sync directory after rename")
+	require.EqualValues(t, len(data), written)
+
+	require.NoError(t, os.Chmod(dir, 0o700))
+	require.Equal(t, string(data), string(mustReadFile(t, path)))
+	assertNoTempFiles(t, dir, "atomic.bin")
 }

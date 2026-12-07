@@ -46,13 +46,15 @@ import "github.com/keron-8620/go-pkg/serializer"
 
 - 路径允许相对/绝对路径，仅拒绝空路径、纯空白和 NUL 字节。本包不提供沙箱或路径遍历防护，不可信路径需调用方自行校验。
 - 目标不存在时会自动创建父目录。父目录中的 `.`/`..` 只在不会改变内核解析结果时做词法归一化（避免为不存在的中间目录建目录）；`..` 之前含符号链接时保留原路径，由操作系统解析。
-- `WithAtomic(true)` 在 Unix 上覆盖已有文件时保留普通权限位（不保留 setuid/setgid/sticky）；临时文件写入完成前保持 `0600`，写入并 `chmod` 后才 `fsync`/`rename`。rename 会创建新 inode，属主和组会变为当前进程用户/组，ACL/xattr 不保留，已有硬链接仍指向旧 inode；Unix 上写入只需父目录权限，目标文件只读也能被替换；原子新文件不受 umask 影响。写入失败会清理临时文件。Windows 的 `MoveFileEx` 替换只读目标会失败，setuid/setgid/sticky 也没有对应语义；目录 `fsync` 为 no-op。Unix 上目录 `fsync` 返回 `EINVAL`（文件系统不支持）时忽略该错误，其余同步错误仍返回。
+- `WithAtomic(true)` 在 Unix 上覆盖已有文件时保留普通权限位（不保留 setuid/setgid/sticky）；临时文件写入完成前保持 `0600`，写入并 `chmod` 后才 `fsync`/`rename`。rename 会创建新 inode，属主和组会变为当前进程用户/组，ACL/xattr 不保留，已有硬链接仍指向旧 inode；Unix 上写入只需父目录权限，目标文件只读也能被替换；原子新文件不受 umask 影响。写入失败会清理临时文件。Windows 的 `MoveFileEx` 替换只读目标会失败，setuid/setgid/sticky 也没有对应语义；目录 `fsync` 为 no-op。Unix 上目录 `fsync` 返回 `EINVAL`（文件系统不支持）时忽略该错误，其余同步错误仍返回；此时 rename 已提交，目标内容已是新数据，写入会返回实际字节数 `len(data)` 和该错误。
 - 非原子写入（默认）先完整编码到内存；目标已存在时以 `O_WRONLY` 打开（不截断），明确不存在时才以 `O_CREATE|O_EXCL` 创建。复查 context 并确认普通文件后写入，成功写完才截断到实际长度。首块写入前取消不会改动已有文件；若目标原本不存在，会尽力删除本次创建的空文件。开始写入后取消或失败时，会尽量截断到实际写入长度，避免旧尾部残留；若截断本身失败，仍可能留下新旧混合内容。编码失败或大小超限不会截断原文件。非原子写入不调用 `fsync`，成功返回不保证数据已落盘；对持久性敏感时应开启 `WithAtomic(true)`。
-- 目标是符号链接时，原子与非原子写入都跟随链接写入最终目标，链接本身保持不变；悬空链接返回错误。
-- 读取和写入都先 `Stat` 检查目录、普通文件和大小；读取再用 `io.LimitReader` 限制实际读取量。空文件或纯空白内容返回错误。目录、FIFO、设备文件返回 `ErrNonRegularFile`；目标不存在且路径以路径分隔符结尾时返回 `ErrInvalidPath`，不会先创建父目录再失败。Unix 下读取与非原子写都以 `O_NONBLOCK` 打开（原子写只创建临时文件），即使路径在 `Stat` 与 `Open` 之间被替换为 FIFO 也不会阻塞，打开后还会复核；非 Unix 平台仍存在极小的替换窗口。
+- 目标是符号链接时，原子与非原子写入都跟随链接写入最终目标，链接本身保持不变；悬空链接返回错误。与同仓库 `fileutils` 模块有意不同：`fileutils.CopyFile`/`WriteReaderToFile`/`Move` 会替换目标链接本身，本包则跟随链接写入；混用两个模块时请注意这一差异。
+- 读取会先 `Stat` 检查目录/普通文件类型并用 `Stat` 大小做上限预检，再用 `io.LimitReader` 限制实际读取量；写入不读取目标大小（目标可能不存在），而是在完整编码后、打开目标前检查编码结果长度。空文件或纯空白内容返回错误。目录、FIFO、设备文件返回 `ErrNonRegularFile`；目标不存在且路径以路径分隔符结尾时返回 `ErrInvalidPath`，不会先创建父目录再失败。Unix 下读取与非原子写都以 `O_NONBLOCK` 打开（原子写只创建临时文件），即使路径在 `Stat` 与 `Open` 之间被替换为 FIFO 也不会阻塞，打开后还会复核；非 Unix 平台仍存在极小的替换窗口。
 - 所有返回的 `error` 都可用 `errors.Is` 检查底层原因（如 `fs.ErrNotExist`、`fs.ErrPermission`、`context.Canceled`、`context.DeadlineExceeded`）；文件不存在时错误链保留原始 `*fs.PathError`。
 - 业务错误哨兵：`ErrEmptyFile`、`ErrEmptyData`、`ErrFileTooLarge`、`ErrInvalidPath`、`ErrInvalidReceiver`、`ErrNonRegularFile`、`ErrMultipleDocuments`、`ErrYAMLExpansionTooLarge`、`ErrUnsupportedIndent`，可用 `errors.Is` 分类。公共错误文本为英文；跨语言调用建议以哨兵分类，不要匹配文案。
 - 本包不提供严格模式（strict/DisallowUnknownFields）：JSON 与 YAML 都忽略目标结构中不存在的字段；需要严格校验时请自行实现或直接使用底层库。
+- JSON 数字解码到 `interface{}` 时使用 `float64`，整数超过 2^53 会丢失精度；需要精确整数时请使用 `encoding/json` 的 `UseNumber`、`json.Number` 或具体类型字段，本包不改变该行为。
+- UTF-8 BOM 是底层库行为：JSON 会解码失败；YAML 不会报错，而是把 BOM 当作第一个键名的一部分（如 `\ufeffkey`），导致按 `key` 访问失败。本包不做 BOM 剥离。
 - 嵌套深度没有包级上限：`encoding/json` 与 goccy 各自带有深度保护（分别约 10000 层与 goccy `ErrExceededMaxDepth`），超限时返回错误而不是栈溢出；恶意超深输入仍会消耗与深度成正比的内存与 CPU。
 - 单文档切分基于 goccy 词法器的文档头标记；跨行双引号标量中恰好位于第 0 列的 `---` 会被当作文档分隔符而解析失败。这是 goccy 的既有限制（直接使用 goccy 也无法解析该输入），需要支持时请改写输入。
 - `Read/Write*WithTimeout(path, ..., timeout, opts...)` 的 `timeout<=0` 与 `WithTimeout(0)` 一致，表示不设置额外超时；`timeout>0` 时超时选项最后追加，优先于 `opts` 里的 `WithTimeout`。读取在反序列化完成后、非原子写入在截断后关闭前、原子写入在 rename 前会再次检查 context。超过 deadline 的调用会尽量返回超时，但检查点之后（rename/sync/close 期间）到期仍可能成功。

@@ -459,8 +459,9 @@ func dotDotCrossesSymlink(path string) bool {
 // options.FileMode。覆盖已有文件时 setuid/setgid/sticky 不会保留：rename 生成
 // 的是新 inode，内容已完全替换，让特权位静默延续到新内容上没有合理语义
 // （fileutils 的 CopyFile 同样只保留普通权限位）。rename 成功后同步父目录；
-// 文件系统不支持目录 fsync（EINVAL）时视为成功，其余错误返回，避免把已提交
-// 的 rename 误报为失败（Windows 上目录同步为 no-op）。
+// 文件系统不支持目录 fsync（EINVAL）时视为成功，其余同步错误仍返回，但此时
+// rename 已提交、目标内容已是新数据，因此返回实际写入字节数而不是 0
+// （Windows 上目录同步为 no-op）。
 func writeFileAtomic(ctx context.Context, target string, data []byte, options SerializerOptions) (int64, error) {
 	if err := checkContext(ctx); err != nil {
 		return 0, err
@@ -519,7 +520,9 @@ func writeFileAtomic(ctx context.Context, target string, data []byte, options Se
 	committed = true
 
 	if err := syncDir(dir); err != nil {
-		return 0, fmt.Errorf("sync directory after rename, dir=%s: %w", dir, err)
+		// rename 已提交，目标内容已是新数据；错误只表示目录项尚未确认落盘。
+		// 返回 len(data) 让调用方知道文件可能已经更新，避免把部分成功当失败。
+		return int64(len(data)), fmt.Errorf("sync directory after rename, dir=%s: %w", dir, err)
 	}
 
 	return int64(len(data)), nil

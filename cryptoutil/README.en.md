@@ -10,9 +10,10 @@ derivation, message authentication, asymmetric keys/signatures, and secure helpe
   construction, atomic replace, `0600` on POSIX).
 - Password hashing: Argon2id, scrypt, and bcrypt, in PHC format with
   constant-time comparison.
-- Key derivation: HKDF-SHA256 and `KeyManager` (scrypt / Argon2id).
+- Key derivation: HKDF (SHA-2 family only; MD5/SHA-1 are rejected) and
+  `KeyManager` (scrypt / Argon2id).
 - Message authentication: HMAC-SHA256/512, SHA-256/512.
-- Asymmetric: RSA (2048-16384 bits; OAEP/PSS/PKCS#1 v1.5), ECDSA P-256/384/521, and Ed25519
+- Asymmetric: RSA (2048-16384 bits, enforced for both generation and validation; OAEP/PSS/PKCS#1 v1.5), ECDSA P-256/384/521, and Ed25519
   key generation, encryption, signatures, and PEM/DER encoding.
 - Random material, key generation, PEM/DER parsing, and best-effort wiping
   (`ZeroBytes`).
@@ -160,8 +161,11 @@ The byte-level format, layout, and known-answer vectors are defined in
   `VerifyECDSA` have no hash selector and accept any non-empty digest per
   FIPS 186-4 truncation. Non-nil `RSASignatureOptions` must pin `Scheme` to
   exactly `"PSS"` or `"PKCS1v15"` for both signing and verification; nil opts
-  selects PSS on both paths (automatic salt length), so PKCS#1 v1.5 verification
-  must be requested explicitly.
+  selects PSS on both paths. Signing uses a salt length equal to the hash
+  length (`DefaultRSASaltLength`) while verification auto-detects the salt
+  length. A caller-supplied `rsa.PSSOptions.Hash` must be zero or match the
+  declared hash, otherwise `ErrInvalidParameter` is returned. PKCS#1 v1.5
+  verification must be requested explicitly.
 - Hash-string encoding: use `HashHex`/`HashBase64` explicitly; `HashStringAuto`
   returns PHC/bcrypt strings for password hashers and base64 otherwise. The
   password hashers' `HashString`/`VerifyString` handle PHC/bcrypt strings;

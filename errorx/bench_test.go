@@ -19,14 +19,6 @@ func BenchmarkNew_ServerCode(b *testing.B) {
 	}
 }
 
-func BenchmarkFromDBError(b *testing.B) {
-	cause := errors.New("record not found")
-	b.ReportAllocs()
-	for b.Loop() {
-		_ = testRegistry.FromDBError(cause)
-	}
-}
-
 func BenchmarkIsCode(b *testing.B) {
 	err := testRegistry.New(CodeInvalidParam, "")
 	b.ReportAllocs()

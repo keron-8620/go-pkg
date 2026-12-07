@@ -3,7 +3,6 @@ package errorx
 import (
 	"fmt"
 	"log/slog"
-	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -28,18 +27,10 @@ type Options struct {
 	DisableAutoLog bool
 
 	// DisableStackCapture 关闭构造错误时的自动抓栈：New/Errorf/Wrap/Wrapf/
-	// FromDBError 以及 (*Error).WithCause 不再为服务端、依赖或映射为 5xx 的
-	// 错误码捕获调用栈。显式的 NewWithStack/ErrorfWithStack 与 (*Error).WithStack
-	// 不受影响。
+	// 以及 (*Error).WithCause 不再为服务端、依赖或映射为 5xx 的错误码捕获
+	// 调用栈。显式的 NewWithStack/ErrorfWithStack 与 (*Error).WithStack 不受影响。
 	// 默认 false（开启）；对吞吐敏感且已有链路追踪的调用方可关闭以省掉抓栈开销。
 	DisableStackCapture bool
-
-	// DBErrorMappers 为 FromDBError 追加自定义数据库错误映射。
-	// 按顺序执行，第一个返回非零码且 ok=true 的 mapper 生效；都未命中时回退
-	// database/sql、GORM 文案与驱动特征的映射。mapper 在 BizCoder/ErrorCoder
-	// 与内置规则之前执行，可用于适配新方言/新版本。包级的 IsRecordNotFound
-	// 等判断函数不读取 Registry，仍只使用内置规则。
-	DBErrorMappers []DBErrorMapper
 }
 
 // Registry 是 errorx 的可注入运行时配置：错误码文案、HTTP 状态映射、
@@ -68,9 +59,6 @@ type Registry struct {
 	statuses map[BizCode]int
 	messages map[BizCode]string
 
-	// dbErrorMappers 在创建后只读，无需加锁。
-	dbErrorMappers []DBErrorMapper
-
 	logger       atomic.Pointer[slog.Logger]
 	autoLog      atomic.Bool
 	disableStack atomic.Bool
@@ -87,12 +75,11 @@ func (*noCopy) Unlock() {}
 var _ sync.Locker = (*noCopy)(nil)
 
 // NewRegistry 基于 opts 创建独立 Registry。
-// opts 中的 map/slice 会被复制，调用方后续修改不会影响 Registry。
+// opts 中的 map 会被复制，调用方后续修改不会影响 Registry。
 func NewRegistry(opts Options) *Registry {
 	r := &Registry{
-		statuses:       make(map[BizCode]int, len(opts.HTTPStatuses)),
-		messages:       make(map[BizCode]string, len(opts.Messages)),
-		dbErrorMappers: slices.Clone(opts.DBErrorMappers),
+		statuses: make(map[BizCode]int, len(opts.HTTPStatuses)),
+		messages: make(map[BizCode]string, len(opts.Messages)),
 	}
 	r.logger.Store(opts.Logger)
 	r.autoLog.Store(!opts.DisableAutoLog)
@@ -363,4 +350,42 @@ func (r *Registry) Wrap(cause error, code BizCode, message string) *Error {
 // Wrapf 是 Wrap 的格式化文案版本。
 func (r *Registry) Wrapf(cause error, code BizCode, format string, args ...any) *Error {
 	return r.wrap(cause, code, fmt.Sprintf(format, args...))
+}
+
+// WrapAt 与 Wrap 语义相同，但 skip 指定抓栈时需要额外跳过的调用帧数：
+// skip 为 0 时栈顶是 WrapAt 的调用方，skip 为 1 时跳过其上一帧。
+// 该参数供 db 等上层封装在包裹底层错误时保持“栈顶为业务调用方”的语义。
+func (r *Registry) WrapAt(cause error, code BizCode, message string, skip int) *Error {
+	if cause == nil {
+		return nil
+	}
+	err := r.newError(code, message, 1+skip)
+	err.data.cause = cause
+	return err
+}
+
+// Reclassify 返回 e 的深克隆，并把错误码改为 code，按当前 Registry 重新解析
+// 文案与 HTTP 状态，同时清空旧的 PublicMsg（旧公开文案已不再匹配新错误码）。
+// 若克隆没有调用栈且新错误码需要栈，会补充调用栈；已有栈保持不变。
+// e 为 nil 时返回 nil。需要跳过额外调用帧时使用 ReclassifyAt。
+func (r *Registry) Reclassify(e *Error, code BizCode) *Error {
+	return r.ReclassifyAt(e, code, 1)
+}
+
+// ReclassifyAt 与 Reclassify 相同，但 skip 指定补栈时需要额外跳过的调用帧数：
+// skip 为 0 时栈顶是 ReclassifyAt 的调用方，skip 为 1 时跳过其上一帧。
+func (r *Registry) ReclassifyAt(e *Error, code BizCode, skip int) *Error {
+	if e == nil {
+		return nil
+	}
+	cloned := Clone(e)
+	d := cloned.mutable()
+	d.code = code
+	d.msg = r.defaultMessage(code, "")
+	d.status = r.HTTPStatus(code)
+	d.publicMsg = ""
+	if len(d.stack) == 0 && r.shouldCaptureStack(code) {
+		d.stack = captureStack(skip + 1)
+	}
+	return cloned
 }

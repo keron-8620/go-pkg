@@ -51,7 +51,8 @@ var (
 	// ErrUnsafeDestination 表示解压目标本身是符号链接等不安全路径。
 	ErrUnsafeDestination = errors.New("archive: unsafe destination")
 
-	// ErrDestinationConflict 表示解压目标中已存在与归档条目类型冲突的文件。
+	// ErrDestinationConflict 表示解压目标中已存在与归档条目类型冲突的文件，
+	// 或提交期间目标被另一个进程的并发解压替换（此时备份会保留）。
 	ErrDestinationConflict = errors.New("archive: destination conflict")
 
 	// ErrUnsupportedFormat 表示 NewArchiver 收到未知格式。
@@ -64,10 +65,12 @@ var (
 	// 既作为普通文件又作为目录的祖先出现。
 	ErrInconsistentArchive = errors.New("archive: inconsistent entry structure")
 
-	// ErrTrailingData 表示 tar.gz 在 tar 结束标记之后仍有超过允许量的数据。
+	// ErrTrailingData 表示 tar.gz 在 tar 结束标记之后出现非零字节，或填充
+	// 超过 1 MiB 允许量；zip 中 EOCD 之后的多余数据也用它表示。
 	ErrTrailingData = errors.New("archive: unexpected trailing data")
 
-	// ErrMissingHardlinkTarget 表示硬链接的目标最终没有被解压出来。
+	// ErrMissingHardlinkTarget 表示硬链接的目标最终没有被解压出来，或者
+	// 硬链接形成环（自链或环形链）。
 	ErrMissingHardlinkTarget = errors.New("archive: hardlink target was not extracted")
 
 	// ErrBackupLeftover 表示新归档已经提交成功，但旧归档的备份副本未能删除。

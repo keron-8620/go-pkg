@@ -1,8 +1,8 @@
 # errorx
 
-`errorx` 是一个结构化业务错误处理包，提供错误码分段、错误包裹与堆栈记录、数据库错误映射、Web 统一响应与 panic 兜底能力。
+`errorx` 是一个结构化业务错误处理包，提供错误码分段、错误包裹与堆栈记录、Web 统一响应与 panic 兜底能力。
 
-运行时零重依赖：包本身不 `import` `net/http` 与 `gorm.io/gorm`（HTTP 状态码使用本地常量；GORM 仅存在于独立契约测试模块 [internal/gormcontract](./internal/gormcontract) 中），因此 CLI 等场景不会被迫把 Web 框架与 ORM 编译进二进制。
+运行时零重依赖：包本身不 `import` `net/http`（HTTP 状态码使用本地常量），运行时只依赖标准库，因此 CLI 等场景不会被迫把 Web 框架或数据库驱动编译进二进制。数据库错误映射已拆分到独立模块 [`db`](../db/README.md)，errorx 主包不再包含任何数据库相关实现。
 
 ```go
 import "github.com/keron-8620/go-pkg/errorx"
@@ -20,7 +20,6 @@ reg := errorx.NewRegistry(errorx.Options{}) // 应用启动时创建，按需注
 - **错误包裹**：`Wrap`/`Wrapf` 保留底层 cause，支持 `errors.Is`/`errors.As`/`errors.Join` 语义。
 - **按需堆栈**：服务端错误与外部依赖错误自动记录调用栈，客户端错误零额外开销；栈顶帧指向业务调用方，不包含包内部帧。
 - **可读输出**：`*Error` 的 `Error()`、`%v`、`%+v`、`%#v`、`%q` 以及 `slog.LogValuer` 友好；`Error` 值也实现安全的 `String()`，`%v` 不会反射泄漏内部字段，`%#v` 只显示内部指针。文本动词支持宽度/精度；**`*Error`** 的整数动词（`%d`/`%x` 等）直接输出业务错误码，便于日志按码检索（`Error` 值只实现 `String()`，整数动词仍按结构体打印）。
-- **数据库错误映射**：识别 GORM 内置错误文案（如 `ErrRecordNotFound`）、`database/sql` 标准错误、唯一键/外键/检查约束冲突及常见驱动的原生错误文本。
 - **Web 集成**：`(*Registry).RespondWithError` 输出统一响应体，支持公开/内部文案分离（`WithPublicMessage`），5xx 自动记录日志；`Recover`/`RecoverWithFilter` 将 panic 转换为 500 响应。
 
 ## 错误码分段
@@ -63,14 +62,14 @@ reg := errorx.NewRegistry(errorx.Options{}) // 应用启动时创建，按需注
 | 41004 | `CodeCheckConstraintViolated` | 检查约束冲突 | 409 |
 
 - `CodeRateLimitExceeded`（= `CodeTooManyRequests`）与 `CodeRecordNotFound`（= `CodeResourceNotFound`）为兼容保留的 **Deprecated 别名**，新代码请使用规范名。注意这两个别名的数值已统一到规范码（`10429` / `10404`，旧值分别为 `10430` / `41001`）；错误码值属于对外协议，升级前请确认消费方。
-- GORM 使用方式错误（如缺少 where 条件、主键未设置、无效字段等，`21009`–`21018`）属于服务端编程错误，按 `2xxxx`（500 + 抓栈）处理，不应伪装成 `4xxxx` 客户端错误。
+- 数据访问层使用方式错误（如缺少 where 条件、主键未设置、无效字段等，`21009`–`21018`）属于服务端编程错误，按 `2xxxx`（500 + 抓栈）处理，不应伪装成 `4xxxx` 客户端错误。业务层可通过 `db.MapError` 将数据库错误映射到这些码。
 - 原先占用 `41005`–`41014` 的这 10 个错误码已迁移到 `21009`–`21018`；若已依赖旧数值，请同步更新。
 - 完整的错误码清单见 [code.go](code.go) 与 [message.go](message.go)。
 
 ## 快速开始
 
 ```go
-// 创建 Registry（可注入文案、状态映射、DB mapper、logger、autoLog 与抓栈策略）
+// 创建 Registry（可注入文案、状态映射、logger、autoLog 与抓栈策略）
 reg := errorx.NewRegistry(errorx.Options{})
 
 // 构造错误
@@ -125,14 +124,13 @@ reg.Errorf(code, "...")    // *Error
 | `4xxxx` 业务规则错误 | ❌ | 业务分支，通常无需堆栈 |
 | 其他映射为 `5xx` 的未知码 | ✅ | 例如自定义 `59999`，按服务端错误处理 |
 
-- 栈顶帧为**业务调用方**（`Registry.Wrap`、`Registry.FromDBError` 等包内方法不会出现在栈中）。
-- 堆栈保存在 `*Error` 自身（仅存 PC 列表，`Stack()` 时才解析为文本）；`Wrap`/`Wrapf`/`WithCause`/`FromDBError` 仅在目标错误码需要堆栈且当前没有栈时记录调用栈，避免覆盖更早的现场。
-- `FromDBError` 遇到错误链中已有的 `*Error` 时保留其原始堆栈，不会补栈；只有新建错误才按错误码抓栈。`CodeOK` 归一为 `CodeSystemError` 的误用分支例外，会按需补栈。
+- 栈顶帧为**业务调用方**（`Registry.Wrap`、`Registry.WrapAt` 等包内方法不会出现在栈中）。
+- 堆栈保存在 `*Error` 自身（仅存 PC 列表，`Stack()` 时才解析为文本）；`Wrap`/`Wrapf`/`WithCause` 仅在目标错误码需要堆栈且当前没有栈时记录调用栈，避免覆盖更早的现场。
 - `1xxxx` 中默认抓栈的例外有两个：`CodeDeadlineExceeded`（`10103`）通常来自服务端处理或下游超时；`CodeNoContext`（`10101`）语义是内部漏传 context，按 500 处理。两者都需要定位调用点。
 - 未落入 `1xxxx`–`4xxxx` 的未知错误码按 `HTTPStatus()` 兜底：映射为 `5xx` 时同样自动抓栈（如 `BizCode(59999)`），避免“状态 500 却没有调用栈”。
 - cause 原样保留，不修改底层错误，`errors.Is`/`errors.As` 可正常穿透。
 - 可显式记录：`reg.NewWithStack`、`reg.ErrorfWithStack`、`(*Error).WithStack`。
-- 全局关闭自动抓栈：`errorx.NewRegistry(errorx.Options{DisableStackCapture: true})`。关闭后服务端错误、依赖错误、未知 5xx、`FromDBError` 新建错误以及 `WithCause` 的补栈都不再抓栈；`NewWithStack`/`ErrorfWithStack`/`WithStack` 仍然强制抓栈，适合高频服务端错误路径或已在入口统一采集堆栈的场景。
+- 全局关闭自动抓栈：`errorx.NewRegistry(errorx.Options{DisableStackCapture: true})`。关闭后服务端错误、依赖错误、未知 5xx 以及 `WithCause` 的补栈都不再抓栈；`NewWithStack`/`ErrorfWithStack`/`WithStack` 仍然强制抓栈，适合高频服务端错误路径或已在入口统一采集堆栈的场景。
 - 查看内置堆栈：`err.Stack()`（纯栈帧文本），或 `fmt.Sprintf("%+v", err)`。
 - 对 `*Error` 取错误码做日志字段：`fmt.Sprintf("%d", bizErr)` 等价于 `int(bizErr.Code())`；`Error` 值没有整数动词，会按结构体打印。
 
@@ -175,7 +173,7 @@ defer reg.RecoverWithFilter(c, func(v any) bool {
 
 - `ResponseContext.AbortWithStatusJSON` 的 `jsonObj` 是公开结构体 `errorx.ErrorResponse`（字段 `code`/`msg`/`data`），可直接交给框架序列化（Gin 等可直接传入），也可按该类型断言读取字段；不要断言为 `map[string]any`。`jsonObj` 的 `data` 字段对非敏感错误携带 `Details()`，其余情况为 `null`。
 - 非 `*Error` 的错误统一按 `CodeSystemError`（500）返回；不会在包内抓取只会指向 `http.go` 的调用栈，原始错误仍作为 cause 记录。`context.Canceled` 与 `context.DeadlineExceeded` 例外：分别映射为 `CodeCanceled`（499）和 `CodeDeadlineExceeded`（504），避免把客户端取消或超时误报成系统繁忙。
-- 响应体 `msg` 的取值顺序：`PublicMsg()` > 敏感错误固定安全文案（`系统繁忙，请稍后重试`）> 非敏感错误的 `Msg()`。敏感错误包括 2xxxx、3xxxx、未知码、以及最终映射为 5xx 的错误；即使把 `CodeDBError` 自定义映射成 400，也不会把 SQL/下游地址/ORM 细节写回客户端。敏感错误的响应 `data` 恒为 `null`；但 `Details()`/`Metadata()` 访问器不做敏感判断，仍返回内部明细，完整信息应仅用于日志/排障，请勿在其中放入敏感数据。
+- 响应体 `msg` 的取值顺序：`PublicMsg()` > 敏感错误固定安全文案（`系统繁忙，请稍后重试`）> 非敏感错误的 `Msg()`。敏感错误包括 2xxxx、3xxxx、未知码、以及最终映射为 5xx 的错误；即使把 `CodeDBError` 自定义映射成 400，也不会把 SQL/下游地址/数据库细节写回客户端。敏感错误的响应 `data` 恒为 `null`；但 `Details()`/`Metadata()` 访问器不做敏感判断，仍返回内部明细，完整信息应仅用于日志/排障，请勿在其中放入敏感数据。
 - 直接 `json.Marshal(err)` 或 `c.JSON(status, err)` 也会走 `Error.MarshalJSON`，与 `RespondWithError` 使用同一套脱敏规则（`msg` 采用公开文案，且不输出 `metadata`、`cause` 与调用栈）；推荐仍然使用 `RespondWithError`，避免自己计算 HTTP 状态码。敏感错误即使被自定义为 4xx，`msg`/`data` 仍会被抑制；非敏感错误的明细会原样返回给客户端，请勿放入敏感数据。`MarshalJSON` 定义在值接收者上，`*Error` 与 `Error` 值都会脱敏；`json.Marshal((*Error)(nil))` 输出 `null`，但直接调用 nil 指针的 `.MarshalJSON()` 会 panic。
 - 误用 `CodeOK` 调用 `RespondWithError` 或直接 `json.Marshal(err)` 时按 `CodeSystemError`（500）处理，不会返回 200/code=0（`MarshalJSON` 为保证序列化无副作用，不额外记录日志）。
 - `(*Error).UnmarshalJSON` 在 nil 接收者上返回明确错误（不 panic，也不再静默成功）；只恢复正数码值：`{"code":0}`、负数或缺失 `code` 会返回错误且不改动接收者；`msg`/`data` 不会从响应体恢复，读取完整响应请使用独立 DTO。解码得到的错误只含 `code`，`HTTPStatus()` 会按内置映射重新计算（自定义映射与显式状态不会随响应体传输），因此不要直接交给 `RespondWithError` 写回，除非确实希望按内置映射重新渲染；解码错误带内部标记，上述误用会记录一条 Warn 提示（状态按内置映射重算）。
@@ -217,52 +215,17 @@ reg.ResetHTTPStatuses() // 恢复内置映射
 
 ## 数据库错误映射
 
-```go
-err := reg.FromDBError(dbErr)          // 使用规范码默认文案
-err = reg.FromDBError(dbErr, "用户不存在") // 覆盖文案
-
-if errorx.IsRecordNotFound(err) { ... }
-if errorx.IsDuplicatedKey(err) { ... }
-if errorx.IsForeignKeyViolated(err) { ... }
-if errorx.IsCheckConstraintViolated(err) { ... }
-
-// 需要感知本 Registry 的 Options.DBErrorMappers 时，传原始 DB 错误：
-if reg.IsDBErrorCode(dbErr, errorx.CodeDuplicatedKey) { ... }
-```
-
-`FromDBError` 的行为：
-
-1. `err == nil` 返回 `nil`。
-2. 错误链中已有 `*Error` 时返回链中第一个（最外层）`*Error`；非 errorx 包装层的文本不会保留。传入非空 msg 时返回覆盖 `Msg()` 的副本（`Clone`），并清空旧 `PublicMsg()`，避免覆盖后的内部文案继续作为公开文案返回。已有 `*Error` 保留其原始堆栈（即使没有堆栈也不补栈）；若 `*Error` 的码为 `CodeOK`，按误用归一为 `CodeSystemError` 并补栈。
-3. 依次执行 `Options.DBErrorMappers` 中的自定义 mapper；某个 mapper 返回 `(非零码, true)` 时立即采用，不再走后续内置规则。mapper 适合数据库驱动/方言的强特征识别（如 Oracle `ORA-00001`）。
-4. 识别实现 `BizCode() BizCode` / `ErrorCode() int` 接口的自定义错误。
-5. 识别 `database/sql` 标准错误：`sql.ErrNoRows`、`sql.ErrTxDone`、`sql.ErrConnDone`。
-6. 递归遍历错误链（单链 `Unwrap() error` 与 `errors.Join` 的 `Unwrap() []error`），按 GORM 内置错误的官方文案**精确**映射错误码（如 `"record not found"`、`"duplicated key not allowed"`），不做子串匹配。包运行时不依赖 gorm；真实 GORM 错误对象的文案契约由独立模块 [internal/gormcontract](./internal/gormcontract) 的测试钉住，GORM 升级导致文案变化时测试会失败提醒同步。
-7. 按常见驱动的原生错误文本识别唯一键、外键、检查约束冲突（MySQL/PostgreSQL/SQLite）；其他方言（Oracle、SQL Server 等）请通过 `Options.DBErrorMappers` 接入。
-8. 无法识别时兜底为 `CodeDBError`（数据服务异常）。
+数据库错误映射不在 errorx 主包中实现。请使用独立模块 [`github.com/keron-8620/go-pkg/db`](../db/README.md)：
 
 ```go
-reg := errorx.NewRegistry(errorx.Options{
-	DBErrorMappers: []errorx.DBErrorMapper{
-		func(err error) (errorx.BizCode, bool) {
-			if isOracleUniqueViolation(err) { // 自定义方言强特征
-				return errorx.CodeDuplicatedKey, true
-			}
-			return 0, false
-		},
-	},
-})
+import "github.com/keron-8620/go-pkg/db"
+
+if err := db.MapError(rawErr); db.IsRecordNotFound(err) {
+    // ...
+}
 ```
 
-> `DBErrorMappers` 只在 `FromDBError` 与 `(*Registry).IsDBErrorCode` 中生效；包级 `IsRecordNotFound`/`IsDuplicatedKey` 等辅助函数仍只使用内置规则。`IsDBErrorCode` 对已含 `*Error` 的错误只比较最外层 `Code()`，不会执行 mapper；需要 mapper 语义时请传原始 DB 错误。跨多个 Registry 复用时请保持 mapper 无状态（mapper 在构造 Registry 时被复制，之后修改切片不影响已创建的 Registry）。
-
-> `msg` 为可选覆盖文案，仅使用第一个参数 `msg[0]`；为空串或未传入时使用映射错误码的默认文案，多余参数会被忽略。
->
-> 第 2 点意味着：若 `*Error` 已被外层 `fmt.Errorf("repo layer: %w", err)` 包装，外层上下文文本不会保留；需要保留请自行 `Wrap` 或通过 msg 参数覆盖。
->
-> 文本匹配是 Data 层一级防护之外的二级兜底；若 Data 层有独立的错误映射实现，新增数据库方言或错误特征时请保持两处规则同步。
->
-> 为避免误伤普通业务错误：GORM 文案只做逐层精确匹配；驱动规则只保留错误号、SQLSTATE、`unique constraint failed` 等强特征，不再匹配泛化的 `record not found`、`duplicate entry`、`unique constraint`。`config record not found in yaml`、`duplicate entry in cache`、`invalid field name in config` 等文本会兜底为 `CodeDBError`。`errors.Join` 产生的多条错误也会逐条检查，但 `fmt.Errorf("%v; %w", err1, err2)` 这类把 `err1` 仅写成文本的包装无法恢复其语义，只能依赖 `%w` 保留的那一条。
+`db` 只依赖 `database/sql`，不依赖 GORM 或其他 ORM。
 
 ## 文案注册表
 
@@ -286,7 +249,7 @@ reg.Message(errorx.CodeInvalidParam)
 
 1. [code.go](code.go)：常量定义 + `builtinHTTPStatus` 精确映射（如涉及特殊状态码）；新增内部编程错误时归入 `2xxxx`，不要归入 `4xxxx`。
 2. [message.go](message.go)：默认文案（若需要）。
-3. 测试：`code_test.go` 的映射表与消息表断言；若涉及 GORM 内建文案，还需同步 `db_test.go` 的本地 sentinel 表，并确认 `internal/gormcontract` 的契约测试通过。
+3. 测试：`code_test.go` 的映射表与消息表断言；数据库错误映射规则由 `db` 模块的测试覆盖。
 
 > 别名（如 `CodeRecordNotFound`）不可在 `switch` 或注册表中与规范码重复出现，否则会导致编译失败。
 
@@ -295,11 +258,9 @@ reg.Message(errorx.CodeInvalidParam)
 ```bash
 go test -race -cover ./...
 go test -run '^$' -bench . -benchmem ./...
-# GORM 文案契约（独立模块，仅在需要兼容 GORM 时运行）
-(cd internal/gormcontract && go test ./...)
 ```
 
-`errorx` 模块本身不依赖 gorm；`internal/gormcontract` 是独立 module（带 `replace ../..`），GORM 只出现在它的 `go.mod` 中，不会进入使用者的构建依赖图。
+`errorx` 模块本身不依赖任何数据库驱动或 ORM。
 
 ## 许可证
 

@@ -202,7 +202,7 @@ func (h *BcryptHasher) preparePassword(data []byte) ([]byte, error) {
 // NewBcryptHasherWithLegacyTruncation truncates at the limit instead.
 func (h *BcryptHasher) Hash(data []byte) ([]byte, error) {
 	if h == nil {
-		return nil, errors.New("nil BcryptHasher")
+		return nil, sentinelf(ErrInvalidParameter, "nil BcryptHasher")
 	}
 	data, err := h.preparePassword(data)
 	if err != nil {
@@ -230,7 +230,7 @@ func (h *BcryptHasher) Hash(data []byte) ([]byte, error) {
 // to keep verifying legacy hashes.
 func (h *BcryptHasher) Verify(data, hash []byte) (bool, error) {
 	if h == nil {
-		return false, errors.New("nil BcryptHasher")
+		return false, sentinelf(ErrInvalidParameter, "nil BcryptHasher")
 	}
 	data, err := h.preparePassword(data)
 	if err != nil {
@@ -364,7 +364,7 @@ func validateScryptParams(saltLen, n, r, p, keyLen int) error {
 // preventing accidental over-allocation or hangs during hashing.
 func (h *ScryptHasher) validateParams() error {
 	if h == nil {
-		return errors.New("nil ScryptHasher")
+		return sentinelf(ErrInvalidParameter, "nil ScryptHasher")
 	}
 	return validateScryptParams(h.saltLen, h.n, h.r, h.p, h.keyLen)
 }
@@ -654,7 +654,7 @@ func NewArgon2idHasherWithParams(memory, time uint32, threads uint8, keyLen uint
 // hasher fail with an error instead of panicking inside argon2.IDKey.
 func (h *Argon2idHasher) validateParams() error {
 	if h == nil {
-		return errors.New("nil Argon2idHasher")
+		return sentinelf(ErrInvalidParameter, "nil Argon2idHasher")
 	}
 	if h.memory < MinArgon2Memory || h.memory > MaxArgon2Memory {
 		return sentinelf(ErrInvalidParameter, "argon2 memory %d KiB out of acceptable range [%d, %d]", h.memory, MinArgon2Memory, MaxArgon2Memory)

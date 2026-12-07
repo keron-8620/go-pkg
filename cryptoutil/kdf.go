@@ -14,11 +14,25 @@ import (
 	"golang.org/x/crypto/scrypt"
 )
 
+// validateHKDFHash rejects hash constructors whose digest size identifies a
+// deprecated or broken algorithm: MD5 (16 bytes) and SHA-1/RIPEMD-160 (20 bytes).
+// HKDF is therefore restricted to the SHA-2 family, matching ValidateSignatureHash
+// and the HMAC hashers instead of silently deriving keys with a weak hash.
+func validateHKDFHash(h hash.Hash) error {
+	switch h.Size() {
+	case 16, 20:
+		return sentinelf(ErrInvalidParameter, "HKDF hash %T has digest size %d bytes; use a SHA-2 hash such as SHA-256 or SHA-512", h, h.Size())
+	}
+	return nil
+}
+
 // HKDF derives keyLen bytes from a secret using the HMAC-based Extract-and-Expand Key
 // Derivation Function (HKDF) specified in RFC 5869.
 //
 // Parameters:
-//   - hashFunc: the HMAC hash constructor (e.g., sha256.New, sha512.New).
+//   - hashFunc: the HMAC hash constructor. The SHA-2 family is supported (e.g. sha256.New,
+//     sha512.New); MD5 and SHA-1 (digest sizes 16 and 20 bytes) are rejected with
+//     ErrInvalidParameter.
 //   - secret: input keying material (IKM).
 //   - salt: optional salt value (a non-secret random value); if nil or empty, a string of
 //     hash.Size() zeros is used according to RFC 5869 Section 2.2.
@@ -31,6 +45,9 @@ func HKDF(hashFunc func() hash.Hash, secret, salt, info []byte, keyLen int) ([]b
 	h := hashFunc()
 	if h == nil {
 		return nil, sentinelf(ErrInvalidParameter, "hash constructor returned nil")
+	}
+	if err := validateHKDFHash(h); err != nil {
+		return nil, err
 	}
 	if keyLen <= 0 {
 		return nil, sentinelf(ErrInvalidKeySize, "key length must be greater than 0, got %d", keyLen)
@@ -63,6 +80,7 @@ func HKDFSHA512(secret, salt, info []byte, keyLen int) ([]byte, error) {
 // HKDFExtract performs the extract step of HKDF (RFC 5869 Section 2.2), returning
 // a pseudorandom key (PRK) of length hash.Size().
 // If salt is nil or empty, RFC 5869 mandates using a string of hash.Size() zeros.
+// The hash constructor is subject to the same SHA-2 policy as HKDF.
 func HKDFExtract(hashFunc func() hash.Hash, secret, salt []byte) ([]byte, error) {
 	if hashFunc == nil {
 		return nil, sentinelf(ErrInvalidParameter, "hash function cannot be nil")
@@ -70,6 +88,9 @@ func HKDFExtract(hashFunc func() hash.Hash, secret, salt []byte) ([]byte, error)
 	h := hashFunc()
 	if h == nil {
 		return nil, sentinelf(ErrInvalidParameter, "hash constructor returned nil")
+	}
+	if err := validateHKDFHash(h); err != nil {
+		return nil, err
 	}
 
 	prk := hkdf.Extract(hashFunc, secret, salt)
@@ -79,6 +100,7 @@ func HKDFExtract(hashFunc func() hash.Hash, secret, salt []byte) ([]byte, error)
 // HKDFExpand performs the expand step of HKDF (RFC 5869 Section 2.3), expanding
 // a pseudorandom key (PRK) of at least hash.Size() bytes into keyLen bytes of
 // output keying material (OKM).
+// The hash constructor is subject to the same SHA-2 policy as HKDF.
 func HKDFExpand(hashFunc func() hash.Hash, prk, info []byte, keyLen int) ([]byte, error) {
 	if hashFunc == nil {
 		return nil, sentinelf(ErrInvalidParameter, "hash function cannot be nil")
@@ -86,6 +108,9 @@ func HKDFExpand(hashFunc func() hash.Hash, prk, info []byte, keyLen int) ([]byte
 	h := hashFunc()
 	if h == nil {
 		return nil, sentinelf(ErrInvalidParameter, "hash constructor returned nil")
+	}
+	if err := validateHKDFHash(h); err != nil {
+		return nil, err
 	}
 	if keyLen <= 0 {
 		return nil, sentinelf(ErrInvalidKeySize, "key length must be greater than 0, got %d", keyLen)

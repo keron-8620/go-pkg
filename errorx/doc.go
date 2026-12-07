@@ -1,11 +1,10 @@
 package errorx
 
-// Package errorx 提供统一的结构化业务错误码、错误类型、数据库错误映射与 HTTP 响应处理能力。
+// Package errorx 提供统一的结构化业务错误码、错误类型与 HTTP 响应处理能力。
 //
-// 包本身不 import net/http 与 gorm.io/gorm：HTTP 状态码使用本地常量，
-// GORM 错误通过官方文案契约匹配；真实 GORM 错误对象的兼容性由独立模块
-// internal/gormcontract 的测试保障，因此 errorx 模块自身不依赖 gorm，
-// 便于 CLI 等场景控制二进制体积。
+// 包本身不 import net/http：HTTP 状态码使用本地常量，运行时只依赖标准库，
+// 便于 CLI 等场景控制二进制体积。数据库错误映射位于独立模块
+// github.com/keron-8620/go-pkg/db。
 //
 // # Registry 与可注入配置
 //
@@ -33,7 +32,7 @@ package errorx
 //
 //	0     成功
 //	1xxxx 客户端错误（参数、认证、权限、资源不存在等，映射 HTTP 4xx）
-//	2xxxx 服务端内部错误（系统、数据库底层异常、ORM 使用方式错误等，映射 HTTP 5xx）
+//	2xxxx 服务端内部错误（系统、数据库底层异常、数据访问层使用方式错误等，映射 HTTP 5xx）
 //	3xxxx 外部依赖错误（第三方服务、缓存、消息队列、远程连接等，映射 HTTP 502/503/504）
 //	4xxxx 业务规则错误（业务前置条件、数据约束冲突等，映射 HTTP 400/404/409/412/422）
 //
@@ -78,21 +77,10 @@ package errorx
 // 堆栈以 PC 列表形式保存在 *Error 上，调用 Stack() 时才解析
 // 为文本；已有堆栈不会被后续 WithCause 覆盖。DisableStackCapture 打开时
 // WithCause 也不再补栈（(*Error).WithStack 仍可显式补栈）。
-// 栈顶帧始终是业务调用方：Registry.Wrap、Registry.FromDBError 等包内方法不会出现在栈中。
-// FromDBError 遇到错误链中已有的 *Error 时保留其原始堆栈，不会补栈
-// （CodeOK 归一为 CodeSystemError 时例外，会按需补栈）。
+// 栈顶帧始终是业务调用方：Registry.Wrap、Registry.WrapAt 等包内方法不会出现在栈中。
 // 可通过 reg.NewWithStack、(*Error).WithStack 显式记录堆栈。
 // 如需完全关闭自动抓栈，可在 Options 中设置 DisableStackCapture；显式 NewWithStack/
 // ErrorfWithStack/WithStack 仍会记录堆栈。
-//
-// # 数据库错误映射
-//
-// FromDBError 依次执行 Options.DBErrorMappers 自定义映射、识别自定义 BizCoder/ErrorCoder、
-// context 取消/超时、database/sql 标准错误、GORM 内置错误文案与常见驱动原生文本，
-// 无法识别时兜底为 CodeDBError 并保留原始 cause。包级 Is* 辅助函数只使用内置规则；
-// 需要感知 Options.DBErrorMappers 时请使用 (*Registry).IsDBErrorCode。
-// GORM 文案递归遍历错误链（含 errors.Join）并逐层精确匹配，驱动规则只保留错误号/SQLSTATE
-// 等强特征，避免误判非数据库错误。Registry 的文案/状态覆盖同样作用于 FromDBError。
 //
 // # 公开文案
 //

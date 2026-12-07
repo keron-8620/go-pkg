@@ -53,9 +53,11 @@
 // 调用方需按部分成功处理。
 //
 // 目标是已存在的目录时，CopyFile/CopyDir 按 cp 语义拼接源文件名；目标位置
-// 本身是符号链接时，CopyFile 与 Move 替换链接本身，CopyDir 返回 ErrSymlink，
-// 均不跟随链接写入。只有本次新建的目标目录才会恢复 mode、mtime 与可选属主，
-// 已存在目标目录的元数据保持不变。
+// 本身是符号链接时，CopyFile、WriteReaderToFile 与 Move 替换链接本身，
+// CopyDir 返回 ErrSymlink，均不跟随链接写入。Move 在目标链接解析后与源指向
+// 同一文件时会拒绝移动（ErrDestinationInsideSource），避免跨文件系统降级
+// 路径删除源后只留下悬空链接。只有本次新建的目标目录才会恢复 mode、mtime
+// 与可选属主，已存在目标目录的元数据保持不变。
 //
 // # 安全说明
 //

@@ -28,11 +28,31 @@ func createExclusiveFromTempOpts(
 	tempPath, dstPath string,
 	opts CopyOptions,
 ) error {
+	return createExclusiveFromTempOptsSynced(ctx, tempPath, dstPath, opts, true)
+}
+
+// createExclusiveFromTempOptsNoSyncDir 与 createExclusiveFromTempOpts 行为
+// 相同，但不在此处同步父目录；调用方会在应用元数据后自行 syncDir，使
+// 不覆盖路径与覆盖路径都遵循“应用元数据 → 同步父目录”的顺序。
+func createExclusiveFromTempOptsNoSyncDir(
+	ctx context.Context,
+	tempPath, dstPath string,
+	opts CopyOptions,
+) error {
+	return createExclusiveFromTempOptsSynced(ctx, tempPath, dstPath, opts, false)
+}
+
+func createExclusiveFromTempOptsSynced(
+	ctx context.Context,
+	tempPath, dstPath string,
+	opts CopyOptions,
+	syncParent bool,
+) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
 	if err := os.Link(tempPath, dstPath); err == nil {
-		if opts.NoSync {
+		if opts.NoSync || !syncParent {
 			return nil
 		}
 		return syncDir(filepath.Dir(dstPath))
@@ -90,7 +110,7 @@ func createExclusiveFromTempOpts(
 		_ = os.Remove(dstPath)
 		return fmt.Errorf("restore destination file mtime: %s: %w", dstPath, err)
 	}
-	if opts.NoSync {
+	if opts.NoSync || !syncParent {
 		return nil
 	}
 	return syncDir(filepath.Dir(dstPath))

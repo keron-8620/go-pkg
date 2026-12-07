@@ -1,7 +1,6 @@
 package errorx
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,21 +18,6 @@ func stackTopLine(t *testing.T, e *Error) (funcName, location string) {
 	lines := strings.Split(text, "\n")
 	require.GreaterOrEqual(t, len(lines), 2, "stack should contain function and location lines")
 	return lines[0], strings.TrimSpace(lines[1])
-}
-
-// TestFromDBError_StackTopFrameIsCaller 验证 FromDBError 捕获的栈顶帧是业务调用方，
-// 而不是 errorx 包内部的 FromDBError / wrap / newError / captureStack。
-func TestFromDBError_StackTopFrameIsCaller(t *testing.T) {
-	err := testRegistry.FromDBError(errors.New("boom"))
-	require.NotNil(t, err)
-	require.Equal(t, CodeDBError, err.Code())
-
-	funcName, location := stackTopLine(t, err)
-	assert.Contains(t, funcName, "TestFromDBError_StackTopFrameIsCaller")
-	assert.Contains(t, location, "fixes_test.go")
-	for _, internal := range []string{"errorx.(*Registry).FromDBError", "errorx.(*Registry).wrap", "errorx.(*Registry).newError", "errorx.captureStack"} {
-		assert.NotContains(t, funcName, internal)
-	}
 }
 
 // TestWrap_StackTopFrameIsCaller 验证 Wrap 同样跳过包内部帧。
@@ -178,36 +162,6 @@ func TestIsCode_CustomIsFallback(t *testing.T) {
 	assert.Zero(t, allocs, "ordinary miss path should not allocate")
 }
 
-// TestFromDBError_GenericWordsExactMatch 验证泛化词只在整串相等或 ": 关键词" 后缀时命中，
-// 避免把普通业务错误误判为 GORM 内置数据库错误。
-func TestFromDBError_GenericWordsExactMatch(t *testing.T) {
-	unrelated := []string{
-		"driver already registered",
-		"not implemented by upstream",
-		"invalid field name in config",
-		"invalid db handle",
-		"invalid transaction state",
-	}
-	for _, msg := range unrelated {
-		mapped := testRegistry.FromDBError(errors.New(msg))
-		assert.Equal(t, CodeDBError, mapped.Code(), "msg %q should not be treated as a GORM sentinel", msg)
-	}
-
-	matched := map[string]BizCode{
-		"invalid field":           CodeInvalidField,
-		"repo: not implemented":   CodeNotImplemented,
-		"db: invalid transaction": CodeInvalidTransaction,
-		"schema: invalid db":      CodeInvalidDB,
-		"store: registered":       CodeRegistered,
-	}
-	for msg, want := range matched {
-		assert.Equal(t, want, testRegistry.FromDBError(errors.New(msg)).Code(), "msg %q", msg)
-	}
-
-	assert.False(t, IsRecordNotFound(errors.New("driver already registered")))
-	assert.True(t, IsDuplicatedKey(errors.New("repo: duplicated key not allowed")))
-}
-
 // TestError_NilIntegerVerb 验证 nil *Error 的整数动词输出与标准库一致的错误标记。
 func TestError_NilIntegerVerb(t *testing.T) {
 	var e *Error
@@ -259,12 +213,6 @@ func TestCodes_WrappedPlain(t *testing.T) {
 func TestHTTPStatus_UnknownCode(t *testing.T) {
 	assert.Equal(t, httpStatusInternalServerError, testRegistry.HTTPStatus(BizCode(1)))
 	assert.Equal(t, httpStatusBadGateway, testRegistry.HTTPStatus(BizCode(39999)))
-}
-
-// TestFromDBError_SQLSentinels 验证 sql.ErrTxDone / sql.ErrConnDone 的映射。
-func TestFromDBError_SQLSentinels(t *testing.T) {
-	assert.Equal(t, CodeInvalidTransaction, testRegistry.FromDBError(sql.ErrTxDone).Code())
-	assert.Equal(t, CodeInvalidDB, testRegistry.FromDBError(sql.ErrConnDone).Code())
 }
 
 // TestCaptureStack_Empty 验证超出调用深度时返回 nil 而不是空切片。
@@ -331,15 +279,6 @@ func TestError_MsgVariadicIgnoresExtras(t *testing.T) {
 	assert.Equal(t, testRegistry.Message(CodeInvalidParam), e.Msg())
 	assert.NotEqual(t, "second", e.Msg())
 
-	// FromDBError 的覆盖文案同样只取第一个参数。
-	dbErr := testRegistry.FromDBError(errors.New("driver: bad connection"), "first", "second")
-	require.NotNil(t, dbErr)
-	assert.Equal(t, "first", dbErr.Msg())
-
-	dbErr = testRegistry.FromDBError(errors.New("driver: bad connection"), "", "second")
-	require.NotNil(t, dbErr)
-	assert.Equal(t, testRegistry.Message(dbErr.Code()), dbErr.Msg())
-	assert.NotEqual(t, "second", dbErr.Msg())
 }
 
 // TestUnknownServerCode_CapturesStack 验证未知 5xxxx 错误码按服务端错误处理并抓栈。

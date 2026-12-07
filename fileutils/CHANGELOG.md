@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### 复审修复（第五批）
+
+- `Move` 拒绝“最终目标是符号链接且解析后与源指向同一文件”的情况并返回
+  `ErrDestinationInsideSource`。此前同设备 `rename` 会替换链接（行为与
+  `CopyFile` 的自复制 no-op 不一致），跨设备降级路径则因 `copyFileOpts` 的
+  同一路径 no-op 被当作复制成功，随后删除源，只留下悬空链接并丢失副本。
+- Linux 上 `SafeRemoveAll` 读取挂载表失败时改为 fail-closed：返回包装
+  `ErrProtectedPath` 的错误并拒绝删除，而不是把“无法确认挂载点”当成“没有
+  挂载点”继续递归清理。
+- `CopyFile` 在 `fsync` 之前恢复 mtime，避免崩溃后数据已落盘而 mtime 仍是
+  临时文件时间；不覆盖与覆盖两条路径统一为“应用元数据 → 同步父目录”，
+  不再在元数据写入前同步目录项。
+- 文档补充 `WriteReaderToFile` 同样替换目标链接、Linux 与 macOS 的 `/var`
+  保护差异，以及挂载表不可读时的拒绝语义。
+
 ### 复审修复（第四批）
 
 - 同设备 `Move` 在源父目录与目标父目录不同时同步两侧目录项；源目录不可读

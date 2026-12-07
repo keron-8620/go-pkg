@@ -17,7 +17,7 @@ const maxStackDepth = 64
 //
 // 采用 runtime.Callers 而非第三方堆栈库：
 //   - 不引入额外依赖，避免传递依赖（如已归档的 github.com/pkg/errors）；
-//   - 抓栈位置可控，修复 FromDBError 等内部函数栈顶帧错误的问题。
+//   - 抓栈位置可控，便于上层封装（如 db）保持栈顶为业务调用方。
 //
 //go:noinline
 func captureStack(skip int) []uintptr {

@@ -27,7 +27,7 @@ files”，而 `go build ./...` 可能静默跳过该包。这是有意为之：
 | `CopyFile(ctx, src, dst)` / `CopyFileWithOptions(ctx, src, dst, opts)` | 复制单个文件；同目录临时文件 + `rename` 原子替换，保留源权限与 mtime；`dst` 是目录时自动拼接文件名；目标为符号链接时替换链接本身；解析后与源指向同一路径时直接 no-op。`opts.NoSync=true` 跳过 `fsync` 换吞吐（崩溃可能丢数据）；属主/xattr/setuid/硬链接/稀疏见下方 CopyOptions 表 |
 | `CopyDir(ctx, src, dst, copyContents)` / `CopyDirWithOptions(...)` | 复制目录树；源目录本身不能是符号链接，树内符号链接按链接本身复制；文件/目录同名类型冲突返回 `ErrTypeConflict`（同时满足 `ErrPathExist`）而不是嵌套；解析后与源指向同一路径时 no-op（包括 `dst` 是指向 `src` 的符号链接；此时返回成功但不复制，若需按独立目录处理请先 `EvalSymlinks`）；目录层级上限 100（含起始目录）；CopyOptions 的保留项对整棵树生效 |
 | `SyncNewFiles(ctx, src, dst, copyContents)` / `SyncNewFilesWithOptions(...)` | 只复制目标中不存在的条目，已存在则跳过（类型冲突不覆盖，计入返回的 `SyncStats.Conflicts`）；并发创建同名文件也不会覆盖；失败时删除本次新建的目标，目录层级上限 100（含起始目录）。返回 `(SyncStats, error)`，汇报新建文件/链接数 `Copied`、跳过数 `Skipped`、冲突路径 `Conflicts` 与新建目录数 `Dirs` |
-| `Move(ctx, src, dst)` / `MoveWithOptions(ctx, src, dst, opts)` | 重命名；仅在真正的跨文件系统错误（`EXDEV`）时降级为复制 + 删除源；源是符号链接且解析后指向目标路径（含目标父目录是符号链接、最终落在同一文件）时拒绝移动，避免把目标文件替换为指向自身的链接；`opts.NoSync=true` 跳过跨文件系统降级路径的 fsync；`opts.PreserveOwner` / `PreserveModeBits` / `PreserveXattrs` / `PreserveHardlinks` / `Sparse` 在跨设备降级时同样生效 |
+| `Move(ctx, src, dst)` / `MoveWithOptions(ctx, src, dst, opts)` | 重命名；仅在真正的跨文件系统错误（`EXDEV`）时降级为复制 + 删除源；源是符号链接且解析后指向目标路径（含目标父目录是符号链接、最终落在同一文件）时拒绝移动；目标符号链接解析后与源指向同一文件时同样拒绝（`ErrDestinationInsideSource`），避免跨设备降级删除源后留下悬空链接；`opts.NoSync=true` 跳过跨文件系统降级路径的 fsync；`opts.PreserveOwner` / `PreserveModeBits` / `PreserveXattrs` / `PreserveHardlinks` / `Sparse` 在跨设备降级时同样生效 |
 | `Remove(path)` | 删除文件或空目录；路径不存在返回 nil；悬空符号链接会被删除 |
 | `RemoveAll(ctx, path)` / `SafeRemoveAll(ctx, path)` / `SafeRemoveAllWithOptions(ctx, path, opts)` | 递归删除；支持上下文取消；`SafeRemoveAll` 额外拒绝系统目录、挂载点（Linux）以及包含挂载点的目录（防止递归进入挂载卷后清空内容）、当前工作目录及其父目录；`SafeRemoveAllWithOptions` 可追加 `AdditionalProtected` 保护路径（会解析符号链接），或用 `AllowSystemSubdirs` 放行受保护目录的子项（如 `/home/user/tmp`） |
 | `RemoveEmptyDir(path)` | 仅删除空目录；路径不存在返回 nil |
@@ -50,8 +50,9 @@ files”，而 `go build ./...` 可能静默跳过该包。这是有意为之：
 
 目标位于源路径内部时返回 `ErrDestinationInsideSource`，不会递归复制自身。
 
-目标位置本身是符号链接时：`CopyFile` 与 `Move` 替换链接本身，`CopyDir` 返回
-`ErrSymlink`，均不跟随链接写入链接指向的目录（与 `cp`/`mv` 的默认行为不同）。
+目标位置本身是符号链接时：`CopyFile`、`WriteReaderToFile` 与 `Move` 替换链接
+本身，`CopyDir` 返回 `ErrSymlink`，均不跟随链接写入链接指向的目录（与
+`cp`/`mv` 的默认行为不同）。
 只有本次新建的目标目录才会恢复 mode、mtime 与可选属主；已存在目标目录的
 元数据保持不变。
 
@@ -82,8 +83,9 @@ setuid/setgid/sticky 位、硬链接关系与稀疏文件默认不保留，可�
   `ErrTypeConflict`（同时满足 `ErrPathExist`）。
 - `SyncNewFiles` 复制符号链接时使用“不存在才创建”的原子语义，不会为了创建
   链接而删除并发写入的同名普通文件。
-- 目标位置是符号链接时不会跟随：`CopyFile`/`Move` 用新文件或链接替换链接
-  本身，`CopyDir` 直接返回 `ErrSymlink`，避免写入链接指向的目录。
+- 目标位置是符号链接时不会跟随：`CopyFile`/`WriteReaderToFile`/`Move` 用新
+  文件或链接替换链接本身，`CopyDir` 直接返回 `ErrSymlink`，避免写入链接指向
+  的目录。
 
 ## 性能与持久化
 
@@ -108,11 +110,13 @@ GOWORK=off go test -bench 'BenchmarkCopy(File|Dir)$' -run '^$' ./...
     拼接后的同名目标是目录时返回 `ErrTypeConflict` 与 `ErrPathExist`；
     `Mkdir`/`MkdirAll` 目标已存在但非目录、`WriteReaderToFile` 任意模式下
     目标是目录时返回 `ErrPathExist`（并说明 `destination path is a directory`）；
-  - `ErrDestinationInsideSource`（目标位于源内部）；
+  - `ErrDestinationInsideSource`（目标位于源内部，或 `Move` 的目标链接解析后
+    与源指向同一文件）；
   - `ErrIsDirectory` / `ErrNotRegular` / `ErrSymlink` / `ErrTypeConflict` /
     `ErrDirectoryNotEmpty`（见 `doc.go` 中的说明）；
   - `ErrProtectedPath`：`SafeRemoveAll` 因系统目录、父目录/自身是当前工作
-    目录、调用方 `AdditionalProtected` 或包含挂载点而拒绝删除；拒绝受保护
+    目录、调用方 `AdditionalProtected`、包含挂载点，或 Linux 上挂载表不可读
+    （fail-closed）而拒绝删除；拒绝受保护
     系统目录的子目录时，错误信息会提示可用 `AllowSystemSubdirs` 放行；
   - `ErrPartialMove`：`Move` 跨文件系统时目标已写入、但删除源失败；此时错误
     同时满足 `ErrPartialMove` 与底层原因（如 `os.ErrPermission`）。
@@ -141,8 +145,11 @@ GOWORK=off go test -bench 'BenchmarkCopy(File|Dir)$' -run '^$' ./...
   平台只能依赖内置保护列表，无法通用探测挂载点）、Unix 系统目录及其子树（`/usr`、`/etc`、`/var`、
   `/root`、`/home`、`/opt`、`/srv` 等）、macOS 系统目录与敏感子树（`/System`、
   `/Library`、`/Applications`、`/Users`、`/Volumes`、`/private/etc`、
-  `/private/var/{root,db,log,...}` 等）；`/var`、`/private` 本身只做精确保护，
-  避免误伤 `/var/folders` 临时目录。会解析父目录中的符号链接，路径本身是符号
+  `/private/var/{root,db,log,...}` 等）；macOS 上 `/var`、`/private` 本身只做精确
+  保护，避免误伤 `/var/folders` 临时目录；Linux 上 `/var` 属于整棵受保护子树，
+  `/var/tmp/x` 同样会被拒绝。Linux 上读取挂载表失败时按 fail-closed 处理：返回
+  包装 `ErrProtectedPath` 的错误并拒绝删除，而不是在无法确认挂载点时继续递归。
+  会解析父目录中的符号链接，路径本身是符号
   链接时只删除链接。所有拒绝都满足 `ErrProtectedPath`，便于调用方区分“路径受保
   护”和真正的 I/O 失败。它是防止误删的 best-effort 保护，不承诺抵御并发 symlink
   替换。macOS 上路径比较会忽略大小写，避免 `/Users` 与 `/users` 绕过检查。

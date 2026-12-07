@@ -29,6 +29,11 @@ import (
 // （按 rename 语义解析父目录符号链接，不跟随最终组件）相同，函数会拒绝
 // 移动，避免用链接覆盖并摧毁链接目标。
 //
+// 最终目标本身是符号链接且解析后与源指向同一文件时，函数同样会拒绝移动，
+// 并返回包装 ErrDestinationInsideSource 的错误。这类目标只是源的别名：
+// rename 会替换链接本身，而跨文件系统降级路径会把“目标已是源”当作复制
+// 成功并删除源，导致链接悬空、唯一副本丢失。
+//
 // 跨文件系统的目录复制会对每个文件执行 fsync；大批量移动时可用
 // MoveWithOptions + CopyOptions{NoSync: true} 跳过 fsync 以提升吞吐。
 //
@@ -62,13 +67,16 @@ func MoveWithOptions(ctx context.Context, src, dst string, opts CopyOptions) err
 
 	dst = cleanPath(dst)
 	dstInfo, dstErr := os.Lstat(dst)
+	var finalDstInfo os.FileInfo
 	if dstErr == nil {
+		finalDstInfo = dstInfo
 		if os.SameFile(srcInfo, dstInfo) {
 			return nil
 		}
 		if dstInfo.IsDir() {
 			dst = filepath.Join(dst, filepath.Base(src))
 			if joinedInfo, joinErr := os.Lstat(dst); joinErr == nil {
+				finalDstInfo = joinedInfo
 				if os.SameFile(srcInfo, joinedInfo) {
 					return nil
 				}
@@ -78,6 +86,23 @@ func MoveWithOptions(ctx context.Context, src, dst string, opts CopyOptions) err
 		}
 	} else if !errors.Is(dstErr, os.ErrNotExist) {
 		return fmt.Errorf("inspect destination path, dst=%s: %w", dst, dstErr)
+	}
+
+	// 最终目标本身是符号链接时，rename(2) 替换的是链接而不是链接指向的
+	// 文件。如果该链接解析后与 src 是同一个文件，链接只是 src 的别名：
+	// 同文件系统下 rename 会用 src 覆盖链接（数据虽未丢，但链接被替换，
+	// 行为与 CopyFile 的自复制 no-op 不一致）；跨文件系统降级路径更危险
+	// ——copyFileOpts 走 sameResolvedPath 的 no-op 一律返回成功，
+	// moveFileCrossDevice 随后删除 src，只留下悬空链接并丢失唯一副本。
+	// 因此在做任何修改之前直接拒绝，而不是事后依赖 rename 的结果。
+	if finalDstInfo != nil && finalDstInfo.Mode()&os.ModeSymlink != 0 &&
+		destinationSymlinkAliasesSource(src, dst) {
+		return fmt.Errorf(
+			"destination symlink points at the source, refusing to move, src=%s, dst=%s: %w",
+			src,
+			dst,
+			ErrDestinationInsideSource,
+		)
 	}
 
 	if srcInfo.IsDir() {
@@ -140,6 +165,23 @@ func MoveWithOptions(ctx context.Context, src, dst string, opts CopyOptions) err
 		return moveSymlinkCrossDevice(ctx, src, dst, opts)
 	}
 	return moveFileCrossDevice(ctx, src, dst, opts)
+}
+
+// destinationSymlinkAliasesSource 报告 dst（已确认是符号链接）解析后是否与
+// src 指向同一个文件。使用 os.Stat 跟随两侧链接、os.SameFile 比较 inode，
+// 因此同时覆盖相对/绝对链接、硬链接和大小写不敏感文件系统上的别名。
+// 任一侧无法解析（例如悬空链接）时返回 false：此时不存在会被删除的副本，
+// 无需拒绝。
+func destinationSymlinkAliasesSource(src, dst string) bool {
+	srcResolved, err := os.Stat(src)
+	if err != nil {
+		return false
+	}
+	dstResolved, err := os.Stat(dst)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(srcResolved, dstResolved)
 }
 
 // moveDirCrossDevice 通过“复制到唯一临时目录 → 原子替换目标 → 删除源目录”

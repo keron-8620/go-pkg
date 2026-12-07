@@ -2,8 +2,8 @@ GO ?= go
 TOOLS_DIR ?= $(CURDIR)/.tools/bin
 GOLANGCI_LINT_CACHE ?= $(CURDIR)/.cache/golangci-lint
 
-# 每个含 go.mod 的目录都是独立模块（含 errorx/internal/gormcontract 这类
-# 多层嵌套模块）；用 find 递归发现，避免通配符的目录深度上限。
+# 每个含 go.mod 的目录都是独立模块；用 find 递归发现，避免通配符的
+# 目录深度上限（也为将来可能出现的嵌套模块保留兼容）。
 MODULE_DIRS := $(sort $(patsubst %/go.mod,%,$(shell find . -name go.mod -not -path './.git/*' -not -path './.cache/*' -not -path './.tools/*')))
 
 .PHONY: tools lint vuln test check

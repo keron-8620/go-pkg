@@ -1,6 +1,6 @@
 # Releasing the modules
 
-This repository contains five independently versioned Go modules. Each module
+This repository contains six independently versioned Go modules. Each module
 gets its own tag, because Go requires tags of the form `<module>/vX.Y.Z` when a
 module lives in a subdirectory of a repository.
 
@@ -8,7 +8,8 @@ module lives in a subdirectory of a repository.
 | --- | --- | --- |
 | `archive` | `archive/` | none |
 | `cryptoutil` | `cryptoutil/` | `cryptoutil/v0.1.2` |
-| `errorx` | `errorx/` | `errorx/v0.3.0` |
+| `db` | `db/` | none |
+| `errorx` | `errorx/` | `errorx/v0.3.0` (next: `v0.4.0`) |
 | `fileutils` | `fileutils/` | none |
 | `serializer` | `serializer/` | none |
 
@@ -28,28 +29,42 @@ module lives in a subdirectory of a repository.
    produced this checklist found stale `Result`/`MkdirAll` examples).
 5. The commit is on `master` and pushed to the remote used for module
    resolution (currently `origin`, `git@gitee.com:keion8620/go-pkg.git`).
+6. Cross-module requirements point at **published** tags. `db/go.mod` currently
+   requires `errorx v0.4.0` and carries a development-only
+   `replace github.com/keron-8620/go-pkg/errorx => ../errorx`. Tag and publish
+   `errorx/v0.4.0` first, then remove that `replace` and re-run `go mod tidy`
+   before tagging `db/v0.1.0`; a `replace` is not visible to downstream
+   consumers, so `go get github.com/keron-8620/go-pkg/db@v0.1.0` would fail
+   while it remains.
 
 ## Tag and publish
 
-Tags are created from the **repository root**, then pushed:
+Tags are created from the **repository root**, then pushed. `errorx` must be
+tagged before `db` because `db` requires the new `errorx` version:
 
 ```bash
+git tag errorx/v0.4.0
 git tag archive/v0.1.0
 git tag fileutils/v0.1.0
 git tag serializer/v0.1.0
 git tag cryptoutil/v0.2.0
-git push origin archive/v0.1.0 fileutils/v0.1.0 serializer/v0.1.0 cryptoutil/v0.2.0
+git push origin errorx/v0.4.0 archive/v0.1.0 fileutils/v0.1.0 serializer/v0.1.0 cryptoutil/v0.2.0
+
+# After errorx/v0.4.0 is published and the development replace has been
+# removed from db/go.mod:
+git tag db/v0.1.0
+git push origin db/v0.1.0
 ```
 
-`errorx` already has `errorx/v0.3.0` locally; push it with the others if it has
-not been published yet.
+`errorx` already has `errorx/v0.3.0` locally; the next release is `v0.4.0`
+because the current request/response API and error mapping moved to `db`.
 
 ## Verify
 
 Wait for the Go module proxy to observe the tags (usually seconds), then:
 
 ```bash
-for m in archive cryptoutil errorx fileutils serializer; do
+for m in archive cryptoutil db errorx fileutils serializer; do
   go list -m github.com/keron-8620/go-pkg/$m@latest
 done
 ```

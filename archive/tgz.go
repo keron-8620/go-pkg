@@ -155,12 +155,20 @@ func readTarGzArchive(f *os.File, _ int64, o ArchiveOptions, consume func(archiv
 		}
 	}
 	// 读尽第一个 member 以触发 CRC32/长度校验（tar 的 EOF 标记早于成员
-	// 尾部）。解压量设上限，避免“tar 提前结束 + 大量填充”在同一个 member
-	// 内制造解压炸弹。
-	if _, err := io.CopyN(io.Discard, gz, maxTarTrailer+1); err == nil {
+	// 尾部）。tar 结束标记之后只允许零字节填充，且总量设上限，避免“tar
+	// 提前结束 + 大量填充”在同一个 member 内制造解压炸弹；任何非零字节
+	// 都视为第二个数据流，直接拒绝。
+	trailer, readErr := io.ReadAll(io.LimitReader(gz, maxTarTrailer+1))
+	if readErr != nil {
+		return fmt.Errorf("archive: verify gzip stream: %w", readErr)
+	}
+	if len(trailer) > maxTarTrailer {
 		return fmt.Errorf("%w: more than %d bytes after the tar end marker", ErrTrailingData, maxTarTrailer)
-	} else if !errors.Is(err, io.EOF) {
-		return fmt.Errorf("archive: verify gzip stream: %w", err)
+	}
+	for i, b := range trailer {
+		if b != 0 {
+			return fmt.Errorf("%w: non-zero byte at offset %d after the tar end marker", ErrTrailingData, i)
+		}
 	}
 	return nil
 }

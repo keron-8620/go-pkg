@@ -151,6 +151,12 @@ func copyFileOpts(ctx context.Context, src, dst string, overwrite bool, opts Cop
 			return err
 		}
 	}
+	// 先恢复 mtime 再 fsync：否则崩溃时可能数据已落盘而 mtime 仍是
+	// 1970/零值。Chtimes 通过路径作用于打开中的临时文件，与关闭后执行等价。
+	if err := os.Chtimes(tempPath, time.Now(), srcInfo.ModTime()); err != nil {
+		_ = tempFile.Close()
+		return fmt.Errorf("set file times, temp=%s: %w", tempPath, err)
+	}
 	if !opts.NoSync {
 		if err := tempFile.Sync(); err != nil {
 			_ = tempFile.Close()
@@ -160,16 +166,14 @@ func copyFileOpts(ctx context.Context, src, dst string, overwrite bool, opts Cop
 	if err := tempFile.Close(); err != nil {
 		return fmt.Errorf("close temporary destination file: %w", err)
 	}
-	if err := os.Chtimes(tempPath, time.Now(), srcInfo.ModTime()); err != nil {
-		return fmt.Errorf("set file times, temp=%s: %w", tempPath, err)
-	}
+	// 两条路径统一为“落盘 → 应用元数据 → 同步父目录”。no-overwrite 路径
+	// 先创建目标，元数据只能在其后应用，因此把父目录同步从辅助函数中
+	// 拆出，避免元数据落在一个已经同步过的目录项上。
 	if !overwrite {
-		if err := createExclusiveFromTempOpts(ctx, tempPath, dst, opts); err != nil {
+		if err := createExclusiveFromTempOptsNoSyncDir(ctx, tempPath, dst, opts); err != nil {
 			return err
 		}
-		return applyFileMetadata(dst, srcInfo, opts)
-	}
-	if err := replaceFile(tempPath, dst); err != nil {
+	} else if err := replaceFile(tempPath, dst); err != nil {
 		return err
 	}
 	if err := applyFileMetadata(dst, srcInfo, opts); err != nil {
