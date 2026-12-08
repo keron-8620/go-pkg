@@ -1,6 +1,6 @@
 # go-pkg
 
-A general-purpose Go library, organized as a multi-module repository with several independently importable modules, including `archive`, `cryptoutil`, `db`, `errorx`, `fileutils` and `serializer`.
+A general-purpose Go library, organized as a multi-module repository with several independently importable modules, including `archive`, `cryptoutil`, `db`, `errorx`, `fileutils`, `remote` and `serializer`.
 
 ## Modules
 
@@ -11,6 +11,7 @@ A general-purpose Go library, organized as a multi-module repository with severa
 | `db` | `github.com/keron-8620/go-pkg/db` | Database helpers on top of `database/sql`: connection pool creation, timeout/slow-query/logging wrapper and database error mapping; see [db/README.md](db/README.md) |
 | `errorx` | `github.com/keron-8620/go-pkg/errorx` | Structured business error codes and error handling: code ranges and HTTP status mapping, error wrapping with stack traces, web response rendering and panic recovery; see [errorx/README.md](errorx/README.md) |
 | `fileutils` | `github.com/keron-8620/go-pkg/fileutils` | File and directory utilities: copy, move, remove, mkdir, atomic writes, secure private-key I/O, path validation and recursive listing; see [fileutils/README.md](fileutils/README.md) |
+| `remote` | `github.com/keron-8620/go-pkg/remote` | SSH/WinRM transport: credential resolution, host-key verification, single-command execution and WinRM client construction; see [remote/README.md](remote/README.md) |
 | `serializer` | `github.com/keron-8620/go-pkg/serializer` | JSON/YAML serialization and file I/O: functional options, atomic writes, size limits, cooperative cancellation, symlink and permission handling; see [serializer/README.md](serializer/README.md) |
 
 ## Repository layout
@@ -21,6 +22,7 @@ go-pkg/
 ├── cryptoutil/         # cryptography and security module
 ├── errorx/             # business error codes and error handling module
 ├── fileutils/          # file and directory utilities module
+├── remote/             # SSH/WinRM transport module
 ├── serializer/         # JSON/YAML serialization and file I/O module
 ├── LICENSE             # Apache License 2.0
 ├── README.md
@@ -29,12 +31,12 @@ go-pkg/
 
 ## Requirements
 
-- Go `1.24.0` or newer: `errorx` and `serializer` declare `go 1.24.0` (`errorx` benchmarks use `testing.B.Loop`, `serializer` uses 1.24 features such as `testing.B.Loop`); `cryptoutil` declares `go 1.26.0` (due to x/crypto); `archive` and `fileutils` declare `go 1.27.0`, and `db` declares `go 1.27.4`.
+- Go `1.24.0` or newer: `errorx` and `serializer` declare `go 1.24.0` (`errorx` benchmarks use `testing.B.Loop`, `serializer` uses 1.24 features such as `testing.B.Loop`); `cryptoutil` declares `go 1.26.0` (due to x/crypto); `archive` and `fileutils` declare `go 1.27.0`, and `db` and `remote` declare `go 1.27.4`; `remote` builds on Unix and Windows, while other platforms report unsupported private-key/agent operations.
 - Static analysis tools must be built with Go 1.27: `golangci-lint` 2.15.0 and similar binaries built with older Go versions cannot load this repository (they fail with `package requires newer Go version`). Use a lint toolchain matching the Go version, or rely on `go vet`.
 
 ## Installation
 
-Every module declares its full import path `github.com/keron-8620/go-pkg/<module>`. Read [RELEASING.md](RELEASING.md) first: `archive`, `db`, `fileutils` and `serializer` have no tags yet, and the `errorx`/`cryptoutil` tags have not been pushed to the remote, so `go get ...@latest` cannot resolve these modules today. Until the first release, use a `replace` directive pointing at a local clone (or a `go.work` workspace).
+Every module declares its full import path `github.com/keron-8620/go-pkg/<module>`. Read [RELEASING.md](RELEASING.md) first: `archive`, `db`, `fileutils`, `remote` and `serializer` have no tags yet, and the `errorx`/`cryptoutil` tags have not been pushed to the remote, so `go get ...@latest` cannot resolve these modules today. Until the first release, use a `replace` directive pointing at a local clone (or a `go.work` workspace).
 
 When working inside this repository you can build each module directly; to share code across modules, add them to a `go.work` workspace:
 

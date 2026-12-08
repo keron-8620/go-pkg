@@ -7,4 +7,5 @@ use (
     ./serializer
     ./archive
     ./db
+    ./remote
 )
