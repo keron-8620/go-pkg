@@ -37,7 +37,7 @@ go-pkg/
 
 ## 安装与引用
 
-模块已声明完整导入路径 `github.com/keron-8620/go-pkg/<module>`。发布前请先阅读 [RELEASING.md](RELEASING.md)：`archive`、`db`、`fileutils`、`remote`、`serializer` 尚未推送 tag，`errorx`/`cryptoutil` 的 tag 也尚未同步到远端，因此 `go get ...@latest` 目前取不到这些模块。首次发布前，请在 `go.mod` 中用 `replace` 指向本仓库的本地 clone（或把各模块加入 `go.work`）。
+模块已声明完整导入路径 `github.com/keron-8620/go-pkg/<module>`。发布状态见 [RELEASING.md](RELEASING.md)：`cryptoutil v0.1.0`、`errorx v0.4.0`、`fileutils v0.1.0` 已推送 tag，可通过 `go get` 引用；`archive`、`db`、`remote`、`serializer` 尚未发布，`cryptoutil` 的 `v0.1.1`/`v0.1.2` tag 也尚未同步到远端。尚未发布的模块请先在 `go.mod` 中用 `replace` 指向本仓库的本地 clone（或把各模块加入 `go.work`）。
 
 在仓库内开发时，可直接进入各模块目录构建；如需跨模块引用，可将各模块加入 `go.work` 工作区：
 

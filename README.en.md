@@ -36,7 +36,7 @@ go-pkg/
 
 ## Installation
 
-Every module declares its full import path `github.com/keron-8620/go-pkg/<module>`. Read [RELEASING.md](RELEASING.md) first: `archive`, `db`, `fileutils`, `remote` and `serializer` have no tags yet, and the `errorx`/`cryptoutil` tags have not been pushed to the remote, so `go get ...@latest` cannot resolve these modules today. Until the first release, use a `replace` directive pointing at a local clone (or a `go.work` workspace).
+Every module declares its full import path `github.com/keron-8620/go-pkg/<module>`. See [RELEASING.md](RELEASING.md) for release status: `cryptoutil v0.1.0`, `errorx v0.4.0` and `fileutils v0.1.0` are tagged and available via `go get`; `archive`, `db`, `remote` and `serializer` are not released yet, and the `cryptoutil` `v0.1.1`/`v0.1.2` tags have not been pushed to the remote. Modules that are not released yet require a `replace` directive pointing at a local clone (or a `go.work` workspace).
 
 When working inside this repository you can build each module directly; to share code across modules, add them to a `go.work` workspace:
 

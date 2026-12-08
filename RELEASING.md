@@ -9,8 +9,8 @@ module lives in a subdirectory of a repository.
 | `archive` | `archive/` | none |
 | `cryptoutil` | `cryptoutil/` | `cryptoutil/v0.1.2` |
 | `db` | `db/` | none |
-| `errorx` | `errorx/` | `errorx/v0.3.0` (next: `v0.4.0`) |
-| `fileutils` | `fileutils/` | none |
+| `errorx` | `errorx/` | `errorx/v0.4.0` (next: `v0.5.0`) |
+| `fileutils` | `fileutils/` | `fileutils/v0.1.0` (next: `v0.2.0`) |
 | `remote` | `remote/` | none |
 | `serializer` | `serializer/` | none |
 
