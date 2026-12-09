@@ -63,6 +63,18 @@ func TestDBOpKindValid(t *testing.T) {
 	assert.False(t, DBOpKind(99).Valid())
 }
 
+func TestRunDBOpRejectsInvalidKind(t *testing.T) {
+	t.Parallel()
+
+	called := false
+	err := RunDBOp(context.Background(), nil, nil, nil, DBOpKind(99), "invalid", func(context.Context) error {
+		called = true
+		return nil
+	})
+	require.ErrorContains(t, err, "invalid operation kind 99")
+	assert.False(t, called)
+}
+
 func TestRunDBOpSuccess(t *testing.T) {
 	t.Parallel()
 

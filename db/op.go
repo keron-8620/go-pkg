@@ -105,6 +105,7 @@ func (k DBOpKind) Label() string {
 // eliminating duplicated boilerplate across repository methods. op is the operation name (e.g. "find user model");
 // error logs and wrapped messages use the form "<op>: database operation failed"; operation arguments (conditions/fields, etc.)
 // can be passed via attrs and are emitted in slow query alerts, failure, and not-found logs to ease production troubleshooting.
+// Invalid kind values are rejected with an error instead of silently using the read configuration.
 func RunDBOp(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -115,6 +116,9 @@ func RunDBOp(
 	fn func(context.Context) error,
 	attrs ...slog.Attr,
 ) error {
+	if !kind.Valid() {
+		return fmt.Errorf("db: invalid operation kind %d", kind)
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

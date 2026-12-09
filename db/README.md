@@ -50,7 +50,8 @@ if db.IsRecordNotFound(err) {
 - 慢查询阈值只影响日志级别，不影响控制流；
 - 失败时先调用 `MapError`，再按操作名包装日志与错误；
 - 记录不存在使用 debug 日志，不输出 error 日志；
-- 列表参数校验失败（包装 `ErrInvalidListOption`）使用 WARN 日志，不按 ERROR 计入故障指标。
+- 列表参数校验失败（包装 `ErrInvalidListOption`）使用 WARN 日志，不按 ERROR 计入故障指标；
+- `kind` 必须是 `OpRead`/`OpWrite`/`OpList`，其他值会被直接拒绝并返回错误，不会静默按 read 处理。
 
 ## 分页、过滤与排序
 
