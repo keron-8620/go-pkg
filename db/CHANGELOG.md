@@ -34,6 +34,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (with
   enforcing bounds, field allowlists, operator/type compatibility, the
   `MaxFilterCount` (100) cap, the `MaxOrderTerms` (8) cap and the
   `MaxFilterInValues` (500) cap for `in`/`not in`.
+- `ValidateFilterValue` rejects a filter whose `Field` does not match the
+  declared `ListFilterField.Name`, catching direct-helper misuse.
 - Numeric filter validation accepts integral `float64`/`float32`/`json.Number`
   values (JSON decoding produces `float64` by default, or `json.Number` with
   `UseNumber`), rejects fractional/NaN/Inf values, and enforces int64/uint64

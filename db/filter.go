@@ -205,6 +205,9 @@ func ValidateFilterValue(filter ListFilter, field ListFilterField) error {
 	if err := validateDeclaredType(field); err != nil {
 		return err
 	}
+	if filter.Field != "" && filter.Field != field.Name {
+		return fmt.Errorf("%w: filter field %q does not match declared field %q", ErrInvalidListOption, filter.Field, field.Name)
+	}
 	if err := validateFilterOpForType(field, filter.Op); err != nil {
 		return err
 	}

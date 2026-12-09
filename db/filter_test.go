@@ -313,6 +313,14 @@ func TestValidateFilterValueTypes(t *testing.T) {
 	}
 }
 
+func TestValidateFilterValueRejectsFieldMismatch(t *testing.T) {
+	t.Parallel()
+
+	err := ValidateFilterValue(ListFilter{Field: "other", Op: ListFilterEquals, Value: 1}, ListFilterField{Name: "id", Type: ListFilterInt, Ops: IntFilterOps()})
+	require.ErrorContains(t, err, `filter field "other" does not match declared field "id"`)
+	assert.ErrorIs(t, err, ErrInvalidListOption)
+}
+
 func TestValidateFilterValueOpTypeMatrix(t *testing.T) {
 	t.Parallel()
 
