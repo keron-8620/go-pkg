@@ -53,7 +53,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (with
 
 ### Notes
 
-- This module has not been tagged yet. Its `go.mod` currently requires
-  `errorx v0.4.0`; the tag exists locally but must be pushed to the remote and
-  confirmed fetchable through the Go proxy. Then remove the development-only
-  `replace .../errorx => ../errorx` directive before publishing `db/v0.1.0`.
+- `errorx/v0.4.0` is tagged and fetchable through the Go proxy, and the
+  development-only `replace .../errorx => ../errorx` directive has been
+  removed. Only the `db/v0.1.0` tag remains to be created and pushed.

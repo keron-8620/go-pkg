@@ -21,5 +21,3 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-// 发布前：先把 errorx/v0.4.0 tag 推到远端并确认 proxy 可获取，再删除本行。
-replace github.com/keron-8620/go-pkg/errorx => ../errorx
