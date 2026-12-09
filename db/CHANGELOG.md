@@ -17,7 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (with
 - `RunDBOp` / `OpRead` / `OpWrite` / `OpList`: unified per-operation timeouts,
   latency measurement, slow-query warnings and `slog` error logging. Client list
   validation failures (`ErrInvalidListOption`) are logged at WARN instead of
-  ERROR, and `DBOpKind.Valid` exposes the declared operation kinds.
+  ERROR, `DBOpKind.Valid` exposes the declared operation kinds, and unknown
+  kinds are rejected instead of silently using the read configuration.
 - `DBErrorMapper`, `Registry` and `DBRegistry`: database-driver/ORM error to
   `errorx` business-code mapping. The mapping order is: existing `*errorx.Error`,
   custom mapper, `BizCoder`/`ErrorCoder`, `context.Canceled`/
