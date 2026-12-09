@@ -37,6 +37,35 @@ func TestFromDBError_StackTopFrameIsCaller(t *testing.T) {
 	}
 }
 
+// TestMapError_StackTopFrameIsCaller 验证 MapError 不会把 db 内部的
+// mapViaRegistry / fromDBError 帧暴露为栈顶。
+func TestMapError_StackTopFrameIsCaller(t *testing.T) {
+	mapped := MapError(errors.New("boom"))
+	require.NotNil(t, mapped)
+	e, ok := errorx.FromError(mapped)
+	require.True(t, ok)
+
+	funcName, location := stackTopLine(t, e)
+	assert.Contains(t, funcName, "TestMapError_StackTopFrameIsCaller")
+	assert.Contains(t, location, "db_behavior_test.go")
+	for _, internal := range []string{"db.MapError", "db.mapViaRegistry", "db.(*Registry).fromDBError", "errorx.(*Registry).WrapAt"} {
+		assert.NotContains(t, funcName, internal)
+	}
+}
+
+// TestMapError_CodeOKStackTopFrameIsCaller 验证 CodeOK 归一化分支同样保留调用方栈顶。
+func TestMapError_CodeOKStackTopFrameIsCaller(t *testing.T) {
+	mapped := MapError(testRegistry.New(errorx.CodeOK, ""))
+	require.NotNil(t, mapped)
+	e, ok := errorx.FromError(mapped)
+	require.True(t, ok)
+	require.Equal(t, errorx.CodeSystemError, e.Code())
+
+	funcName, location := stackTopLine(t, e)
+	assert.Contains(t, funcName, "TestMapError_CodeOKStackTopFrameIsCaller")
+	assert.Contains(t, location, "db_behavior_test.go")
+}
+
 // TestFromDBError_NormalizesCodeOK 验证误用 CodeOK 时归一为 500 并补栈。
 func TestFromDBError_NormalizesCodeOK(t *testing.T) {
 	got := testRegistry.FromDBError(testRegistry.New(errorx.CodeOK, "ok"))

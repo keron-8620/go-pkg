@@ -512,7 +512,7 @@ jobs:
           GOWORK=off go test -count=1 -covermode=atomic -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -1
           total="$(go tool cover -func=coverage.out | awk '/^total:/ {sub("%","",$3); print $3}')"
-          awk -v t="$total" 'BEGIN { if (t+0 < 40) { print "coverage below 40%: " t "%"; exit 1 } }'
+          awk -v t="$total" 'BEGIN { if (t+0 < 90) { print "coverage below 90%: " t "%"; exit 1 } }'
       - name: fuzz smoke (FromDBError)
         run: GOWORK=off go test -run='^$' -fuzz=FuzzFromDBError -fuzztime=5s .
       - name: install golangci-lint

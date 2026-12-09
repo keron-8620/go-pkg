@@ -25,11 +25,19 @@ type DBSlowThreshold struct {
 // DBOpKind labels the database operation kind and determines which timeout and slow query threshold to use.
 type DBOpKind int
 
+// Database operation kinds, used to select the per-kind timeout and slow-query threshold.
+// Values outside OpRead/OpWrite/OpList are treated as OpRead by Timeout,
+// SlowThreshold and Label; use Valid to reject programmer errors explicitly.
 const (
 	OpRead DBOpKind = iota
 	OpWrite
 	OpList
 )
+
+// Valid reports whether k is one of the declared operation kinds.
+func (k DBOpKind) Valid() bool {
+	return k == OpRead || k == OpWrite || k == OpList
+}
 
 // defaultDBOpTimeout is used when the configured duration for an operation kind is unset (zero or
 // negative). context.WithTimeout with a non-positive duration expires immediately, so falling back
@@ -39,6 +47,8 @@ const defaultDBOpTimeout = 5 * time.Second
 // defaultSlowThreshold is the fallback slow-query threshold; it only controls log verbosity.
 const defaultSlowThreshold = time.Second
 
+// Timeout returns the configured timeout for the operation kind, falling back to
+// defaultDBOpTimeout when the configuration is nil or non-positive.
 func (k DBOpKind) Timeout(t *DBTimeout) time.Duration {
 	if t == nil {
 		return defaultDBOpTimeout
@@ -58,6 +68,8 @@ func (k DBOpKind) Timeout(t *DBTimeout) time.Duration {
 	return configured
 }
 
+// SlowThreshold returns the configured slow-query threshold for the operation
+// kind, falling back to defaultSlowThreshold when unset or non-positive.
 func (k DBOpKind) SlowThreshold(t *DBSlowThreshold) time.Duration {
 	if t == nil {
 		return defaultSlowThreshold
@@ -77,6 +89,7 @@ func (k DBOpKind) SlowThreshold(t *DBSlowThreshold) time.Duration {
 	return configured
 }
 
+// Label returns the operation kind as used in log attributes ("read", "write", "list").
 func (k DBOpKind) Label() string {
 	switch k {
 	case OpWrite:
@@ -145,9 +158,14 @@ func RunDBOp(
 			slog.Duration("total_duration", time.Since(startTime)),
 		)
 		logAttrs = append(logAttrs, attrs...)
+		logLevel := slog.LevelError
+		if errors.Is(err, ErrInvalidListOption) {
+			// Client input errors are expected and must not pollute error metrics.
+			logLevel = slog.LevelWarn
+		}
 		logger.LogAttrs(
 			ctx,
-			slog.LevelError,
+			logLevel,
 			op+": database operation failed",
 			logAttrs...,
 		)

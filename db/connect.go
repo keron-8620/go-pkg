@@ -8,13 +8,25 @@ import (
 	"time"
 )
 
+// Default connection-pool parameters, applied when DBConf leaves the matching
+// field at zero.
 const (
 	DefaultMaxIdleConns    = 10
 	DefaultMaxOpenConns    = 100
 	DefaultConnMaxLifetime = time.Hour
 	DefaultConnMaxIdleTime = 30 * time.Minute
+	// DefaultConnectTimeout bounds the fail-fast PingContext call when
+	// DBConf.ConnectTimeout is zero.
+	DefaultConnectTimeout = 5 * time.Second
 )
 
+// DBConf is the database connection configuration. Type is the database/sql
+// driver name (for example "mysql") and Dsn is the driver-specific data source
+// name. A zero pool setting uses the corresponding Default* value; a negative
+// setting disables the limit (database/sql semantics).
+//
+// ConnectTimeout bounds the initial PingContext. Zero uses
+// DefaultConnectTimeout (5s); a negative value leaves the timeout to ctx.
 type DBConf struct {
 	Type            string        `yaml:"type" json:"type"`
 	Dsn             string        `yaml:"dsn" json:"dsn"`
@@ -22,6 +34,7 @@ type DBConf struct {
 	MaxOpenConns    int           `yaml:"max_open_conns" json:"max_open_conns"`
 	ConnMaxLifetime time.Duration `yaml:"conn_max_lifetime" json:"conn_max_lifetime"`
 	ConnMaxIdleTime time.Duration `yaml:"conn_max_idle_time" json:"conn_max_idle_time"`
+	ConnectTimeout  time.Duration `yaml:"connect_timeout" json:"connect_timeout"`
 }
 
 func (c *DBConf) validate() error {
@@ -81,6 +94,12 @@ func NewDBContext(ctx context.Context, c *DBConf) (*sql.DB, error) {
 	db.SetMaxOpenConns(resolveInt(c.MaxOpenConns, DefaultMaxOpenConns))
 	db.SetConnMaxLifetime(resolveDuration(c.ConnMaxLifetime, DefaultConnMaxLifetime))
 	db.SetConnMaxIdleTime(resolveDuration(c.ConnMaxIdleTime, DefaultConnMaxIdleTime))
+
+	if timeout := resolveDuration(c.ConnectTimeout, DefaultConnectTimeout); timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()

@@ -12,9 +12,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (with
 - `NewDBContext` / `CloseDB`: validate `DBConf`, create the `database/sql` pool
   and fail fast with `PingContext`; pool parameters (idle/open connections,
   connection lifetime and idle time) use documented defaults when zero and no
-  limit when negative.
+  limit when negative. `DBConf.ConnectTimeout` (default 5s) bounds the startup
+  ping so a dead database cannot block on `context.Background()`.
 - `RunDBOp` / `OpRead` / `OpWrite` / `OpList`: unified per-operation timeouts,
-  latency measurement, slow-query warnings and `slog` error logging.
+  latency measurement, slow-query warnings and `slog` error logging. Client list
+  validation failures (`ErrInvalidListOption`) are logged at WARN instead of
+  ERROR, and `DBOpKind.Valid` exposes the declared operation kinds.
 - `DBErrorMapper`, `Registry` and `DBRegistry`: database-driver/ORM error to
   `errorx` business-code mapping. The mapping order is: existing `*errorx.Error`,
   custom mapper, `BizCoder`/`ErrorCoder`, `context.Canceled`/
@@ -24,12 +27,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (with
   (record not found, duplicated key, foreign key, check constraint, missing
   WHERE clause, invalid transaction, and the other ORM misuse errors migrated
   from `errorx`).
+- `ListOptions` / `ListFilter` / `ListFilterField`: shared pagination,
+  filtering and ordering input for repository list queries, with
+  `ValidateListOptions`, `ValidateListFilters` and `ValidateFilterValue`
+  enforcing bounds, field allowlists, operator/type compatibility, the
+  `MaxFilterCount` (100) cap, the `MaxOrderTerms` (8) cap and the
+  `MaxFilterInValues` (500) cap for `in`/`not in`.
+- Numeric filter validation accepts integral `float64`/`float32`/`json.Number`
+  values (JSON decoding produces `float64` by default, or `json.Number` with
+  `UseNumber`), rejects fractional/NaN/Inf values, and enforces int64/uint64
+  overflow boundaries.
+- `ValidateListOrder`: validates a comma-separated `ORDER BY` clause against the
+  same `[]ListFilterField` allowlist; only declared fields plus `asc`/`desc` are
+  accepted, so the validated string cannot contain injected SQL.
+- `ErrInvalidListOption` is mapped to `errorx.CodeInvalidParam` (HTTP 400) by a
+  built-in `Registry` mapper, so client-side list validation failures no longer
+  fall through to `CodeDBError` (HTTP 500). User mappers still run first.
+- `MapError` / `FromDBError` keep the captured stack top at the caller of the
+  exported mapping function instead of exposing `db`/`errorx` internal frames.
 - Documentation for the runtime dependency contract: standard library and
   `errorx` only; no ORM or driver is pulled in.
+- Optional integration tests (`-tags integration`) run against a real embedded
+  SQLite driver (`modernc.org/sqlite`, test-only dependency) and cover real
+  connect/query plus unique/check-constraint error mapping.
 
 ### Notes
 
 - This module has not been tagged yet. Its `go.mod` currently requires
-  `errorx v0.4.0`, which also has not been released; the development-only
-  `replace .../errorx => ../errorx` directive must be removed (and
-  `errorx/v0.4.0` tagged first) before publishing `db/v0.1.0`.
+  `errorx v0.4.0`; the tag exists locally but must be pushed to the remote and
+  confirmed fetchable through the Go proxy. Then remove the development-only
+  `replace .../errorx => ../errorx` directive before publishing `db/v0.1.0`.

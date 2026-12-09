@@ -36,11 +36,27 @@ type Registry struct {
 
 // NewRegistry 创建同时承载通用错误配置与数据库错误 mapper 的 Registry。
 // opts 与 mappers 都会被复制，调用方后续修改不会影响 Registry。
+//
+// NewRegistry 会在调用方 mapper 之后追加一个内置 mapper，把包装
+// ErrInvalidListOption 的错误（分页/过滤/排序输入校验失败）映射为
+// errorx.CodeInvalidParam（HTTP 400），避免落入 CodeDBError（HTTP 500）。
+// 调用方 mapper 先执行，因此可以覆盖该默认行为。
 func NewRegistry(opts errorx.Options, mappers ...DBErrorMapper) *Registry {
+	mappers = append([]DBErrorMapper(nil), mappers...)
+	mappers = append(mappers, mapInvalidListOption)
 	return &Registry{
 		Registry: errorx.NewRegistry(opts),
-		mappers:  append([]DBErrorMapper(nil), mappers...),
+		mappers:  mappers,
 	}
+}
+
+// mapInvalidListOption 把客户端列表参数校验错误归类为参数错误（HTTP 400）。
+// 它排在用户 mapper 之后，后者可以接管或覆盖该映射。
+func mapInvalidListOption(err error) (errorx.BizCode, bool) {
+	if errors.Is(err, ErrInvalidListOption) {
+		return errorx.CodeInvalidParam, true
+	}
+	return 0, false
 }
 
 // DBRegistry 是 db 包创建业务错误时使用的 Registry。
@@ -160,7 +176,18 @@ var (
 //
 // msg 为可选的覆盖文案：仅使用第一个参数 msg[0]；为空串或未传入时使用映射错误码
 // 的默认文案，多余参数会被忽略。
+//
+//go:noinline
 func (r *Registry) FromDBError(err error, msg ...string) *errorx.Error {
+	return r.fromDBError(err, msg, 0)
+}
+
+// fromDBError is the shared implementation behind FromDBError and MapError.
+// extraSkip accounts for intermediate frames (mapViaRegistry) so the captured
+// stack still starts at the caller of the exported mapping function.
+//
+//go:noinline
+func (r *Registry) fromDBError(err error, msg []string, extraSkip int) *errorx.Error {
 	// typed-nil（接口非 nil、底层指针为 nil）按无错误处理：否则会被映射成
 	// CodeDBError，并携带一个 Unwrap() 非 nil 的空错误作为 cause。
 	if err == nil || isNilInterface(err) {
@@ -171,7 +198,9 @@ func (r *Registry) FromDBError(err error, msg ...string) *errorx.Error {
 	if e, ok := errorx.FromError(err); ok {
 		if e.Code() == errorx.CodeOK {
 			// CodeOK 不是错误：归一为服务端错误，避免 FromDBError 返回成功码。
-			e = r.ReclassifyAt(e, errorx.CodeSystemError, 1)
+			// ReclassifyAt 会多捕获一层自身帧；MapError 路径还隔着
+			// mapViaRegistry 与 MapError 两帧，因此每个 extraSkip 补两帧。
+			e = r.ReclassifyAt(e, errorx.CodeSystemError, 1+2*extraSkip)
 		}
 		if len(msg) > 0 && msg[0] != "" {
 			return e.WithMessage(msg[0])
@@ -187,7 +216,7 @@ func (r *Registry) FromDBError(err error, msg ...string) *errorx.Error {
 	if len(msg) > 0 {
 		customMsg = msg[0]
 	}
-	return r.WrapAt(err, code, customMsg, 1)
+	return r.WrapAt(err, code, customMsg, 2+extraSkip)
 }
 
 // MapError 将数据库驱动、database/sql 与 ORM 返回的底层错误映射为 errorx
@@ -207,6 +236,8 @@ func (r *Registry) FromDBError(err error, msg ...string) *errorx.Error {
 // 未被内置规则覆盖的方言错误，可以在启动阶段替换 DBRegistry 并注入
 // NewRegistry(errorx.Options{}, mapper...)，或者先包装成实现
 // errorx.BizCoder / errorx.ErrorCoder 的错误。
+//
+//go:noinline
 func MapError(err error) error {
 	if err == nil {
 		return nil
@@ -218,19 +249,20 @@ func MapError(err error) error {
 	// 归一化为 CodeSystemError。
 	if e, ok := errorx.FromError(err); ok {
 		if e.Code() == errorx.CodeOK {
-			return mapViaRegistry(err)
+			return mapViaRegistry(err, 1)
 		}
 		return err
 	}
 
-	return mapViaRegistry(err)
+	return mapViaRegistry(err, 1)
 }
 
 // mapViaRegistry 调用 DBRegistry.FromDBError，并把 typed-nil 的 *errorx.Error
 // 归一为真正的 nil 接口。直接返回 *errorx.Error 类型的 nil 会得到一个非 nil
 // 的 error 接口，调用方因此误判为“发生了错误”。
-func mapViaRegistry(err error) error {
-	mapped := DBRegistry.FromDBError(err)
+// extraSkip 用于跳过 MapError 的中间调用帧，保证捕获栈顶仍是业务调用方。
+func mapViaRegistry(err error, extraSkip int) error {
+	mapped := DBRegistry.fromDBError(err, nil, extraSkip)
 	if mapped == nil {
 		return nil
 	}
