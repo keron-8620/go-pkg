@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (with
 
 ### Added
 
-- `NewDBContext` / `CloseDB`: validate `DBConf`, create the `database/sql` pool
+- `NewDBContext` / `CloseDB`: validate `DBConf`, create the `sqlx` pool
   and fail fast with `PingContext`; pool parameters (idle/open connections,
   connection lifetime and idle time) use documented defaults when zero and no
   limit when negative. `DBConf.ConnectTimeout` (default 5s) bounds the startup
@@ -48,11 +48,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (with
   fall through to `CodeDBError` (HTTP 500). User mappers still run first.
 - `MapError` / `FromDBError` keep the captured stack top at the caller of the
   exported mapping function instead of exposing `db`/`errorx` internal frames.
-- Documentation for the runtime dependency contract: standard library and
-  `errorx` only; no ORM or driver is pulled in.
+- Documentation for the runtime dependency contract: standard library, `errorx`
+  and `github.com/jmoiron/sqlx`; no other ORM or driver is pulled in.
 - Optional integration tests (`-tags integration`) run against a real embedded
   SQLite driver (`modernc.org/sqlite`, test-only dependency) and cover real
   connect/query plus unique/check-constraint error mapping.
+
+### Changed
+
+- **Breaking:** `NewDBContext` now returns `*sqlx.DB` instead of `*sql.DB` and
+  `CloseDB` takes `*sqlx.DB` instead of `*sql.DB`; connections are opened with
+  `sqlx.Open`. The database/sql driver name, DSN and pool semantics are
+  unchanged. `*sqlx.DB` embeds `*sql.DB` but is not assignable to it; callers
+  holding a `*sql.DB` variable or passing it to an API expecting `*sql.DB`
+  should switch to `*sqlx.DB` or pass `.DB`.
+- Added `github.com/jmoiron/sqlx v1.4.0` as a runtime dependency.
 
 ### Notes
 

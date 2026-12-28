@@ -225,7 +225,7 @@ if err := db.MapError(rawErr); db.IsRecordNotFound(err) {
 }
 ```
 
-`db` 只依赖 `database/sql`，不依赖 GORM 或其他 ORM。
+`db` 依赖 `github.com/jmoiron/sqlx`（基于 `database/sql`），不依赖 GORM 或其他 ORM。
 
 ## 文案注册表
 

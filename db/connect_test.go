@@ -177,7 +177,7 @@ func TestCloseDBNilAndIdempotent(t *testing.T) {
 	pool, err := NewDBContext(context.Background(), &DBConf{Type: driverName, Dsn: "dsn"})
 	require.NoError(t, err)
 	require.NoError(t, CloseDB(pool))
-	require.NoError(t, CloseDB(pool)) // database/sql Close is idempotent
+	require.NoError(t, CloseDB(pool)) // sqlx.DB.Close (embedded sql.DB) is idempotent
 }
 
 func TestCloseDBReturnsDriverError(t *testing.T) {

@@ -2,7 +2,7 @@
 
 `db` 是 `go-pkg` 的数据库访问辅助模块：连接池创建、统一操作包装（超时/慢查询/日志）、数据库错误映射，以及列表查询的分页/过滤/排序输入校验。
 
-模块运行时只依赖标准库与 `errorx`，**不依赖 GORM、SQLX 或其他 ORM/驱动**；驱动由调用方通过空导入选择（例如 `github.com/go-sql-driver/mysql`）。
+模块运行时依赖标准库、`errorx` 与 `github.com/jmoiron/sqlx`，**不依赖 GORM 或其他 ORM/驱动**；驱动由调用方通过空导入选择（例如 `github.com/go-sql-driver/mysql`）。
 
 要求 Go 1.27 及以上。数据库映射从 errorx 拆分的迁移说明见 [errorx/CHANGELOG.md](../errorx/CHANGELOG.md)。
 
@@ -26,7 +26,7 @@ if err != nil {
 defer func() { _ = db.CloseDB(sqlDB) }()
 ```
 
-`NewDBContext` 会校验配置、创建连接池并立即 `PingContext` 一次（fail-fast）。池参数为 0 时使用默认值；传负数表示关闭该限制（等价于 `database/sql` 的 0）。
+`NewDBContext` 会校验配置、创建连接池并立即 `PingContext` 一次（fail-fast），返回 `*sqlx.DB`（内嵌 `*sql.DB`，可直接使用 sqlx 的 `Get`/`Select`/`NamedExec` 等扩展方法；传给只接收 `*sql.DB` 的代码时使用 `.DB`）。池参数为 0 时使用默认值；传负数表示关闭该限制（等价于 `database/sql` 的 0）。
 
 `ConnectTimeout` 控制启动时 `PingContext` 的超时：0（默认）使用 5s，负数表示不额外设置超时、完全由传入的 `ctx` 控制。这样即使调用方传入 `context.Background()`，配置错误或不可达的数据库也不会无限期阻塞启动。
 

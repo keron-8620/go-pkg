@@ -2,10 +2,11 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/jmoiron/sqlx"
 )
 
 // Default connection-pool parameters, applied when DBConf leaves the matching
@@ -74,7 +75,7 @@ func resolveDuration(v, def time.Duration) time.Duration {
 }
 
 // NewDBContext 创建连接池并立即验证一次连通性（fail-fast）。
-func NewDBContext(ctx context.Context, c *DBConf) (*sql.DB, error) {
+func NewDBContext(ctx context.Context, c *DBConf) (*sqlx.DB, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -85,7 +86,7 @@ func NewDBContext(ctx context.Context, c *DBConf) (*sql.DB, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open(c.Type, c.Dsn)
+	db, err := sqlx.Open(c.Type, c.Dsn)
 	if err != nil {
 		return nil, fmt.Errorf("db: open: %w", err)
 	}
@@ -109,11 +110,12 @@ func NewDBContext(ctx context.Context, c *DBConf) (*sql.DB, error) {
 	return db, nil
 }
 
-// CloseDB closes the connection pool. It is safe to call with a nil *sql.DB
-// (no-op) and safe to call multiple times; sql.DB.Close is idempotent.
+// CloseDB closes the connection pool. It is safe to call with a nil *sqlx.DB
+// (no-op) and safe to call multiple times; sqlx.DB.Close (via the embedded
+// sql.DB) is idempotent.
 // Callers should not ignore the returned error, e.g. avoid
 // `defer CloseDB(db)`; handle it at shutdown where errors can be reported.
-func CloseDB(db *sql.DB) error {
+func CloseDB(db *sqlx.DB) error {
 	if db == nil {
 		return nil
 	}

@@ -3,6 +3,7 @@ module github.com/keron-8620/go-pkg/db
 go 1.27.4
 
 require (
+	github.com/jmoiron/sqlx v1.4.0
 	github.com/keron-8620/go-pkg/errorx v0.4.0
 	github.com/stretchr/testify v1.12.1
 	modernc.org/sqlite v1.64.0
@@ -20,4 +21,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-

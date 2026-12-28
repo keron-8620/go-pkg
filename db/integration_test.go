@@ -13,11 +13,11 @@ package db_test
 
 import (
 	"context"
-	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/keron-8620/go-pkg/db"
 	"github.com/keron-8620/go-pkg/errorx"
 	"github.com/stretchr/testify/assert"
@@ -25,7 +25,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func openSQLite(t *testing.T) *sql.DB {
+func openSQLite(t *testing.T) *sqlx.DB {
 	t.Helper()
 
 	pool, err := db.NewDBContext(context.Background(), &db.DBConf{

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `archive` | `github.com/keron-8620/go-pkg/archive` | 安全归档：zip 与 tar.gz 压缩/解压、单顶层目录校验、路径穿越与符号链接防护、原子落盘、条目数/大小/路径深度配额、包含/排除过滤器 |
 | `cryptoutil` | `github.com/keron-8620/go-pkg/cryptoutil` | 加密与安全工具：AES-GCM、XChaCha20-Poly1305、Argon2id、bcrypt、scrypt、HKDF、HMAC、SHA-256/512、RSA/ECDSA 非对称加解密与签名、密钥生成、随机密码生成、流式文件加解密 |
-| `db` | `github.com/keron-8620/go-pkg/db` | 数据库访问辅助：基于 `database/sql` 的连接池创建、超时/慢查询/日志包装、数据库错误映射（含常见驱动/ORM 文案识别）与列表分页/过滤/排序输入校验；详见 [db/README.md](db/README.md) |
+| `db` | `github.com/keron-8620/go-pkg/db` | 数据库访问辅助：基于 `sqlx`（`database/sql`）的连接池创建、超时/慢查询/日志包装、数据库错误映射（含常见驱动/ORM 文案识别）与列表分页/过滤/排序输入校验；详见 [db/README.md](db/README.md) |
 | `errorx` | `github.com/keron-8620/go-pkg/errorx` | 结构化业务错误码与错误处理：错误码分段与 HTTP 状态映射、错误包裹与堆栈记录、Web 响应输出与 panic 兜底；详见 [errorx/README.md](errorx/README.md) |
 | `fileutils` | `github.com/keron-8620/go-pkg/fileutils` | 文件与目录工具：复制、移动、删除、创建目录、原子写入、私钥安全读写、路径校验与递归列举；详见 [fileutils/README.md](fileutils/README.md) |
 | `remote` | `github.com/keron-8620/go-pkg/remote` | SSH/WinRM 传输层：凭据解析、主机密钥校验、单命令执行、WinRM 客户端构造；详见 [remote/README.md](remote/README.md) |
