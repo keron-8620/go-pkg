@@ -1,6 +1,7 @@
 package errorx_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -19,7 +20,9 @@ func (exampleResponseContext) AbortWithStatusJSON(status int, obj any) {
 		panic(err)
 	}
 	body := make(map[string]any)
-	if err := json.Unmarshal(raw, &body); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&body); err != nil {
 		panic(err)
 	}
 	fmt.Printf("%d %v %v\n", status, body["code"], body["msg"])
@@ -28,14 +31,14 @@ func (exampleResponseContext) AbortWithStatusJSON(status int, obj any) {
 func Example() {
 	err := exampleRegistry.New(errorx.CodeInvalidParam, "")
 	fmt.Printf("code=%d msg=%s\n", err.Code(), err.Msg())
-	// Output: code=10001 msg=参数校验失败
+	// Output: code=1000001 msg=参数校验失败
 }
 
 func ExampleError_WithDetails() {
 	err := exampleRegistry.New(errorx.CodeValidationFailed, "").
 		WithDetails("email invalid", "age must be positive")
 	fmt.Printf("%d %s %d\n", err.Code(), err.Msg(), len(err.Details()))
-	// Output: 10006 参数验证错误 2
+	// Output: 1000004 参数验证错误 2
 }
 
 func ExampleFromError() {
@@ -50,5 +53,5 @@ func ExampleFromError() {
 func ExampleRegistry_RespondWithError() {
 	err := exampleRegistry.New(errorx.CodeInvalidParam, "用户名不能为空")
 	exampleRegistry.RespondWithError(exampleResponseContext{}, err)
-	// Output: 400 10001 用户名不能为空
+	// Output: 400 1000001 用户名不能为空
 }

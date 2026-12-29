@@ -9,8 +9,8 @@ import (
 
 func TestBizCode_Basics(t *testing.T) {
 	code := CodeInvalidParam
-	assert.Equal(t, 10001, code.Int())
-	assert.Equal(t, "10001", code.String())
+	assert.Equal(t, 1000001, code.Int())
+	assert.Equal(t, "1000001", code.String())
 	assert.Equal(t, "参数校验失败", testRegistry.Message(code))
 
 	// 分段判断
@@ -37,10 +37,40 @@ func TestBizCode_Basics(t *testing.T) {
 	assert.True(t, CodePreconditionFailed.IsBusinessError())
 	assert.True(t, CodeDataIntegrityViolation.IsBusinessError())
 	assert.False(t, CodeInvalidParam.IsBusinessError())
+}
 
-	// CodeRecordNotFound 是 CodeResourceNotFound 的历史别名，归属客户端错误分段
-	assert.Equal(t, CodeResourceNotFound, CodeRecordNotFound)
-	assert.True(t, CodeRecordNotFound.IsClientError())
+func TestBizCode_SevenDigitRanges(t *testing.T) {
+	// X 决定类别；SSS（服务号）与 NNN（序号）不参与分类。
+	cases := []struct {
+		code        BizCode
+		client      bool
+		server      bool
+		dependency  bool
+		business    bool
+		defaultHTTP int
+	}{
+		{code: 1_000_000, client: true, defaultHTTP: httpStatusBadRequest},
+		{code: 1_001_001, client: true, defaultHTTP: httpStatusBadRequest},
+		{code: 1_999_999, client: true, defaultHTTP: httpStatusBadRequest},
+		{code: 2_000_000, server: true, defaultHTTP: httpStatusInternalServerError},
+		{code: 2_042_001, server: true, defaultHTTP: httpStatusInternalServerError},
+		{code: 2_999_999, server: true, defaultHTTP: httpStatusInternalServerError},
+		{code: 3_000_000, dependency: true, defaultHTTP: httpStatusBadGateway},
+		{code: 3_001_001, dependency: true, defaultHTTP: httpStatusBadGateway},
+		{code: 3_999_999, dependency: true, defaultHTTP: httpStatusBadGateway},
+		{code: 4_000_000, business: true, defaultHTTP: httpStatusBadRequest},
+		{code: 4_001_001, business: true, defaultHTTP: httpStatusBadRequest},
+		{code: 4_999_999, business: true, defaultHTTP: httpStatusBadRequest},
+		{code: 999_999, defaultHTTP: httpStatusInternalServerError},
+		{code: 5_000_000, defaultHTTP: httpStatusInternalServerError},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.client, tc.code.IsClientError(), "code %d", tc.code)
+		assert.Equal(t, tc.server, tc.code.IsServerError(), "code %d", tc.code)
+		assert.Equal(t, tc.dependency, tc.code.IsDependencyError(), "code %d", tc.code)
+		assert.Equal(t, tc.business, tc.code.IsBusinessError(), "code %d", tc.code)
+		assert.Equal(t, tc.defaultHTTP, testRegistry.HTTPStatus(tc.code), "code %d", tc.code)
+	}
 }
 
 func TestBizCode_ErrorConstructors(t *testing.T) {
@@ -75,7 +105,6 @@ func TestBizCode_HTTPStatusMapping(t *testing.T) {
 		{CodeForbidden, http.StatusForbidden},
 		{CodeAccountLocked, http.StatusForbidden},
 		{CodeResourceNotFound, http.StatusNotFound},
-		{CodeRecordNotFound, http.StatusNotFound},
 		{CodeMethodNotAllowed, http.StatusMethodNotAllowed},
 		{CodeResourceAlreadyExists, http.StatusConflict},
 		{CodeDuplicatedKey, http.StatusConflict},
@@ -88,7 +117,6 @@ func TestBizCode_HTTPStatusMapping(t *testing.T) {
 		{CodeRequestBodyTooLarge, http.StatusRequestEntityTooLarge},
 		{CodeUnsupportedMediaType, http.StatusUnsupportedMediaType},
 		{CodeTooManyRequests, http.StatusTooManyRequests},
-		{CodeRateLimitExceeded, http.StatusTooManyRequests},
 		{CodeRequestTimeout, http.StatusRequestTimeout},
 		{CodeCanceled, 499}, // nginx 扩展状态码：Client Closed Request
 		{CodeTimeout, http.StatusGatewayTimeout},
@@ -99,9 +127,17 @@ func TestBizCode_HTTPStatusMapping(t *testing.T) {
 		{CodeRPCError, http.StatusBadGateway},
 		{CodeNotImplemented, http.StatusNotImplemented},
 		{CodeInvalidParam, http.StatusBadRequest},
+		{CodeValidationFailed, http.StatusBadRequest},
 		{CodeSystemError, http.StatusInternalServerError},
+		{CodeNoContext, http.StatusInternalServerError},
 		{CodeBusinessError, http.StatusBadRequest},
-		{BizCode(99999), http.StatusInternalServerError}, // 未知
+		// 内置码显式映射：未登记的自定义码按 X 分类兜底（1/4 → 400、2 → 500、3 → 502）。
+		{BizCode(1_001_001), http.StatusBadRequest},
+		{BizCode(2_001_001), http.StatusInternalServerError},
+		{BizCode(3_001_001), http.StatusBadGateway},
+		{BizCode(4_001_001), http.StatusBadRequest},
+		{BizCode(999_999), http.StatusInternalServerError},   // 未知
+		{BizCode(5_000_001), http.StatusInternalServerError}, // 未知
 	}
 
 	for _, tt := range tests {
@@ -114,7 +150,7 @@ func TestBizCode_HTTPStatusMapping(t *testing.T) {
 }
 
 func TestRegisterHTTPStatus(t *testing.T) {
-	customCode := BizCode(49999)
+	customCode := BizCode(4_001_001)
 	t.Cleanup(func() { testRegistry.ResetHTTPStatuses() })
 
 	assert.Equal(t, http.StatusBadRequest, testRegistry.HTTPStatus(customCode))
@@ -140,7 +176,7 @@ func TestRegisterHTTPStatus(t *testing.T) {
 }
 
 func TestRegisterErrorMessage(t *testing.T) {
-	customCode := BizCode(48888)
+	customCode := BizCode(4_001_002)
 	t.Cleanup(func() { testRegistry.ResetErrorMessages() })
 
 	assert.Equal(t, "操作失败", testRegistry.Message(customCode))
@@ -172,8 +208,6 @@ func TestNewBizCodes_Messages(t *testing.T) {
 	assert.Equal(t, "无效的登录凭证", testRegistry.Message(CodeTokenInvalid))
 	assert.Equal(t, "身份认证失败", testRegistry.Message(CodeAuthFailed))
 	assert.Equal(t, "账号已被锁定", testRegistry.Message(CodeAccountLocked))
-	assert.Equal(t, "请求的资源不存在", testRegistry.Message(CodeRecordNotFound))
-	assert.Equal(t, "请求过于频繁，请稍后重试", testRegistry.Message(CodeRateLimitExceeded))
 	assert.Equal(t, "唯一性约束冲突", testRegistry.Message(CodeDuplicatedKey))
 	assert.Equal(t, "SSH连接失败", testRegistry.Message(CodeSSHConnectionFailed))
 }

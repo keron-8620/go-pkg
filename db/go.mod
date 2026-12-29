@@ -4,10 +4,14 @@ go 1.27.4
 
 require (
 	github.com/jmoiron/sqlx v1.4.0
-	github.com/keron-8620/go-pkg/errorx v0.4.0
+	github.com/keron-8620/go-pkg/errorx v0.5.0
 	github.com/stretchr/testify v1.12.1
 	modernc.org/sqlite v1.64.0
 )
+
+// errorx v0.5.0 尚未打 tag 发布，开发期间指向本地模块。
+// 发布 db 前先推送 errorx/v0.5.0，再移除以下 replace 并重新运行 go mod tidy。
+replace github.com/keron-8620/go-pkg/errorx => ../errorx
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

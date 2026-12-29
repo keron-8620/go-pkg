@@ -180,12 +180,17 @@ func TestRunSSHCommandSuccessAndExitStatus(t *testing.T) {
 			_, _ = ch.Write([]byte("stdout\n"))
 			_, _ = ch.Stderr().Write([]byte("stderr\n"))
 			sendExitStatus(ch, 0)
+		case strings.Contains(command, "stdin"):
+			data := make([]byte, len("payload"))
+			_, _ = io.ReadFull(ch, data)
+			_, _ = ch.Write([]byte("stdin:" + string(data) + "\n"))
+			sendExitStatus(ch, 0)
 		default:
 			_, _ = ch.Write([]byte("hello " + command + "\n"))
 			sendExitStatus(ch, 0)
 		}
 	})
-	client := dialTestSSH(t, server, CaptureHostKey(nil))
+	client := dialTestSSH(t, server, ssh.InsecureIgnoreHostKey())
 
 	t.Run("success", func(t *testing.T) {
 		var out bytes.Buffer
@@ -209,6 +214,12 @@ func TestRunSSHCommandSuccessAndExitStatus(t *testing.T) {
 		assert.Contains(t, string(out), "stdout")
 		assert.Contains(t, string(out), "stderr")
 	})
+
+	t.Run("stdin passthrough", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, RunSSHCommand(context.Background(), client, "stdin", strings.NewReader("payload"), &out, nil))
+		assert.Equal(t, "stdin:payload\n", out.String())
+	})
 }
 
 func TestRunSSHCommandTimeoutClosesSession(t *testing.T) {
@@ -216,7 +227,7 @@ func TestRunSSHCommandTimeoutClosesSession(t *testing.T) {
 		time.Sleep(500 * time.Millisecond)
 		sendExitStatus(ch, 0)
 	})
-	client := dialTestSSH(t, server, CaptureHostKey(nil))
+	client := dialTestSSH(t, server, ssh.InsecureIgnoreHostKey())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
@@ -231,7 +242,7 @@ func TestRunSSHCommandTimeoutClosesSession(t *testing.T) {
 
 func TestRunSSHCommandCancellationDuringSessionOpen(t *testing.T) {
 	server := startStalledSSHServer(t)
-	client := dialTestSSH(t, server, CaptureHostKey(nil))
+	client := dialTestSSH(t, server, ssh.InsecureIgnoreHostKey())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
@@ -270,7 +281,7 @@ func TestDialSSHContextCancellation(t *testing.T) {
 		Addr:            listener.Addr().String(),
 		User:            "tester",
 		AuthMethods:     []ssh.AuthMethod{ssh.Password("secret")},
-		HostKeyCallback: CaptureHostKey(nil),
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         5 * time.Second,
 	})
 	require.Error(t, err)
@@ -307,7 +318,7 @@ func TestProbeSSHHostKeyContextCancellation(t *testing.T) {
 
 func TestRunSSHCommandClosedClient(t *testing.T) {
 	server := startTestSSHServer(t, func(_ string, ch ssh.Channel) { sendExitStatus(ch, 0) })
-	client := dialTestSSH(t, server, CaptureHostKey(nil))
+	client := dialTestSSH(t, server, ssh.InsecureIgnoreHostKey())
 	require.NoError(t, client.Close())
 
 	err := RunSSHCommand(context.Background(), client, "whoami", nil, nil, nil)
@@ -345,6 +356,7 @@ func TestDialSSHHostKeyVerification(t *testing.T) {
 			Timeout:         2 * time.Second,
 		})
 		require.Error(t, err)
+		assert.True(t, errorx.IsCode(err, errorx.CodeSSHConnectionFailed), "unexpected error: %v", err)
 	})
 
 	t.Run("nil callback fails closed", func(t *testing.T) {
@@ -365,4 +377,125 @@ func TestProbeSSHHostKeyWithoutCredentials(t *testing.T) {
 	key, err := ProbeSSHHostKey(context.Background(), server.addr, "tester", 2*time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, server.hostKey.Marshal(), key.Marshal())
+}
+
+// startSilentTCPServer accepts connections and reads the client's banner
+// without ever sending a server banner, so the SSH handshake blocks until the
+// client deadline or cancellation fires.
+func startSilentTCPServer(t *testing.T) string {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
+		}
+	}()
+
+	return listener.Addr().String()
+}
+
+func TestDialSSHHandshakeTimeout(t *testing.T) {
+	addr := startSilentTCPServer(t)
+	started := time.Now()
+
+	_, err := DialSSH(context.Background(), SSHConfig{
+		Addr:            addr,
+		User:            "tester",
+		AuthMethods:     []ssh.AuthMethod{ssh.Password("secret")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         150 * time.Millisecond,
+	})
+	require.Error(t, err)
+	assert.True(t, errorx.IsCode(err, errorx.CodeSSHConnectionFailed), "unexpected error: %v", err)
+	assert.Less(t, time.Since(started), time.Second)
+}
+
+func TestProbeSSHHostKeyHandshakeTimeout(t *testing.T) {
+	addr := startSilentTCPServer(t)
+	started := time.Now()
+
+	_, err := ProbeSSHHostKey(context.Background(), addr, "tester", 150*time.Millisecond)
+	require.Error(t, err)
+	assert.True(t, errorx.IsCode(err, errorx.CodeSSHConnectionFailed), "unexpected error: %v", err)
+	assert.Less(t, time.Since(started), time.Second)
+}
+
+func TestProbeSSHHostKeyNoHostKey(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			_ = conn.Close()
+		}
+	}()
+
+	key, err := ProbeSSHHostKey(context.Background(), listener.Addr().String(), "tester", 2*time.Second)
+	require.Error(t, err)
+	assert.Nil(t, key)
+	assert.True(t, errorx.IsCode(err, errorx.CodeSSHConnectionFailed), "unexpected error: %v", err)
+}
+
+func TestDialSSHTrimsUser(t *testing.T) {
+	users := make(chan string, 1)
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(privateKey)
+	require.NoError(t, err)
+
+	serverCfg := &ssh.ServerConfig{
+		PasswordCallback: func(meta ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			users <- meta.User()
+			return nil, nil
+		},
+	}
+	serverCfg.AddHostKey(signer)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, channels, requests, handshakeErr := ssh.NewServerConn(conn, serverCfg)
+		if handshakeErr != nil {
+			return
+		}
+		go ssh.DiscardRequests(requests)
+		for range channels {
+		}
+	}()
+
+	client, err := DialSSH(context.Background(), SSHConfig{
+		Addr:            listener.Addr().String(),
+		User:            "  tester  ",
+		AuthMethods:     []ssh.AuthMethod{ssh.Password("secret")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         2 * time.Second,
+	})
+	require.NoError(t, err)
+	_ = client.Close()
+
+	select {
+	case got := <-users:
+		assert.Equal(t, "tester", got)
+	case <-time.After(time.Second):
+		t.Fatal("server did not observe authentication attempt")
+	}
 }

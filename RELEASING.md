@@ -30,14 +30,16 @@ module lives in a subdirectory of a repository.
    produced this checklist found stale `Result`/`MkdirAll` examples).
 5. The commit is on `master` and pushed to the remote used for module
    resolution (currently `origin`, `git@gitee.com:keion8620/go-pkg.git`).
-6. Cross-module requirements point at **published** tags. `db/go.mod` currently
-   requires `errorx v0.4.0` and carries a development-only
-   `replace github.com/keron-8620/go-pkg/errorx => ../errorx`. `remote/go.mod`
-   additionally requires `fileutils v0.1.0` and carries development-only
-   replaces for both modules. Tag and publish `errorx/v0.4.0` and
-   `fileutils/v0.1.0` first, then remove the corresponding `replace` lines and
-   re-run `go mod tidy` before tagging `db/v0.1.0` and `remote/v0.1.0`; a
-   `replace` is not visible to downstream consumers, so
+6. Cross-module requirements point at **published** tags. `errorx v0.5.0` is
+   not published yet: `db/go.mod` and `remote/go.mod` require `errorx v0.5.0`
+   and carry a development-only
+   `replace github.com/keron-8620/go-pkg/errorx => ../errorx`.
+   `fileutils v0.1.0` is published and both modules depend on it directly. Tag
+   and publish `errorx/v0.5.0` and `fileutils/v0.1.0` first, then remove the
+   `replace` lines from `db/go.mod` and `remote/go.mod`, re-run `go mod tidy`
+   in both, and tag `db/v0.1.0` and `remote/v0.1.0`; a `replace` is not
+   visible to downstream consumers, so
+   `go get github.com/keron-8620/go-pkg/db@v0.1.0` or
    `go get github.com/keron-8620/go-pkg/remote@v0.1.0` would fail while it
    remains.
 
@@ -48,22 +50,22 @@ Tags are created from the **repository root**, then pushed. `errorx` and
 new versions:
 
 ```bash
-git tag errorx/v0.4.0
+git tag errorx/v0.5.0
 git tag archive/v0.1.0
 git tag fileutils/v0.1.0
 git tag serializer/v0.1.0
 git tag cryptoutil/v0.2.0
-git push origin errorx/v0.4.0 archive/v0.1.0 fileutils/v0.1.0 serializer/v0.1.0 cryptoutil/v0.2.0
+git push origin errorx/v0.5.0 archive/v0.1.0 fileutils/v0.1.0 serializer/v0.1.0 cryptoutil/v0.2.0
 
-# After errorx/v0.4.0 and fileutils/v0.1.0 are published and the development
-# replaces have been removed from db/go.mod and remote/go.mod:
+# After errorx/v0.5.0 and fileutils/v0.1.0 are published and the development
+# replace has been removed from db/go.mod and remote/go.mod:
 git tag db/v0.1.0
 git tag remote/v0.1.0
 git push origin db/v0.1.0 remote/v0.1.0
 ```
 
-`errorx` already has `errorx/v0.3.0` locally; the next release is `v0.4.0`
-because the current request/response API and error mapping moved to `db`.
+`errorx/v0.4.0` is already tagged; the next release is `v0.5.0` with the
+7-digit error code layout and the Registry/response hardening changes.
 
 ## Verify
 

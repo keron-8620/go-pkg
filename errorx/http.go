@@ -17,6 +17,10 @@ const errAbortHandlerText = "net/http: abort Handler"
 
 // isErrAbortHandlerPanic 报告 p 是否为 net/http.ErrAbortHandler。
 func isErrAbortHandlerPanic(p any) bool {
+	if isNilInterface(p) {
+		// typed-nil error：直接调用 Error() 可能解引用空指针，不能当作 abort 信号。
+		return false
+	}
 	err, ok := p.(error)
 	return ok && err.Error() == errAbortHandlerText
 }
@@ -33,14 +37,21 @@ const publicServerErrorMessage = "系统繁忙，请稍后重试"
 
 // RespondWithError 将 err 统一转换为 {code,msg,data} 响应体并写回客户端。
 //
-// 非 *Error 的普通错误会被包装为 CodeSystemError，但不会在包内部抓取调用栈
-// （包内抓栈只会得到 http.go 的帧，对排障没有价值；原始错误仍作为 cause 记录）。
-// context.Canceled 与 context.DeadlineExceeded 会分别映射为 CodeCanceled（499）
-// 与 CodeDeadlineExceeded（504）。
+// 非 *Error 的普通错误按以下顺序映射：
+//  1. context.Canceled 与 context.DeadlineExceeded 分别映射为 CodeCanceled（499）
+//     与 CodeDeadlineExceeded（504）；
+//  2. 实现了 BizCoder（BizCode() BizCode）的错误优先于实现了 ErrorCoder
+//     （ErrorCode() int）的错误，按声明的码映射；声明 CodeOK 视为未声明，
+//     继续尝试下一种接口；
+//  3. 其余错误包装为 CodeSystemError。
+//
+// 这些兜底路径不会在包内部抓取调用栈（包内抓栈只会得到 http.go 的帧，对排障
+// 没有价值；原始错误仍作为 cause 记录）。响应上下文为 nil 或 typed-nil 时无法
+// 写回响应，会记录一条 Error 日志而不是静默丢弃错误。
 //
 // 响应体的 msg 遵循“公开/内部文案分离”：
 //   - 优先使用 (*Error).PublicMsg()（通过 WithPublicMessage 设置）；
-//   - 未设置时，敏感错误（2xxxx、3xxxx、未知码、最终映射为 5xx 的错误）使用
+//   - 未设置时，敏感错误（2xxxxxx、3xxxxxx、未知码、最终映射为 5xx 的错误）使用
 //     固定安全文案，避免把 Msg 或错误码内置文案中的 SQL、下游地址、ORM 使用
 //     细节等泄漏给客户端；即使自定义映射为 4xx 也不会泄漏；
 //   - 非敏感错误（通常是 4xx 客户端/业务错误）使用 Msg。
@@ -65,7 +76,7 @@ func (r *Registry) respondWithError(c ResponseContext, err error, logResponse bo
 	if err == nil || isNilInterface(err) {
 		return
 	}
-	if c == nil {
+	if c == nil || isNilInterface(c) {
 		// 无法写回响应时不能静默丢弃错误，至少留下日志。
 		r.logError("errorx: RespondWithError called with nil response context",
 			slog.Any("error", err),
@@ -77,6 +88,8 @@ func (r *Registry) respondWithError(c ResponseContext, err error, logResponse bo
 	if !ok {
 		if ctxErr, ctxOK := r.contextErrorNoStack(err); ctxOK {
 			rErr = ctxErr
+		} else if coderErr, coderOK := r.errorFromCoderNoStack(err); coderOK {
+			rErr = coderErr
 		} else {
 			rErr = r.systemErrorNoStack(err)
 		}
@@ -138,7 +151,7 @@ func (r *Registry) contextErrorNoStack(cause error) (*Error, bool) {
 
 // responseMessage 计算写回客户端的公开文案。
 // 是否隐藏内部 Msg 由错误码类别与映射状态共同决定（见 sensitive），
-// 不能只看最终 status：把 2xxxx/3xxxx 自定义映射为 4xx 也不能泄漏内部文案。
+// 不能只看最终 status：把 2xxxxxx/3xxxxxx 自定义映射为 4xx 也不能泄漏内部文案。
 func responseMessage(e *Error) string {
 	d := e.core()
 	if d.publicMsg != "" {
@@ -226,8 +239,8 @@ func (r *Registry) RecoverWithFilter(c ResponseContext, filter func(panicValue a
 // 因为 panic 属于服务端故障现场，即使关闭了错误响应的自动日志也不能丢失。
 func (r *Registry) handleRecoveredPanic(c ResponseContext, p any) {
 	stack := string(debug.Stack())
-	if c == nil {
-		// c 为 nil 时无法写回响应，但仍需把 panic 记录到日志，避免被静默吞掉。
+	if c == nil || isNilInterface(c) {
+		// c 为 nil/typed-nil 时无法写回响应，但仍需把 panic 记录到日志，避免被静默吞掉。
 		r.logError("errorx: recovered panic but response context is nil",
 			slog.Any("panic", p),
 			slog.String("stack", stack),

@@ -101,6 +101,9 @@ func (e *Error) PublicMsg() string {
 // 有意例外：结构体的未导出字段保持浅拷贝（避免破坏 time.Time 等标准库类型），
 // 实现 error 的值原样保留（保持 errors.Is/errors.As 身份），实现 DeepCopier
 // 的类型按其 DeepCopy 结果复制。
+// 注意：map 的 key 也会被深拷贝；若 key 为指针类型，克隆后的 map 无法再用原指针
+// 查到对应条目。需要保留 key 身份的 map 请使用实现 DeepCopier 的包装类型自行
+// 控制复制策略，或改用值/字符串作为 key。
 // 若结构体内部持有引用且需要完全隔离，请先用可导出的容器包装或实现 DeepCopier。
 //
 // 警告：默认反射深拷贝无法安全复制 sync.Mutex、sync.WaitGroup、atomic 等
@@ -216,7 +219,7 @@ func (e *Error) WithMetadata(fields map[string]any) *Error {
 
 // WithDetails 返回附加明细数据的克隆副本。明细在传入时会深拷贝，调用方后续修改
 // 原容器不会影响错误内部状态；仅非敏感错误（4xx 业务/客户端错误）会通过 HTTP 响应体的
-// data 字段返回，2xxxx/3xxxx、未知码与自定义 5xx 一律置为 null。
+// data 字段返回，2xxxxxx/3xxxxxx、未知码与自定义 5xx 一律置为 null。
 //
 // 注意：4xx 的明细会原样回给客户端，请勿放入敏感数据，并且必须保证值可被
 // encoding/json 序列化（不要放入 func/channel 等），否则 Web 框架渲染响应时
@@ -249,13 +252,14 @@ func (e *Error) WithPublicMessage(message string) *Error {
 }
 
 // WithCause 为错误补充底层 cause（返回克隆副本）。
-// 若 cause 为 nil，直接返回当前错误（不创建副本）。
+// 若 cause 为 nil 或 typed-nil（接口非 nil、底层指针为 nil），直接返回当前错误
+// （不创建副本）。
 // 若当前错误尚未捕获堆栈、创建它的 Registry 未关闭自动抓栈，且错误码需要堆栈
-// （2xxxx、3xxxx、CodeDeadlineExceeded、CodeNoContext，以及映射为 5xx 的未知码），
+// （2xxxxxx、3xxxxxx，以及映射为 5xx 的未知码），
 // 会在 WithCause 的调用方补充一次栈；已有堆栈保持不变，避免覆盖更早的现场。
 // Registry 关闭 DisableStackCapture 后 WithCause 不再补栈（需要时可用 WithStack 显式补栈）。
 func (e *Error) WithCause(cause error) *Error {
-	if e == nil || cause == nil {
+	if e == nil || cause == nil || isNilInterface(cause) {
 		return e
 	}
 	err := Clone(e)
@@ -313,7 +317,7 @@ func (e *Error) Metadata() map[string]any {
 //
 // 输出使用 errorx.NewRegistry(errorx.Options{}).New(...)，可按需追加 WithDetails/WithPublicMessage；不会暴露
 // metadata、cause 与调用栈 PC（这些内容应通过 LogValue/Format %+v 查看）。
-// 敏感错误（2xxxx、3xxxx、未知码与映射为 5xx 的错误）不会输出 Details，
+// 敏感错误（2xxxxxx、3xxxxxx、未知码与映射为 5xx 的错误）不会输出 Details，
 // 避免明细随 %#v 进入日志/字符串。
 func (e *Error) GoString() string {
 	if e == nil {
@@ -345,7 +349,7 @@ func (e *Error) GoString() string {
 
 // sensitive 判断错误是否属于“响应/格式化时必须隐藏内部文案与明细”的类别。
 // 判断依据是错误码类别与映射后的 HTTP 状态，而不是最终写回的状态：
-// 即使调用方把 2xxxx/3xxxx 错误自定义映射为 4xx，也不能因此泄漏内部信息。
+// 即使调用方把 2xxxxxx/3xxxxxx 错误自定义映射为 4xx，也不能因此泄漏内部信息。
 func (e *Error) sensitive() bool {
 	d := e.core()
 	return sensitiveCode(d.code, e.HTTPStatus())
@@ -370,7 +374,7 @@ func sensitiveCode(code BizCode, status int) bool {
 	if status >= httpStatusInternalServerError {
 		return true
 	}
-	// 未知码（不在 1xxxx–4xxxx 内）默认按内部错误处理：即使被自定义映射成 4xx，
+	// 未知码（不在 1xxxxxx–4xxxxxx 内）默认按内部错误处理：即使被自定义映射成 4xx，
 	// 也不应把 Msg/Details 当作客户端可见信息。
 	return code != CodeOK && !code.IsClientError() && !code.IsBusinessError()
 }
@@ -523,6 +527,10 @@ func FromError(err error) (*Error, bool) {
 // （如返回自身的循环链）造成的无限递归/无限循环。
 const maxErrorChainDepth = 64
 
+// maxErrorChainNodes 限制一次遍历访问的节点总数（含多分支展开），防止
+// Unwrap() []error 的分支重复展开导致指数级时间/内存开销。
+const maxErrorChainNodes = 256
+
 // IsCode 判断 err 的错误链中是否包含指定业务错误码。
 //
 // 常见路径直接沿 Unwrap() error / Unwrap() []error 链遍历并比较 Code，
@@ -533,11 +541,13 @@ const maxErrorChainDepth = 64
 // 只通过 Is 暴露语义），则回退到 errors.Is 进行语义匹配；该慢路径会有一次临时
 // 目标构造，但仅在链上确实存在自定义 Is 时触发。
 //
-// 遍历深度上限为 maxErrorChainDepth；超限的异常链会被截断并直接返回 false，
-// 避免恶意/错误的 Unwrap 实现导致调用方挂死。
+// 遍历深度上限为 maxErrorChainDepth，且总访问节点数上限为 maxErrorChainNodes
+// （防止多分支 Unwrap 呈指数级展开）；超限的异常链会被截断并直接返回 false，
+// 避免恶意/错误的 Unwrap 实现导致调用方挂死或耗尽资源。
 func IsCode(err error, code BizCode) bool {
 	original := err
-	found, hasCustomIs, truncated := walkBizCode(err, code, 0)
+	budget := maxErrorChainNodes
+	found, hasCustomIs, truncated := walkBizCode(err, code, 0, &budget)
 	if found {
 		return true
 	}
@@ -548,12 +558,13 @@ func IsCode(err error, code BizCode) bool {
 }
 
 // walkBizCode 沿错误链快速查找指定业务码，并记录链上是否存在自定义 Is 实现
-// 以及是否因超过深度上限而截断。
-func walkBizCode(err error, code BizCode, depth int) (found, hasCustomIs, truncated bool) {
+// 以及是否因超过深度或节点数上限而截断。budget 是本次遍历共享的剩余节点预算。
+func walkBizCode(err error, code BizCode, depth int, budget *int) (found, hasCustomIs, truncated bool) {
 	for err != nil {
-		if depth >= maxErrorChainDepth {
+		if depth >= maxErrorChainDepth || *budget <= 0 {
 			return false, hasCustomIs, true
 		}
+		*budget = *budget - 1
 		if e, ok := err.(*Error); ok {
 			if e == nil {
 				return false, hasCustomIs, truncated
@@ -570,7 +581,7 @@ func walkBizCode(err error, code BizCode, depth int) (found, hasCustomIs, trunca
 		}
 		if multi, ok := err.(interface{ Unwrap() []error }); ok {
 			for _, child := range multi.Unwrap() {
-				childFound, childHasIs, childTruncated := walkBizCode(child, code, depth+1)
+				childFound, childHasIs, childTruncated := walkBizCode(child, code, depth+1, budget)
 				hasCustomIs = hasCustomIs || childHasIs
 				truncated = truncated || childTruncated
 				if childFound {
@@ -593,15 +604,18 @@ func walkBizCode(err error, code BizCode, depth int) (found, hasCustomIs, trunca
 // 与 FromError 只返回最外层 *Error 不同，Codes 可完整枚举 errors.Join
 // 或嵌套包装中的全部业务错误码。
 //
-// 遍历深度上限为 maxErrorChainDepth，异常的循环链会被截断而不会挂死。
+// 遍历深度上限为 maxErrorChainDepth，总访问节点数上限为 maxErrorChainNodes；
+// 异常的循环链或多分支指数展开会被截断而不会挂死/耗尽资源。
 func Codes(err error) []BizCode {
 	var codes []BizCode
+	budget := maxErrorChainNodes
 	var walk func(error, int) bool
 	walk = func(err error, depth int) bool {
 		for err != nil {
-			if depth >= maxErrorChainDepth {
+			if depth >= maxErrorChainDepth || budget <= 0 {
 				return true
 			}
+			budget--
 			if e, ok := err.(*Error); ok {
 				if e == nil {
 					return false

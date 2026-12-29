@@ -1,6 +1,13 @@
 package remote
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"testing"
 	"time"
 
@@ -9,6 +16,46 @@ import (
 
 	"github.com/keron-8620/go-pkg/errorx"
 )
+
+func generateTestClientCertificate(t *testing.T) (certPEM, keyPEM []byte, cert *x509.Certificate) {
+	t.Helper()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "winrm-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	cert, err = x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	clientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	clientTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "winrm-test-client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	clientDER, err := x509.CreateCertificate(rand.Reader, clientTemplate, cert, &clientKey.PublicKey, caKey)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(clientKey)
+	require.NoError(t, err)
+
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientDER})
+	certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...)
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM, cert
+}
 
 func TestNewWinRMClient_Defaults(t *testing.T) {
 	client, endpoint, err := NewWinRMClient(WinRMConfig{
@@ -24,6 +71,18 @@ func TestNewWinRMClient_Defaults(t *testing.T) {
 	assert.Equal(t, DefaultWinRMHTTPPort, endpoint.Port)
 	assert.False(t, endpoint.HTTPS)
 	assert.Equal(t, DefaultWinRMTimeout, endpoint.Timeout)
+}
+
+func TestNewWinRMClient_TrimsHostWhitespace(t *testing.T) {
+	client, endpoint, err := NewWinRMClient(WinRMConfig{
+		Host:              "  127.0.0.1  ",
+		User:              "Administrator",
+		Password:          "secret",
+		AllowInsecureHTTP: true,
+	})
+	require.NoError(t, err)
+	assert.NotNil(t, client)
+	assert.Equal(t, "127.0.0.1", endpoint.Host)
 }
 
 func TestNewWinRMClient_TLSPortAndExplicitPort(t *testing.T) {
@@ -53,6 +112,15 @@ func TestNewWinRMClient_TLSPortAndExplicitPort(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 5*time.Second, endpoint.Timeout)
 	})
+
+	t.Run("insecure tls flag is applied", func(t *testing.T) {
+		_, endpoint, err := NewWinRMClient(WinRMConfig{
+			Host: "127.0.0.1", User: "u", Password: "p", UseTLS: true, Insecure: true,
+		})
+		require.NoError(t, err)
+		assert.True(t, endpoint.HTTPS)
+		assert.True(t, endpoint.Insecure)
+	})
 }
 
 func TestNewWinRMClient_Transports(t *testing.T) {
@@ -74,6 +142,15 @@ func TestNewWinRMClient_Transports(t *testing.T) {
 		assert.NotNil(t, client)
 	})
 
+	t.Run("credssp", func(t *testing.T) {
+		client, _, err := NewWinRMClient(WinRMConfig{
+			Host: "127.0.0.1", User: "u", Password: "p", Transport: "credssp",
+			AllowInsecureHTTP: true,
+		})
+		require.NoError(t, err)
+		assert.NotNil(t, client)
+	})
+
 	t.Run("ipv6 host without brackets", func(t *testing.T) {
 		_, endpoint, err := NewWinRMClient(WinRMConfig{
 			Host: "::1", User: "u", Password: "p",
@@ -83,6 +160,67 @@ func TestNewWinRMClient_Transports(t *testing.T) {
 		assert.Equal(t, "::1", endpoint.Host)
 		assert.Equal(t, "http://[::1]:5985", EndpointAddress(endpoint.Host, endpoint.Port, endpoint.HTTPS))
 	})
+
+	t.Run("fqdn with trailing dot", func(t *testing.T) {
+		client, endpoint, err := NewWinRMClient(WinRMConfig{
+			Host: "winrm.example.com.", User: "u", Password: "p", UseTLS: true,
+		})
+		require.NoError(t, err)
+		assert.NotNil(t, client)
+		assert.Equal(t, "winrm.example.com.", endpoint.Host)
+	})
+}
+
+func TestNewWinRMClient_CertAuthAllowsEmptyUser(t *testing.T) {
+	certPEM, keyPEM, _ := generateTestClientCertificate(t)
+
+	client, endpoint, err := NewWinRMClient(WinRMConfig{
+		Host:       "127.0.0.1",
+		Transport:  "cert",
+		ClientCert: certPEM,
+		ClientKey:  keyPEM,
+	})
+	require.NoError(t, err)
+	assert.NotNil(t, client)
+	assert.True(t, endpoint.HTTPS)
+	assert.Equal(t, DefaultWinRMHTTPSPort, endpoint.Port)
+}
+
+func TestNewWinRMClient_ClientCertOnTLSTransport(t *testing.T) {
+	certPEM, keyPEM, _ := generateTestClientCertificate(t)
+
+	client, endpoint, err := NewWinRMClient(WinRMConfig{
+		Host:       "127.0.0.1",
+		User:       "u",
+		Password:   "p",
+		Transport:  "basic",
+		UseTLS:     true,
+		ClientCert: certPEM,
+		ClientKey:  keyPEM,
+	})
+	require.NoError(t, err)
+	assert.NotNil(t, client)
+	require.NotNil(t, endpoint.TLSConfig)
+	assert.Len(t, endpoint.TLSConfig.Certificates, 1)
+	assert.Equal(t, certPEM, endpoint.Cert)
+	assert.Equal(t, keyPEM, endpoint.Key)
+}
+
+func TestNewWinRMClient_ClientCertRequiresTLS(t *testing.T) {
+	certPEM, keyPEM, _ := generateTestClientCertificate(t)
+
+	client, endpoint, err := NewWinRMClient(WinRMConfig{
+		Host:              "127.0.0.1",
+		User:              "u",
+		Password:          "p",
+		AllowInsecureHTTP: true,
+		ClientCert:        certPEM,
+		ClientKey:         keyPEM,
+	})
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.Nil(t, endpoint)
+	assert.True(t, errorx.IsCode(err, errorx.CodeConfigError), "unexpected error: %v", err)
 }
 
 func TestNewWinRMClient_InsecureHTTPGuard(t *testing.T) {
@@ -168,6 +306,45 @@ func TestNewWinRMClient_Errors(t *testing.T) {
 			code: errorx.CodeConfigError,
 		},
 		{
+			name: "host with query",
+			cfg:  WinRMConfig{Host: "127.0.0.1?x=1", User: "u", Password: "p", AllowInsecureHTTP: true},
+			code: errorx.CodeConfigError,
+		},
+		{
+			name: "host with fragment",
+			cfg:  WinRMConfig{Host: "127.0.0.1#frag", User: "u", Password: "p", AllowInsecureHTTP: true},
+			code: errorx.CodeConfigError,
+		},
+		{
+			name: "host with userinfo",
+			cfg:  WinRMConfig{Host: "user@127.0.0.1", User: "u", Password: "p", AllowInsecureHTTP: true},
+			code: errorx.CodeConfigError,
+		},
+		{
+			name: "host with trailing hyphen label",
+			cfg:  WinRMConfig{Host: "bad-.example.com", User: "u", Password: "p", AllowInsecureHTTP: true},
+			code: errorx.CodeConfigError,
+		},
+		{
+			name: "host with empty label",
+			cfg:  WinRMConfig{Host: "host..example.com", User: "u", Password: "p", AllowInsecureHTTP: true},
+			code: errorx.CodeConfigError,
+		},
+		{
+			name: "host with ipv6 zone",
+			cfg:  WinRMConfig{Host: "fe80::1%eth0", User: "u", Password: "p", AllowInsecureHTTP: true},
+			code: errorx.CodeConfigError,
+		},
+		{
+			name: "invalid client cert without tls",
+			cfg: WinRMConfig{
+				Host: "127.0.0.1", User: "u", Password: "p",
+				ClientCert: []byte("cert"), ClientKey: []byte("key"),
+				AllowInsecureHTTP: true,
+			},
+			code: errorx.CodeConfigError,
+		},
+		{
 			name: "invalid ca",
 			cfg:  WinRMConfig{Host: "127.0.0.1", User: "u", Password: "p", CACert: []byte("not pem"), AllowInsecureHTTP: true},
 			code: errorx.CodeConfigError,
@@ -177,7 +354,7 @@ func TestNewWinRMClient_Errors(t *testing.T) {
 			cfg: WinRMConfig{
 				Host: "127.0.0.1", User: "u", Password: "p",
 				ClientCert: []byte("cert"), ClientKey: []byte("key"),
-				AllowInsecureHTTP: true,
+				UseTLS: true,
 			},
 			code: errorx.CodeConfigError,
 		},
@@ -185,7 +362,7 @@ func TestNewWinRMClient_Errors(t *testing.T) {
 			name: "client cert without key",
 			cfg: WinRMConfig{
 				Host: "127.0.0.1", User: "u", Password: "p",
-				ClientCert: []byte("cert"), AllowInsecureHTTP: true,
+				UseTLS: true, ClientCert: []byte("cert"),
 			},
 			code: errorx.CodeConfigError,
 		},

@@ -37,7 +37,7 @@ go-pkg/
 
 ## 安装与引用
 
-模块已声明完整导入路径 `github.com/keron-8620/go-pkg/<module>`。发布状态见 [RELEASING.md](RELEASING.md)：`cryptoutil v0.1.0`、`errorx v0.4.0`、`fileutils v0.1.0` 已推送 tag，可通过 `go get` 引用；`archive`、`db`、`remote`、`serializer` 尚未发布，`cryptoutil` 的 `v0.1.1`/`v0.1.2` tag 也尚未同步到远端。尚未发布的模块请先在 `go.mod` 中用 `replace` 指向本仓库的本地 clone（或把各模块加入 `go.work`）。
+模块已声明完整导入路径 `github.com/keron-8620/go-pkg/<module>`。发布状态见 [RELEASING.md](RELEASING.md)：`cryptoutil v0.1.0`、`fileutils v0.1.0` 已推送 tag，可通过 `go get` 引用；`errorx v0.5.0` 待推送 tag；`archive`、`db`、`remote`、`serializer` 尚未发布，`cryptoutil` 的 `v0.1.1`/`v0.1.2` tag 也尚未同步到远端。尚未发布的模块请先在 `go.mod` 中用 `replace` 指向本仓库的本地 clone（或把各模块加入 `go.work`）。
 
 在仓库内开发时，可直接进入各模块目录构建；如需跨模块引用，可将各模块加入 `go.work` 工作区：
 
@@ -76,7 +76,7 @@ func loadUser(id string) error {
 // Web 框架中输出统一响应体；5xx 会自动记录错误日志
 func handle(c ResponseContext) {
 	if err := loadUser("u-1"); err != nil {
-		reg.RespondWithError(c, err) // {"code":10404,"msg":"请求的资源不存在"}
+		reg.RespondWithError(c, err) // {"code":1000041,"msg":"请求的资源不存在"}
 	}
 }
 ```

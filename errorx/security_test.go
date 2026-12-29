@@ -31,7 +31,7 @@ func TestErrorValue_FormattingDoesNotLeak(t *testing.T) {
 	}
 
 	// 敏感码的 Error 值只保留错误码，不输出可能含 SQL/凭据的 Msg。
-	assert.Equal(t, "error: code = 20001", fmt.Sprintf("%v", v))
+	assert.Equal(t, "error: code = 2000002", fmt.Sprintf("%v", v))
 	assert.NotContains(t, fmt.Sprintf("%#v", v), "token")
 }
 
@@ -83,7 +83,7 @@ func TestGoString_ServerErrorOmitsDetails(t *testing.T) {
 		WithDetails("secret detail").
 		WithPublicMessage("please retry")
 	got := e.GoString()
-	assert.Contains(t, got, "errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(20000)")
+	assert.Contains(t, got, "errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(2000001)")
 	assert.NotContains(t, got, "secret detail")
 	assert.NotContains(t, got, "WithDetails")
 	assert.False(t, strings.Contains(got, "stack"))
@@ -98,7 +98,7 @@ func TestCodeNoContext_InternalFailure(t *testing.T) {
 }
 
 func TestSensitive_UnknownCode(t *testing.T) {
-	e := testRegistry.New(BizCode(99999), "secret unknown").WithDetails("secret detail")
+	e := testRegistry.New(BizCode(5_999_999), "secret unknown").WithDetails("secret detail")
 	b, err := json.Marshal(e)
 	require.NoError(t, err)
 	var body map[string]any
@@ -239,9 +239,9 @@ func TestDeepCopyValue_Branches(t *testing.T) {
 }
 
 func TestGoString_UnknownSensitiveCodeFallback(t *testing.T) {
-	err := testRegistry.New(BizCode(59999), "secret internal detail")
+	err := testRegistry.New(BizCode(5_999_999), "secret internal detail")
 	got := fmt.Sprintf("%#v", err)
-	assert.Contains(t, got, "errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(59999)")
+	assert.Contains(t, got, "errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(5999999)")
 	assert.NotContains(t, got, "secret internal detail")
-	assert.Contains(t, got, fallbackMessage(BizCode(59999), err.HTTPStatus()))
+	assert.Contains(t, got, fallbackMessage(BizCode(5_999_999), err.HTTPStatus()))
 }

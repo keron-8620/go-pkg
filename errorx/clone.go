@@ -141,7 +141,9 @@ func deepCopyValue(rv reflect.Value, seen map[visit]reflect.Value) reflect.Value
 		iter := rv.MapRange()
 		for iter.Next() {
 			// key 也要深拷贝：若 key 为指针/结构体，直接共享会让调用方改 key
-			// 指向的数据时，两个错误实例的 metadata/Details 同步变化。
+			// 指向的数据时，两个错误实例的 metadata/Details 同步变化。注意这会让
+			// 指针 key 在克隆 map 中失去原指针身份，需要保持 key 身份请使用
+			// DeepCopier 包装类型或值/字符串 key（见 Clone/DeepCopy 文档）。
 			out.SetMapIndex(deepCopyValue(iter.Key(), seen), deepCopyValue(iter.Value(), seen))
 		}
 		return out

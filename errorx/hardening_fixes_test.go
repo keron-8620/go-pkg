@@ -55,6 +55,32 @@ func TestErrorChainDepthBoundary(t *testing.T) {
 	assert.NotContains(t, Codes(tooDeep), CodeInvalidParam)
 }
 
+// branchingCycleError 是多分支自引用错误：若遍历不限制总节点数，Unwrap 会
+// 呈指数级展开；限制后访问次数必须有上界。
+type branchingCycleError struct {
+	visits *int
+}
+
+func (e *branchingCycleError) Error() string { return "branching cycle" }
+
+func (e *branchingCycleError) Unwrap() []error {
+	*e.visits++
+	return []error{e, e}
+}
+
+func TestErrorChainNodeBudget(t *testing.T) {
+	visits := 0
+	err := &branchingCycleError{visits: &visits}
+	assert.False(t, IsCode(err, CodeInvalidParam))
+	assert.Positive(t, visits)
+	assert.LessOrEqual(t, visits, maxErrorChainNodes, "IsCode must cap total visited nodes")
+
+	visits = 0
+	assert.Empty(t, Codes(err))
+	assert.Positive(t, visits)
+	assert.LessOrEqual(t, visits, maxErrorChainNodes, "Codes must cap total visited nodes")
+}
+
 // TestError_LogValueCopiesInternalState 验证 LogValue 属性中的 data/metadata
 // 是副本：自定义 handler 修改属性不会污染错误实例。
 func TestError_LogValueCopiesInternalState(t *testing.T) {

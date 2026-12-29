@@ -19,6 +19,8 @@ import (
 type WinRMConfig struct {
 	Host string
 	Port int
+	// User is the WinRM login user. Required for all transports except cert;
+	// certificate authentication ignores it.
 	User string
 	// Password is required for basic, ntlm and credssp. It is not required
 	// for cert authentication.
@@ -34,30 +36,33 @@ type WinRMConfig struct {
 	// CACert optionally verifies a private WinRM server certificate (PEM).
 	CACert []byte
 	// ClientCert and ClientKey are the mutual-TLS client certificate and key
-	// (PEM), required when Transport is "cert".
+	// (PEM). They are required when Transport is "cert" and are also applied
+	// to the HTTPS transport for basic, ntlm, and credssp; UseTLS (or
+	// Transport "cert") must be enabled when they are set.
 	ClientCert []byte
 	ClientKey  []byte
 	// Transport is one of basic, plaintext, ntlm, cert, credssp. Empty means
 	// basic. negotiate and kerberos are rejected because this package does not
 	// implement Kerberos; use ntlm when NTLM authentication is intended.
 	Transport string
-	// Timeout bounds the WinRM response header wait. Zero means
-	// DefaultWinRMTimeout.
+	// Timeout bounds the wait for each WinRM HTTP response header. Zero means
+	// DefaultWinRMTimeout. It does not bound the whole command; use a context
+	// with a deadline with the Run*Context methods to bound a complete call.
 	Timeout time.Duration
 }
 
 // NewWinRMClient builds a WinRM client and returns its endpoint so callers can
 // log the effective scheme/host/port. It does not connect; the first command
-// opens the shell.
-func NewWinRMClient(cfg WinRMConfig) (*winrm.Client, *winrm.Endpoint, error) {
+// opens the shell. Call Close on the returned client when finished.
+func NewWinRMClient(cfg WinRMConfig) (*WinRMClient, *winrm.Endpoint, error) {
 	host := strings.TrimSpace(cfg.Host)
-	user := strings.TrimSpace(cfg.User)
-	if host == "" || user == "" {
-		return nil, nil, Registry.New(errorx.CodeMissingParam, "WinRM主机信息不完整，缺少主机地址或用户名")
+	if host == "" {
+		return nil, nil, Registry.New(errorx.CodeMissingParam, "WinRM主机地址不能为空")
 	}
 	if err := validateWinRMHost(host); err != nil {
 		return nil, nil, err
 	}
+	user := strings.TrimSpace(cfg.User)
 
 	transport := strings.ToLower(strings.TrimSpace(cfg.Transport))
 	switch transport {
@@ -77,6 +82,9 @@ func NewWinRMClient(cfg WinRMConfig) (*winrm.Client, *winrm.Endpoint, error) {
 	default:
 		return nil, nil, Registry.Errorf(errorx.CodeProtocolUnsupported, "不支持的WinRM认证方式: %s", transport)
 	}
+	if transport != "cert" && user == "" {
+		return nil, nil, Registry.New(errorx.CodeMissingParam, "WinRM用户名不能为空")
+	}
 
 	// Certificate authentication requires TLS and therefore defaults to the
 	// HTTPS port when the caller did not pin a port.
@@ -84,6 +92,10 @@ func NewWinRMClient(cfg WinRMConfig) (*winrm.Client, *winrm.Endpoint, error) {
 	if !useTLS && !cfg.AllowInsecureHTTP {
 		return nil, nil, Registry.New(errorx.CodeConfigError,
 			"WinRM未启用TLS，凭据与命令内容可能被窃听；如确认在可信网络使用，请设置 AllowInsecureHTTP=true")
+	}
+	if len(cfg.ClientCert) > 0 && !useTLS {
+		return nil, nil, Registry.New(errorx.CodeConfigError,
+			"WinRM客户端证书需要启用 TLS，请设置 UseTLS=true 或使用 Transport=\"cert\"")
 	}
 
 	port := cfg.Port
@@ -105,18 +117,6 @@ func NewWinRMClient(cfg WinRMConfig) (*winrm.Client, *winrm.Endpoint, error) {
 		return nil, nil, err
 	}
 
-	params := *winrm.DefaultParameters
-	switch transport {
-	case "basic":
-		// The default winrm transport uses HTTP Basic authentication.
-	case "ntlm":
-		params.TransportDecorator = func() winrm.Transporter { return &winrm.ClientNTLM{} }
-	case "cert":
-		params.TransportDecorator = func() winrm.Transporter { return &winrm.ClientAuthRequest{} }
-	case "credssp":
-		params.TransportDecorator = func() winrm.Transporter { return winrm.NewClientCredSSP() }
-	}
-
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultWinRMTimeout
@@ -132,16 +132,54 @@ func NewWinRMClient(cfg WinRMConfig) (*winrm.Client, *winrm.Endpoint, error) {
 		cfg.ClientKey,
 		timeout,
 	)
+	if transport != "cert" && len(cfg.ClientCert) > 0 {
+		cert, err := tls.X509KeyPair(cfg.ClientCert, cfg.ClientKey)
+		if err != nil {
+			return nil, nil, Registry.Wrapf(err, errorx.CodeConfigError,
+				"WinRM客户端证书或私钥格式非法")
+		}
+		endpoint.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
+	}
 
-	client, err := winrm.NewClientWithParameters(endpoint, user, cfg.Password, &params)
+	client := &WinRMClient{
+		sem:   make(chan struct{}, 1),
+		conns: make(map[*winRMConn]struct{}),
+	}
+	dial := client.dial
+
+	params := *winrm.DefaultParameters
+	params.Dial = dial
+	switch transport {
+	case "basic":
+		// The default winrm transport uses HTTP Basic authentication and
+		// picks up params.Dial.
+	case "ntlm":
+		params.TransportDecorator = func() winrm.Transporter {
+			return winrm.NewClientNTLMWithDial(dial)
+		}
+	case "cert":
+		params.TransportDecorator = func() winrm.Transporter {
+			return winrm.NewClientAuthRequestWithDial(dial)
+		}
+	case "credssp":
+		params.TransportDecorator = func() winrm.Transporter {
+			return winrm.NewClientCredSSPWithDial(dial)
+		}
+	}
+
+	raw, err := winrm.NewClientWithParameters(endpoint, user, cfg.Password, &params)
 	if err != nil {
 		return nil, nil, Registry.Wrapf(err, errorx.CodeWinRMConnectionFailed,
 			"创建WinRM客户端失败: %s", EndpointAddress(host, port, useTLS))
 	}
+	client.client = raw
 	return client, endpoint, nil
 }
 
 func validateWinRMHost(host string) error {
+	if host == "" {
+		return Registry.New(errorx.CodeConfigError, "WinRM主机不能为空")
+	}
 	if strings.Contains(host, "://") || strings.ContainsAny(host, "/\\ \t\r\n") {
 		return Registry.Errorf(errorx.CodeConfigError,
 			"WinRM主机只接受主机名或IP，不要包含协议、路径或空白: %q", host)
@@ -150,11 +188,20 @@ func validateWinRMHost(host string) error {
 		return Registry.Errorf(errorx.CodeConfigError,
 			"WinRM主机不要包含方括号，IPv6地址直接使用 ::1 形式: %q", host)
 	}
-	if strings.Contains(host, ":") {
-		if _, err := netip.ParseAddr(host); err != nil {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
 			return Registry.Errorf(errorx.CodeConfigError,
-				"WinRM主机不要包含端口，请使用 Port 字段: %q", host)
+				"WinRM主机不支持带区域标识的IPv6地址: %q", host)
 		}
+		return nil
+	}
+	if strings.Contains(host, ":") {
+		return Registry.Errorf(errorx.CodeConfigError,
+			"WinRM主机包含冒号但不是合法IPv6地址；请不要包含端口，端口使用 Port 字段: %q", host)
+	}
+	if !isValidHostname(host) {
+		return Registry.Errorf(errorx.CodeConfigError,
+			"WinRM主机格式不正确，只接受合法主机名或IP: %q", host)
 	}
 	return nil
 }

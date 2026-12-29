@@ -168,8 +168,8 @@ var (
 //   - 若 err 匹配已知的 database/sql 错误、常见 ORM 文案或数据库约束错误，
 //     映射为相应的业务错误码（如 CodeResourceNotFound, CodeDuplicatedKey 等）；
 //   - 其他未识别的数据库底层错误，统一映射为 CodeDBError（数据服务异常）；
-//   - 原始 err 会挂载为 cause；FromDBError 新建的错误（服务端 2xxxx / 外部依赖
-//     3xxxx）会额外附带调用栈，栈顶帧指向 FromDBError 的调用方；
+//   - 原始 err 会挂载为 cause；FromDBError 新建的错误（服务端 2xxxxxx / 外部依赖
+//     3xxxxxx）会额外附带调用栈，栈顶帧指向 FromDBError 的调用方；
 //   - 错误链中已存在的 *errorx.Error 保留其原有栈（没有栈时也不会补栈），避免
 //     改变调用方错误实例的身份与更早的现场；CodeOK 归一为 CodeSystemError 的
 //     分支例外，会按需补栈。

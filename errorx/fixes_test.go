@@ -68,7 +68,7 @@ func TestError_FormatDoesNotDuplicateMessage(t *testing.T) {
 	e := testRegistry.New(CodeSystemError, "系统故障")
 	out := fmt.Sprintf("%+v", e)
 	assert.Equal(t, 1, strings.Count(out, "系统故障"), "output: %s", out)
-	assert.Contains(t, out, "code = 20000")
+	assert.Contains(t, out, "code = 2000001")
 }
 
 // TestError_NilFormatting 验证 nil *Error 在各格式化动词下输出稳定且不 panic。
@@ -109,12 +109,12 @@ func TestRegisterErrorMessage_EmptyRestoresBuiltin(t *testing.T) {
 // TestDefaultMsg_CategoryFallback 验证未登记文案的错误码按分类返回兜底文案。
 func TestDefaultMsg_CategoryFallback(t *testing.T) {
 	cases := map[BizCode]string{
-		BizCode(19999): "请求参数有误",
-		BizCode(29999): "内部服务错误",
-		BizCode(39999): "依赖服务异常，请稍后重试",
-		BizCode(49999): "操作失败",
-		BizCode(999):   "内部服务错误",
-		BizCode(59999): "内部服务错误",
+		BizCode(1_999_999): "请求参数有误",
+		BizCode(2_999_999): "内部服务错误",
+		BizCode(3_999_999): "依赖服务异常，请稍后重试",
+		BizCode(4_999_999): "操作失败",
+		BizCode(999):       "内部服务错误",
+		BizCode(5_999_999): "内部服务错误",
 	}
 	for code, want := range cases {
 		assert.Equal(t, want, testRegistry.Message(code), "code %d", code)
@@ -192,7 +192,7 @@ func TestFormat_VerboseWithCause(t *testing.T) {
 	e := testRegistry.Wrap(errors.New("boom"), CodeSystemError, "系统故障")
 	out := fmt.Sprintf("%+v", e)
 	assert.Contains(t, out, "boom")
-	assert.Contains(t, out, "error: code = 20000 msg = 系统故障")
+	assert.Contains(t, out, "error: code = 2000001 msg = 系统故障")
 }
 
 // TestFromError_TypedNilDirect 验证直接传入 typed-nil *Error 时返回 (nil,false)。
@@ -212,7 +212,8 @@ func TestCodes_WrappedPlain(t *testing.T) {
 // TestHTTPStatus_UnknownCode 验证未落入任何分类区间的错误码兜底为 500。
 func TestHTTPStatus_UnknownCode(t *testing.T) {
 	assert.Equal(t, httpStatusInternalServerError, testRegistry.HTTPStatus(BizCode(1)))
-	assert.Equal(t, httpStatusBadGateway, testRegistry.HTTPStatus(BizCode(39999)))
+	assert.Equal(t, httpStatusBadGateway, testRegistry.HTTPStatus(BizCode(3_999_999)))
+	assert.Equal(t, httpStatusInternalServerError, testRegistry.HTTPStatus(BizCode(5_999_999)))
 }
 
 // TestCaptureStack_Empty 验证超出调用深度时返回 nil 而不是空切片。
@@ -223,7 +224,7 @@ func TestCaptureStack_Empty(t *testing.T) {
 // TestError_ErrorWithCause 验证 Error() 拼入 cause 文本。
 func TestError_ErrorWithCause(t *testing.T) {
 	e := testRegistry.Wrap(errors.New("boom"), CodeDBError, "")
-	assert.Equal(t, "error: code = 20001 msg = 数据服务异常, cause = boom", e.Error())
+	assert.Equal(t, "error: code = 2000002 msg = 数据服务异常, cause = boom", e.Error())
 }
 
 // TestFromError_Nil 验证 nil 输入返回 (nil,false)。
@@ -281,9 +282,9 @@ func TestError_MsgVariadicIgnoresExtras(t *testing.T) {
 
 }
 
-// TestUnknownServerCode_CapturesStack 验证未知 5xxxx 错误码按服务端错误处理并抓栈。
+// TestUnknownServerCode_CapturesStack 验证未知错误码按服务端错误处理并抓栈。
 func TestUnknownServerCode_CapturesStack(t *testing.T) {
-	unknown := BizCode(59999)
+	unknown := BizCode(5_999_999)
 	assert.Equal(t, httpStatusInternalServerError, testRegistry.HTTPStatus(unknown))
 	assert.True(t, testRegistry.shouldCaptureStack(unknown))
 
@@ -295,8 +296,8 @@ func TestUnknownServerCode_CapturesStack(t *testing.T) {
 	assert.False(t, testRegistry.shouldCaptureStack(CodeOK))
 	assert.Empty(t, testRegistry.New(CodeOK, "ok").Stack())
 	assert.False(t, testRegistry.shouldCaptureStack(CodeInvalidParam))
-	assert.False(t, testRegistry.shouldCaptureStack(BizCode(40001)))
-	assert.False(t, testRegistry.shouldCaptureStack(BizCode(10001)))
+	assert.False(t, testRegistry.shouldCaptureStack(BizCode(4_000_001)))
+	assert.False(t, testRegistry.shouldCaptureStack(BizCode(1_000_001)))
 }
 
 // TestRecover_LogsPanicWhenAutoLogDisabled 验证 panic 日志独立于 SetAutoLog，

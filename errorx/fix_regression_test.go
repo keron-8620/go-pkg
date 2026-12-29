@@ -31,12 +31,47 @@ func TestDBHelpersIgnoreTypedNilError(t *testing.T) {
 
 	// 旧实现直接调用 err.Error() 会解引用空指针。
 	e := testRegistry.Wrap(err, CodeDBError, "db failed")
-	_ = e.LogValue()
+	if e != nil {
+		t.Fatalf("Wrap(typed-nil) = %v, want nil", e)
+	}
+	if got := testRegistry.WrapAt(err, CodeDBError, "db failed", 0); got != nil {
+		t.Fatalf("WrapAt(typed-nil) = %v, want nil", got)
+	}
+	if got := testRegistry.Wrapf(err, CodeDBError, "db failed: %s", "x"); got != nil {
+		t.Fatalf("Wrapf(typed-nil) = %v, want nil", got)
+	}
+	base := testRegistry.New(CodeDBError, "db failed")
+	if got := base.WithCause(err); got != base {
+		t.Fatalf("WithCause(typed-nil) must return receiver unchanged")
+	}
+	if isErrAbortHandlerPanic(err) {
+		t.Fatal("typed-nil error panic must not be treated as http.ErrAbortHandler")
+	}
 
 	c := &mockResponseContext{}
 	testRegistry.RespondWithError(c, err)
 	if c.called {
 		t.Fatal("RespondWithError(typed-nil) must not write a response")
+	}
+}
+
+// 其他 typed-nil 入口（ResponseContext、panic 值）必须同样视为空值而不是崩溃。
+func TestTypedNilResponseContext(t *testing.T) {
+	buf := captureSlog(t)
+
+	var c *mockResponseContext
+	testRegistry.RespondWithError(c, testRegistry.New(CodeInvalidParam, ""))
+	if !strings.Contains(buf.String(), "nil response context") {
+		t.Fatalf("typed-nil context must be logged as nil, got %q", buf.String())
+	}
+
+	buf.Reset()
+	func() {
+		defer testRegistry.Recover(c)
+		panic("boom with typed-nil response context")
+	}()
+	if !strings.Contains(buf.String(), "response context is nil") {
+		t.Fatalf("Recover with typed-nil context must be logged as nil, got %q", buf.String())
 	}
 }
 
@@ -106,7 +141,7 @@ func TestRespondWithErrorWarnsOnJSONDecodedError(t *testing.T) {
 	reg := NewRegistry(Options{Logger: slog.New(slog.NewTextHandler(&buf, nil))})
 
 	var decoded Error
-	if err := json.Unmarshal([]byte(`{"code":40000,"msg":"client visible"}`), &decoded); err != nil {
+	if err := json.Unmarshal([]byte(`{"code":4000001,"msg":"client visible"}`), &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 

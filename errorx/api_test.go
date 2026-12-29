@@ -149,14 +149,14 @@ func TestPublicAPI_JSONRedaction(t *testing.T) {
 
 	// 反序列化只恢复 code；nil 接收者返回明确错误而不是静默成功。
 	var got errorx.Error
-	require.NoError(t, json.Unmarshal([]byte(`{"code":10001,"msg":"客户端伪造","data":["x"]}`), &got))
+	require.NoError(t, json.Unmarshal([]byte(`{"code":1000001,"msg":"客户端伪造","data":["x"]}`), &got))
 	assert.Equal(t, errorx.CodeInvalidParam, got.Code())
 	assert.Empty(t, got.Msg())
 	assert.Nil(t, got.Details())
 
 	var nilErr *errorx.Error
 	assert.NotPanics(t, func() {
-		assert.Error(t, nilErr.UnmarshalJSON([]byte(`{"code":10001}`)))
+		assert.Error(t, nilErr.UnmarshalJSON([]byte(`{"code":1000001}`)))
 	})
 	raw, err = json.Marshal(nilErr)
 	require.NoError(t, err)
@@ -170,8 +170,8 @@ func TestPublicAPI_UnmarshalJSONValidation(t *testing.T) {
 		assert.Equal(t, errorx.CodeOK, e.Code())
 	}
 	// 未知正数码按原样恢复，便于跨服务透传自定义错误码。
-	require.NoError(t, e.UnmarshalJSON([]byte(`{"code":98765}`)))
-	assert.Equal(t, errorx.BizCode(98765), e.Code())
+	require.NoError(t, e.UnmarshalJSON([]byte(`{"code":9876543}`)))
+	assert.Equal(t, errorx.BizCode(9876543), e.Code())
 }
 
 func TestPublicAPI_RespondWithError(t *testing.T) {
@@ -223,7 +223,7 @@ func TestPublicAPI_ConcurrentUse(t *testing.T) {
 		go func(n int) {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				code := errorx.BizCode(40000 + n)
+				code := errorx.BizCode(4_001_000 + n)
 				reg.RegisterHTTPStatus(code, http.StatusBadRequest+n)
 				e := reg.New(errorx.CodeInvalidParam, "").WithField("worker", n)
 				_ = e.HTTPStatus()

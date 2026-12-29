@@ -40,8 +40,8 @@ type Options struct {
 // 因此创建后再修改 Registry 不会改变已存在错误的响应状态。
 //
 // 零值 Registry 也可直接使用：读取内置文案/状态映射与 slog.Default()，
-// 注册方法会懒初始化内部 map；但零值的自动日志开关为关闭状态，若需要
-// NewRegistry 的默认行为（开启 5xx 自动日志），请显式创建 Registry。
+// 注册方法会懒初始化内部 map；自动日志默认开启，与 NewRegistry(Options{})
+// 的默认行为一致，可通过 SetAutoLog(false) 关闭。
 //
 // 配置修改（Register*/Unregister*/Reset*/Set*）建议在启动阶段完成。运行期
 // 并发修改与错误创建在锁粒度上是安全的（无 data race），但一次错误创建可能
@@ -59,9 +59,9 @@ type Registry struct {
 	statuses map[BizCode]int
 	messages map[BizCode]string
 
-	logger       atomic.Pointer[slog.Logger]
-	autoLog      atomic.Bool
-	disableStack atomic.Bool
+	logger         atomic.Pointer[slog.Logger]
+	disableAutoLog atomic.Bool
+	disableStack   atomic.Bool
 }
 
 // noCopy 是 go vet copylocks 的编译期标记：含 Lock/Unlock 方法的类型一旦被按值
@@ -82,7 +82,7 @@ func NewRegistry(opts Options) *Registry {
 		messages: make(map[BizCode]string, len(opts.Messages)),
 	}
 	r.logger.Store(opts.Logger)
-	r.autoLog.Store(!opts.DisableAutoLog)
+	r.disableAutoLog.Store(opts.DisableAutoLog)
 	r.disableStack.Store(opts.DisableStackCapture)
 
 	for code, status := range opts.HTTPStatuses {
@@ -115,12 +115,12 @@ func (r *Registry) Logger() *slog.Logger {
 
 // SetAutoLog 控制 RespondWithError 是否自动记录 5xx 错误日志。
 func (r *Registry) SetAutoLog(enabled bool) {
-	r.autoLog.Store(enabled)
+	r.disableAutoLog.Store(!enabled)
 }
 
 // AutoLog 返回当前是否自动记录 5xx 错误日志。
 func (r *Registry) AutoLog() bool {
-	return r.autoLog.Load()
+	return !r.disableAutoLog.Load()
 }
 
 // logWarn 使用当前 logger 记录 Warn 级别日志。
@@ -185,7 +185,7 @@ func (r *Registry) ResetHTTPStatuses() {
 }
 
 // HTTPStatus 返回错误码在当前 Registry 下的 HTTP 状态：自定义映射优先，
-// 其次使用内置精确映射与区间兜底。
+// 其次使用内置错误码的显式映射，最后按错误类别兜底。
 func (r *Registry) HTTPStatus(code BizCode) int {
 	r.mu.RLock()
 	status, ok := r.statuses[code]
@@ -268,14 +268,14 @@ func (r *Registry) defaultMessage(code BizCode, message string) string {
 }
 
 // shouldCaptureStack 判断错误码在构造时是否需要自动捕获调用栈。
-// 服务端错误、外部依赖错误、CodeDeadlineExceeded、CodeNoContext，以及
-// 映射为 5xx 的未知错误码需要栈；其余客户端/业务错误保持零额外开销。
+// 服务端错误、外部依赖错误，以及映射为 5xx 的未知错误码需要栈；
+// 其余客户端/业务错误保持零额外开销。
 // Options.DisableStackCapture 打开时统一关闭自动抓栈。
 func (r *Registry) shouldCaptureStack(code BizCode) bool {
 	if r.disableStack.Load() {
 		return false
 	}
-	if code.IsServerError() || code.IsDependencyError() || code == CodeDeadlineExceeded || code == CodeNoContext {
+	if code.IsServerError() || code.IsDependencyError() {
 		return true
 	}
 	return r.HTTPStatus(code) >= httpStatusInternalServerError
@@ -332,7 +332,7 @@ func (r *Registry) ErrorfWithStack(code BizCode, format string, args ...any) *Er
 //
 //go:noinline
 func (r *Registry) wrap(cause error, code BizCode, message string) *Error {
-	if cause == nil {
+	if cause == nil || isNilInterface(cause) {
 		return nil
 	}
 	err := r.newError(code, message, 2)
@@ -342,7 +342,8 @@ func (r *Registry) wrap(cause error, code BizCode, message string) *Error {
 
 // Wrap 将底层错误 cause 包裹为带有业务错误码的 *Error。
 // 对于服务端错误、外部依赖错误与映射为 5xx 的未知错误码会记录调用栈。
-// cause 为 nil 时返回 nil（不创建错误），需要“无错误”语义时请由调用方自行判断。
+// cause 为 nil 或 typed-nil（接口非 nil、底层指针为 nil）时返回 nil（不创建错误），
+// 需要“无错误”语义时请由调用方自行判断。
 func (r *Registry) Wrap(cause error, code BizCode, message string) *Error {
 	return r.wrap(cause, code, message)
 }
@@ -356,7 +357,7 @@ func (r *Registry) Wrapf(cause error, code BizCode, format string, args ...any) 
 // skip 为 0 时栈顶是 WrapAt 的调用方，skip 为 1 时跳过其上一帧。
 // 该参数供 db 等上层封装在包裹底层错误时保持“栈顶为业务调用方”的语义。
 func (r *Registry) WrapAt(cause error, code BizCode, message string, skip int) *Error {
-	if cause == nil {
+	if cause == nil || isNilInterface(cause) {
 		return nil
 	}
 	err := r.newError(code, message, 1+skip)
@@ -367,6 +368,9 @@ func (r *Registry) WrapAt(cause error, code BizCode, message string, skip int) *
 // Reclassify 返回 e 的深克隆，并把错误码改为 code，按当前 Registry 重新解析
 // 文案与 HTTP 状态，同时清空旧的 PublicMsg（旧公开文案已不再匹配新错误码）。
 // 若克隆没有调用栈且新错误码需要栈，会补充调用栈；已有栈保持不变。
+// 若原错误为敏感错误而新错误码为非敏感错误，会清空旧的 Details，避免原本被
+// 响应层隐藏的内部明细因重新分类而泄漏给客户端；Metadata 属于内部诊断数据，
+// 不在响应体中输出，保持不变。重分类后的错误不再带有反序列化标记（fromJSON）。
 // e 为 nil 时返回 nil。需要跳过额外调用帧时使用 ReclassifyAt。
 func (r *Registry) Reclassify(e *Error, code BizCode) *Error {
 	return r.ReclassifyAt(e, code, 1)
@@ -378,12 +382,17 @@ func (r *Registry) ReclassifyAt(e *Error, code BizCode, skip int) *Error {
 	if e == nil {
 		return nil
 	}
+	oldSensitive := e.sensitive()
 	cloned := Clone(e)
 	d := cloned.mutable()
 	d.code = code
 	d.msg = r.defaultMessage(code, "")
 	d.status = r.HTTPStatus(code)
 	d.publicMsg = ""
+	d.fromJSON = false
+	if oldSensitive && !sensitiveCode(code, d.status) {
+		d.details = nil
+	}
 	if len(d.stack) == 0 && r.shouldCaptureStack(code) {
 		d.stack = captureStack(skip + 1)
 	}

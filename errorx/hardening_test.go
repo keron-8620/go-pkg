@@ -48,8 +48,8 @@ func TestError_Format_NewVerbs(t *testing.T) {
 
 	// %#v 走 Go 语法表示，而不是 Error() 文本。
 	goSyntax := fmt.Sprintf("%#v", e)
-	assert.Contains(t, goSyntax, "errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(10001)")
-	assert.Contains(t, goSyntax, `errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(10001), "参数错误")`)
+	assert.Contains(t, goSyntax, "errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(1000001)")
+	assert.Contains(t, goSyntax, `errorx.NewRegistry(errorx.Options{}).New(errorx.BizCode(1000001), "参数错误")`)
 	assert.Contains(t, goSyntax, `WithDetails("field=age")`)
 	assert.Contains(t, goSyntax, `WithPublicMessage("请输入合法参数")`)
 	// %#v 不应暴露内部状态（metadata/cause/stack）。
@@ -59,13 +59,13 @@ func TestError_Format_NewVerbs(t *testing.T) {
 	assert.Equal(t, "(*errorx.Error)(nil)", (*Error)(nil).GoString())
 
 	// 整数动词支持宽度、精度与标志。
-	assert.Equal(t, "10001", fmt.Sprintf("%05d", e))
-	assert.Equal(t, " 10001", fmt.Sprintf("%6d", e))
-	assert.Equal(t, "010001", fmt.Sprintf("%.6d", e))
-	assert.Equal(t, "0x2711", fmt.Sprintf("%#x", e))
+	assert.Equal(t, "1000001", fmt.Sprintf("%05d", e))
+	assert.Equal(t, "1000001", fmt.Sprintf("%6d", e))
+	assert.Equal(t, "1000001", fmt.Sprintf("%.6d", e))
+	assert.Equal(t, "0xf4241", fmt.Sprintf("%#x", e))
 
 	// 文本动词支持宽度与精度。
-	assert.Equal(t, "error: code = 10001 msg = 参数错误", fmt.Sprintf("%.40s", e))
+	assert.Equal(t, "error: code = 1000001 msg = 参数错误", fmt.Sprintf("%.40s", e))
 	assert.Len(t, fmt.Sprintf("%.12s", e), 12)
 
 	// %+v 包含公开文案。
@@ -207,7 +207,7 @@ func TestRegisterHTTPStatus_InvalidRejected(t *testing.T) {
 	assert.Contains(t, buf.String(), "invalid HTTP status ignored")
 }
 
-// TestCode_ServerProgrammingErrors 验证数据访问层误用类错误码归类为 2xxxx（500 + 抓栈）。
+// TestCode_ServerProgrammingErrors 验证数据访问层误用类错误码归类为 2xxxxxx（500 + 抓栈）。
 func TestCode_ServerProgrammingErrors(t *testing.T) {
 	for code := CodeMissingWhereClause; code <= CodePreloadNotAllowed; code++ {
 		assert.Equal(t, httpStatusInternalServerError, testRegistry.HTTPStatus(code), "code %d", code)
@@ -216,7 +216,7 @@ func TestCode_ServerProgrammingErrors(t *testing.T) {
 	}
 }
 
-// TestCodeDeadlineExceeded_HasStack 验证超时码作为例外自动抓栈。
+// TestCodeDeadlineExceeded_HasStack 验证超时码归类为服务端错误并自动抓栈。
 func TestCodeDeadlineExceeded_HasStack(t *testing.T) {
 	e := testRegistry.New(CodeDeadlineExceeded, "")
 	assert.Equal(t, httpStatusGatewayTimeout, testRegistry.HTTPStatus(e.Code()))
@@ -290,7 +290,7 @@ func TestRegistry_ConcurrentAccess(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			code := BizCode(50000 + i)
+			code := BizCode(5_000_000 + i)
 			for j := 0; j < 100; j++ {
 				testRegistry.RegisterHTTPStatus(code, 400+j%100)
 				_ = testRegistry.HTTPStatus(code)

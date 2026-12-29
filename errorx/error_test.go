@@ -16,7 +16,7 @@ func TestError_NewAndErrorf(t *testing.T) {
 	err1 := testRegistry.New(CodeInvalidParam, "")
 	assert.Equal(t, CodeInvalidParam, err1.Code())
 	assert.Equal(t, "参数校验失败", err1.Msg())
-	assert.Equal(t, "error: code = 10001 msg = 参数校验失败", err1.Error())
+	assert.Equal(t, "error: code = 1000001 msg = 参数校验失败", err1.Error())
 
 	err2 := testRegistry.Errorf(CodeResourceNotFound, "用户 %d 未找到", 1001)
 	assert.Equal(t, CodeResourceNotFound, err2.Code())
@@ -114,21 +114,21 @@ func TestError_Format(t *testing.T) {
 		WithDetails("field 'age' invalid").
 		WithField("req_id", "req-1")
 
-	assert.Equal(t, "error: code = 10001 msg = 参数错误", fmt.Sprintf("%s", err))
-	assert.Equal(t, "\"error: code = 10001 msg = 参数错误\"", fmt.Sprintf("%q", err))
+	assert.Equal(t, "error: code = 1000001 msg = 参数错误", fmt.Sprintf("%s", err))
+	assert.Equal(t, "\"error: code = 1000001 msg = 参数错误\"", fmt.Sprintf("%q", err))
 
 	verbose := fmt.Sprintf("%+v", err)
-	assert.Contains(t, verbose, "error: code = 10001 msg = 参数错误")
+	assert.Contains(t, verbose, "error: code = 1000001 msg = 参数错误")
 	assert.Contains(t, verbose, "details: [field 'age' invalid]")
 	assert.Contains(t, verbose, "metadata: map[req_id:req-1]")
 
 	// 整数动词输出业务错误码
-	assert.Equal(t, "10001", fmt.Sprintf("%d", err))
-	assert.Equal(t, "2711", fmt.Sprintf("%x", err))
-	assert.Equal(t, "2711", fmt.Sprintf("%X", err))
-	assert.Equal(t, "23421", fmt.Sprintf("%o", err))
-	assert.Equal(t, "10011100010001", fmt.Sprintf("%b", err))
-	assert.Equal(t, "0o23421", fmt.Sprintf("%O", err))
+	assert.Equal(t, "1000001", fmt.Sprintf("%d", err))
+	assert.Equal(t, "f4241", fmt.Sprintf("%x", err))
+	assert.Equal(t, "F4241", fmt.Sprintf("%X", err))
+	assert.Equal(t, "3641101", fmt.Sprintf("%o", err))
+	assert.Equal(t, "11110100001001000001", fmt.Sprintf("%b", err))
+	assert.Equal(t, "0o3641101", fmt.Sprintf("%O", err))
 
 	// 未知动词保持稳定的 fmt 错误标记
 	unsupportedVerb := fmt.Sprintf("%t", err)
@@ -194,16 +194,16 @@ func TestError_FromErrorAndIsCode(t *testing.T) {
 }
 
 func TestError_StackTracing(t *testing.T) {
-	// 1. 服务端系统级错误 (2xxxx) 默认自动捕获堆栈
+	// 1. 服务端系统级错误 (2xxxxxx) 默认自动捕获堆栈
 	serverErr := testRegistry.New(CodeSystemError, "系统故障")
 	assert.NotEmpty(t, serverErr.Stack())
 	assert.Contains(t, serverErr.Stack(), "error_test.go")
 	assert.Nil(t, serverErr.Unwrap())
-	assert.Equal(t, "error: code = 20000 msg = 系统故障", serverErr.Error())
+	assert.Equal(t, "error: code = 2000001 msg = 系统故障", serverErr.Error())
 
 	// Format %+v 包含堆栈
 	formattedServerErr := fmt.Sprintf("%+v", serverErr)
-	assert.Contains(t, formattedServerErr, "error: code = 20000 msg = 系统故障")
+	assert.Contains(t, formattedServerErr, "error: code = 2000001 msg = 系统故障")
 	assert.Contains(t, formattedServerErr, "error_test.go")
 
 	// LogValue 包含 stack，但无冗余 cause
@@ -243,7 +243,7 @@ func TestError_StackTracing(t *testing.T) {
 	stackedWrapped := wrapped.WithStack()
 	assert.NotEmpty(t, stackedWrapped.Stack())
 
-	// 1xxxx 客户端错误包裹 cause 时默认不抓栈
+	// 1xxxxxx 客户端错误包裹 cause 时默认不抓栈
 	clientWrapped := testRegistry.Wrap(errors.New("bad input"), CodeInvalidParam, "")
 	assert.Empty(t, clientWrapped.Stack())
 
@@ -326,7 +326,7 @@ func TestError_JSONTags(t *testing.T) {
 	assert.NoError(t, marshalErr)
 
 	payload := string(data)
-	assert.Contains(t, payload, `"code":10001`)
+	assert.Contains(t, payload, `"code":1000001`)
 	assert.Contains(t, payload, `"msg":"参数错误"`)
 	assert.Contains(t, payload, `"data":["field age invalid"]`)
 	assert.NotContains(t, payload, `"details"`)

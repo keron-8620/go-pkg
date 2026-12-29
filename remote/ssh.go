@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -38,8 +39,8 @@ type SSHConfig struct {
 	// required; use ResolveSSHAuth to build them from common credential
 	// sources.
 	AuthMethods []ssh.AuthMethod
-	// Timeout bounds the TCP dial and the SSH handshake. Zero means
-	// DefaultSSHTimeout.
+	// Timeout bounds the total time for the TCP dial and the SSH handshake.
+	// Zero means DefaultSSHTimeout.
 	Timeout time.Duration
 	// HostKeyCallback verifies the server host key. Nil fails closed: callers
 	// must either pin a known key (ssh.FixedHostKey) or explicitly opt into
@@ -77,10 +78,14 @@ func normalizeSSHAddr(addr string) (string, error) {
 
 	// A bare IPv6 literal is valid host input even though SplitHostPort
 	// reports "too many colons".
-	if net.ParseIP(addr) != nil {
+	if ip, err := netip.ParseAddr(addr); err == nil {
+		if ip.Zone() != "" {
+			return "", Registry.Errorf(errorx.CodeInvalidFormat,
+				"SSH主机不支持带区域标识的IPv6地址: %q", addr)
+		}
 		return net.JoinHostPort(addr, strconv.Itoa(DefaultSSHPort)), nil
 	}
-	if strings.Contains(addr, ":") {
+	if strings.ContainsAny(addr, ":[]") {
 		return "", Registry.Errorf(errorx.CodeInvalidFormat,
 			"SSH地址格式不正确: %s（IPv6 请使用 [地址]:端口）", addr)
 	}
@@ -91,18 +96,52 @@ func normalizeSSHAddr(addr string) (string, error) {
 }
 
 func validateSSHHost(host string) error {
-	if host == "" || strings.ContainsAny(host, "/\\ \t\r\n") {
+	if host == "" {
+		return Registry.New(errorx.CodeInvalidFormat, "SSH主机地址格式不正确: 主机不能为空")
+	}
+	if strings.ContainsAny(host, "/\\ \t\r\n") {
 		return Registry.Errorf(errorx.CodeInvalidFormat, "SSH主机地址格式不正确: %q", host)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" {
+			return Registry.Errorf(errorx.CodeInvalidFormat,
+				"SSH主机不支持带区域标识的IPv6地址: %q", host)
+		}
+		return nil
+	}
+	if strings.ContainsAny(host, ":[]") || !isValidHostname(host) {
+		return Registry.Errorf(errorx.CodeInvalidFormat,
+			"SSH主机地址格式不正确，只接受合法主机名或IP: %q", host)
 	}
 	return nil
 }
 
 func validateSSHPort(port string) error {
-	value, err := strconv.Atoi(port)
-	if err != nil || value < 1 || value > 65535 {
+	if port == "" || port[0] == '0' {
 		return Registry.Errorf(errorx.CodeInvalidFormat, "SSH端口不合法: %q", port)
 	}
+	value := 0
+	for i := 0; i < len(port); i++ {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return Registry.Errorf(errorx.CodeInvalidFormat, "SSH端口不合法: %q", port)
+		}
+		value = value*10 + int(c-'0')
+		if value > 65535 {
+			return Registry.Errorf(errorx.CodeInvalidFormat, "SSH端口不合法: %q", port)
+		}
+	}
 	return nil
+}
+
+// connectionDeadline combines the configured timeout with any earlier context
+// deadline so the dial and handshake share one absolute deadline.
+func connectionDeadline(ctx context.Context, timeout time.Duration) time.Time {
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	return deadline
 }
 
 // watchContextCancel closes conn when ctx is canceled. The returned function
@@ -136,14 +175,16 @@ func watchContextCancel(ctx context.Context, conn net.Conn) func() bool {
 	}
 }
 
-// DialSSH opens the TCP connection and performs the SSH handshake, applying
-// the configured timeout to both steps and honoring the context deadline.
+// DialSSH opens the TCP connection and performs the SSH handshake. The
+// configured timeout, or an earlier context deadline, bounds both steps
+// together; it is not reset between dialing and the handshake.
 func DialSSH(ctx context.Context, cfg SSHConfig) (*ssh.Client, error) {
 	addr, err := normalizeSSHAddr(cfg.Addr)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(cfg.User) == "" {
+	user := strings.TrimSpace(cfg.User)
+	if user == "" {
 		return nil, Registry.New(errorx.CodeMissingParam, "SSH用户名不能为空")
 	}
 	if len(cfg.AuthMethods) == 0 {
@@ -155,8 +196,10 @@ func DialSSH(ctx context.Context, cfg SSHConfig) (*ssh.Client, error) {
 		return nil, Registry.New(errorx.CodeConfigError, "未配置 SSH 主机密钥校验，拒绝连接")
 	}
 	cfg = cfg.withDefaults()
+	cfg.User = user
 
-	dialer := &net.Dialer{Timeout: cfg.Timeout}
+	deadline := connectionDeadline(ctx, cfg.Timeout)
+	dialer := &net.Dialer{Deadline: deadline}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -165,10 +208,6 @@ func DialSSH(ctx context.Context, cfg SSHConfig) (*ssh.Client, error) {
 		return nil, Registry.Wrapf(err, errorx.CodeSSHConnectionFailed, "SSH连接失败: %s", addr)
 	}
 
-	deadline := time.Now().Add(cfg.Timeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
 	_ = conn.SetDeadline(deadline)
 
 	// The handshake deadline on conn bounds this step; ssh.ClientConfig.Timeout
@@ -214,7 +253,8 @@ func ProbeSSHHostKey(ctx context.Context, addr, user string, timeout time.Durati
 		timeout = DefaultSSHTimeout
 	}
 
-	dialer := &net.Dialer{Timeout: timeout}
+	deadline := connectionDeadline(ctx, timeout)
+	dialer := &net.Dialer{Deadline: deadline}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -224,10 +264,6 @@ func ProbeSSHHostKey(ctx context.Context, addr, user string, timeout time.Durati
 	}
 	defer func() { _ = conn.Close() }()
 
-	deadline := time.Now().Add(timeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
 	_ = conn.SetDeadline(deadline)
 
 	var captured ssh.PublicKey
@@ -260,6 +296,9 @@ func ProbeSSHHostKey(ctx context.Context, addr, user string, timeout time.Durati
 // Cancellation is honored while opening the session and while the command
 // runs. It closes the session and the client so a goroutine blocked inside the
 // SSH transport always unblocks; callers must not reuse the client afterwards.
+// Sharing one client across concurrent calls is unsafe when any call may be
+// canceled: cancellation closes the shared client and aborts every other
+// session using it. Use separate SSH connections for concurrent work.
 //
 // Command failures are returned as-is so callers can inspect *ssh.ExitError
 // with errors.As; the connection itself is already established at that point.
@@ -412,6 +451,10 @@ type SSHAuthConfig struct {
 	// resolution to continue. Without this callback that failure is only
 	// observable if every remaining credential source also fails.
 	OnPrivateKeyError func(path string, err error)
+	// OnAgentError, when non-nil, is called when EnableAgent is set and the
+	// agent connection fails. Resolution continues with any other configured
+	// credential sources. It is not called when SSH_AUTH_SOCK is empty.
+	OnAgentError func(path string, err error)
 }
 
 // ResolveSSHAuth builds SSH authentication methods from common credential
@@ -421,6 +464,9 @@ func ResolveSSHAuth(
 	ctx context.Context,
 	cfg SSHAuthConfig,
 ) ([]ssh.AuthMethod, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, func() {}, err
+	}
 	var methods []ssh.AuthMethod
 	var closers []func()
 	cleanup := func() {
@@ -462,7 +508,14 @@ func ResolveSSHAuth(
 		if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
 			conn, err := dialAgent(ctx, sock)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					cleanup()
+					return nil, func() {}, ctxErr
+				}
 				agentErr = err
+				if cfg.OnAgentError != nil {
+					cfg.OnAgentError(sock, err)
+				}
 			} else {
 				methods = append(methods, ssh.PublicKeysCallback(agent.NewClient(conn).Signers))
 				closers = append(closers, func() { _ = conn.Close() })
@@ -555,15 +608,21 @@ func MarshalHostKey(key ssh.PublicKey) string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
 }
 
-// ParseHostKey parses an authorized_keys line produced by MarshalHostKey.
+// ParseHostKey parses the single authorized_keys line produced by
+// MarshalHostKey. Options, comments, additional lines and trailing content are
+// rejected so a persisted host key cannot carry ignored authorization data.
 func ParseHostKey(value string) (ssh.PublicKey, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil, Registry.New(errorx.CodeMissingParam, "SSH主机密钥不能为空")
 	}
-	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(value))
+	key, comment, options, rest, err := ssh.ParseAuthorizedKey([]byte(value))
 	if err != nil {
 		return nil, Registry.Wrapf(err, errorx.CodeInvalidFormat, "解析SSH主机密钥失败")
+	}
+	if len(options) > 0 || len(comment) > 0 || len(bytes.TrimSpace(rest)) > 0 {
+		return nil, Registry.New(errorx.CodeInvalidFormat,
+			"SSH主机密钥格式不正确：只接受单行主机公钥，不允许选项、注释或附加内容")
 	}
 	return key, nil
 }
@@ -578,12 +637,18 @@ func HostKeyFingerprint(key ssh.PublicKey) string {
 
 // CaptureHostKey returns a callback that records the server host key and
 // accepts it. It must only be used during first-time onboarding (trust on first
-// use); later connections must verify against the captured key.
+// use); later connections must verify against the captured key. A nil dst
+// fails closed instead of silently accepting arbitrary host keys; tests that
+// intentionally accept any key must use ssh.InsecureIgnoreHostKey explicitly.
 func CaptureHostKey(dst *ssh.PublicKey) ssh.HostKeyCallback {
-	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
-		if dst != nil {
-			*dst = key
+	return func(hostname string, _ net.Addr, key ssh.PublicKey) error {
+		if dst == nil {
+			return Registry.New(errorx.CodeConfigError, "CaptureHostKey 需要非空的目标主机密钥指针")
 		}
+		if key == nil {
+			return Registry.Errorf(errorx.CodeSSHConnectionFailed, "未从主机 %s 获取到 SSH 主机密钥", hostname)
+		}
+		*dst = key
 		return nil
 	}
 }

@@ -27,7 +27,7 @@ func TestErrorDetails_ReturnsCopy(t *testing.T) {
 func TestHTTPStatus_ServiceUnavailable(t *testing.T) {
 	assert.Equal(t, httpStatusServiceUnavailable, testRegistry.HTTPStatus(CodeCacheError))
 	assert.Equal(t, httpStatusServiceUnavailable, testRegistry.HTTPStatus(CodeMQError))
-	assert.Equal(t, httpStatusServiceUnavailable, testRegistry.HTTPStatus(BizCode(30002)))
+	assert.Equal(t, httpStatusServiceUnavailable, testRegistry.HTTPStatus(BizCode(3_000_011)))
 }
 
 func TestResponseMessage_EmptyMsgFallsBackToCodeMessage(t *testing.T) {

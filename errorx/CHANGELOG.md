@@ -1,5 +1,62 @@
 # errorx 变更记录
 
+## [0.5.0] - 2026-12-29
+
+### 变更
+
+- **破坏性**：错误码统一改为 7 位 `XSSSNNN` 结构：首位 `X` 为错误类别，中间三位 `SSS`
+  为服务号（`000` 保留给 errorx 内置码，`001`–`999` 由业务服务自行划分），末三位
+  `NNN` 为服务内序号；类别只由 `X` 决定，与服务号无关。所有既有内置错误码的数值均发生
+  变化（不保留旧数值）：
+  - `1xxxxxx` 客户端错误（如 `CodeInvalidParam` = `1000001`、`CodeResourceNotFound` =
+    `1000041`、`CodeTooManyRequests` = `1000047`、`CodeCanceled` = `1000051`）；
+  - `2xxxxxx` 服务端错误（如 `CodeSystemError` = `2000001`、`CodeDBError` = `2000002`、
+    `CodeNotImplemented` = `2000041`、`CodeTimeout` = `2000042`）；
+  - `3xxxxxx` 外部依赖错误（如 `CodeExternalError` = `3000001`、`CodeCacheError` =
+    `3000011`、`CodeGatewayTimeout` = `3000021`）；
+  - `4xxxxxx` 业务规则错误（如 `CodeBusinessError` = `4000001`、`CodeOperationNotAllowed` =
+    `4000011`、`CodePreconditionFailed` = `4000021`）。
+- 仓库内 `db` 与 `remote` 的 `errorx` 依赖已升级到 `v0.5.0`（开发期通过本地
+  `replace` 指向尚未发布的 v0.5.0；发布前移除 replace 并重新运行 `go mod tidy`）。
+- **破坏性**：HTTP 状态不再由码值子段推导，改为 `builtinHTTPStatuses` 显式映射内置码；
+  业务服务未登记的错误码按类别兜底（`1xxxxxx`/`4xxxxxx` → 400、`2xxxxxx` → 500、
+  `3xxxxxx` → 502，其他未知码 → 500）。如需 401/403/404/409/412/429 等具体状态，使用
+  `RegisterHTTPStatus` 为自定义码注册。
+- **破坏性**：`CodeNoContext`（`10101` → `2000006`）与 `CodeDeadlineExceeded`
+  （`10103` → `2000043`）归入 `2xxxxxx`，按服务端错误默认抓栈与脱敏；`CodeValidationFailed`
+  调整为 `1000004`。
+- **破坏性**：移除已废弃别名 `CodeRateLimitExceeded`（`CodeTooManyRequests`）与
+  `CodeRecordNotFound`（`CodeResourceNotFound`）。
+- `shouldCaptureStack` 移除 `CodeDeadlineExceeded`/`CodeNoContext` 特例，改由错误码分类
+  统一判断。
+
+### 修复
+
+- `Reclassify`/`ReclassifyAt`：原错误为敏感错误而新错误码为非敏感错误时清空 `Details`，
+  避免内部明细随重分类进入公开响应；`Metadata` 作为内部诊断数据保持不变。同时清除
+  `UnmarshalJSON` 标记并按当前 Registry 重算状态。
+- 零值 `Registry` 的 autoLog 默认开启，与 `NewRegistry(Options{})` 及文档保持一致；
+  `Options.DisableAutoLog`/`SetAutoLog(false)` 仍可关闭。
+- typed-nil 语义统一：`Wrap`/`Wrapf`/`WrapAt` 对 typed-nil cause 返回 nil，`WithCause`
+  对 typed-nil 返回原实例；`RespondWithError`、`Recover`/`RecoverWithFilter` 将
+  typed-nil `ResponseContext` 视为 nil；`isErrAbortHandlerPanic` 不再对 typed-nil error
+  调用 `Error()`。
+- `IsCode`/`Codes` 在 64 层深度上限外新增 `maxErrorChainNodes`（256）总访问节点上限，
+  防止多分支 `Unwrap() []error` 的指数级展开耗尽时间/内存。
+- `RespondWithError` 的兜底映射识别错误链上的 `BizCoder`/`ErrorCoder`：`BizCoder` 优先，
+  声明 `CodeOK` 视为未声明并继续尝试下一种接口，typed-nil 实现忽略；context 错误映射
+  优先于两者。
+- 文档补充 map key 深拷贝限制：指针 key 在克隆 map 中失去原身份，需要保留 key 身份的
+  map 请使用实现 `DeepCopier` 的包装类型或值/字符串 key。
+
+### 测试与文档
+
+- 更新全部测试中的硬编码错误码，新增 7 位编码区间/类别/默认状态断言（含服务号复用、
+  未知类别码与未知 5xx 行为）。
+- 新增/更新测试覆盖重分类脱敏、零值 Registry autoLog、typed-nil 入口、错误链节点上限、
+  `BizCoder`/`ErrorCoder` 识别与解码标记清除。
+- 同步更新 `doc.go`、`README.md`、根 README 示例与 `db` 模块测试注释中的错误码说明。
+
 ## [0.4.0] - 2026-12-08
 
 ### 新增

@@ -53,7 +53,7 @@ func TestError_MarshalJSON(t *testing.T) {
 		require.NoError(t, marshalErr)
 
 		payload := string(data)
-		assert.Contains(t, payload, `"code":10001`)
+		assert.Contains(t, payload, `"code":1000001`)
 		assert.Contains(t, payload, `"msg":"年龄必须大于 0"`)
 		assert.Contains(t, payload, `"data":[{"field":"age"}]`)
 	})
@@ -99,7 +99,7 @@ func TestError_MarshalJSON(t *testing.T) {
 		// MarshalJSON 定义在值接收者上，Error 值与 *Error 一样走脱敏逻辑。
 		data, marshalErr := json.Marshal(*err)
 		require.NoError(t, marshalErr)
-		assert.JSONEq(t, `{"code":20001,"msg":"系统繁忙，请稍后重试","data":null}`, string(data))
+		assert.JSONEq(t, `{"code":2000002,"msg":"系统繁忙，请稍后重试","data":null}`, string(data))
 		assert.NotContains(t, string(data), "password")
 		assert.NotContains(t, string(data), "trace-1")
 
@@ -113,8 +113,8 @@ func TestError_MarshalJSON(t *testing.T) {
 func TestError_UnmarshalJSON(t *testing.T) {
 	t.Run("restores code only", func(t *testing.T) {
 		var got Error
-		require.NoError(t, json.Unmarshal([]byte(`{"code":20001,"msg":"client visible","data":{"trace":"x"}}`), &got))
-		assert.Equal(t, BizCode(20001), got.Code())
+		require.NoError(t, json.Unmarshal([]byte(`{"code":2000002,"msg":"client visible","data":{"trace":"x"}}`), &got))
+		assert.Equal(t, BizCode(2000002), got.Code())
 		assert.Empty(t, got.Msg())
 		assert.Empty(t, got.Details())
 		assert.Empty(t, got.PublicMsg())
@@ -127,8 +127,8 @@ func TestError_UnmarshalJSON(t *testing.T) {
 
 	t.Run("reuse clears stale internal fields", func(t *testing.T) {
 		got := testRegistry.New(CodeInvalidParam, "old").WithDetails("trace")
-		require.NoError(t, json.Unmarshal([]byte(`{"code":20001}`), got))
-		assert.Equal(t, BizCode(20001), got.Code())
+		require.NoError(t, json.Unmarshal([]byte(`{"code":2000002}`), got))
+		assert.Equal(t, BizCode(2000002), got.Code())
 		assert.Empty(t, got.Msg())
 		assert.Empty(t, got.Details())
 	})
@@ -167,6 +167,17 @@ func TestError_UnmarshalJSON(t *testing.T) {
 		assert.Equal(t, BizCode(98765), got.Code())
 	})
 
+	t.Run("reclassify clears decoded marker on clone only", func(t *testing.T) {
+		var decoded Error
+		require.NoError(t, json.Unmarshal([]byte(`{"code":1000001}`), &decoded))
+		require.True(t, decoded.data.fromJSON)
+
+		got := testRegistry.Reclassify(&decoded, CodeInvalidParam)
+		require.NotNil(t, got)
+		assert.False(t, got.data.fromJSON)
+		assert.True(t, decoded.data.fromJSON, "original decoded error must stay unchanged")
+	})
+
 	t.Run("empty msg falls back to builtin or category message", func(t *testing.T) {
 		// UnmarshalJSON 只恢复错误码，不会恢复 msg；再次序列化时，已登记码
 		// 使用内置文案，未知自定义码按分类兜底，不能返回空 msg。
@@ -175,8 +186,8 @@ func TestError_UnmarshalJSON(t *testing.T) {
 			want string
 		}{
 			{code: CodeResourceNotFound, want: "请求的资源不存在"},
-			{code: 45000, want: "操作失败"},
-			{code: 19999, want: "请求参数有误"},
+			{code: 4_500_000, want: "操作失败"},
+			{code: 1_999_999, want: "请求参数有误"},
 		} {
 			var got Error
 			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{"code":%d}`, tc.code)), &got))
@@ -192,7 +203,7 @@ func TestError_UnmarshalJSON(t *testing.T) {
 // FuzzUnmarshalJSON 保证任意输入都不会 panic；合法响应只恢复正数码值。
 func FuzzUnmarshalJSON(f *testing.F) {
 	for _, seed := range [][]byte{
-		[]byte(`{"code":10404}`),
+		[]byte(`{"code":1000041}`),
 		[]byte(`{"code":0}`),
 		[]byte(`{"code":-1}`),
 		[]byte(`{"code":"x"}`),
@@ -211,7 +222,7 @@ func FuzzUnmarshalJSON(f *testing.F) {
 func TestUnmarshalJSON_NilReceiver(t *testing.T) {
 	var e *Error
 	assert.NotPanics(t, func() {
-		err := e.UnmarshalJSON([]byte(`{"code":10001}`))
+		err := e.UnmarshalJSON([]byte(`{"code":1000001}`))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "nil *Error")
 	})

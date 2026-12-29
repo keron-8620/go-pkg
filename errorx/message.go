@@ -1,22 +1,18 @@
 package errorx
 
 // builtinErrorMessages 保存错误码内置的默认文案。
-// 注意：错误码别名（如 CodeRecordNotFound、CodeRateLimitExceeded）不能在此重复登记，
-// 否则会因 map key 重复而编译失败；别名会直接复用规范错误码的文案。
 // #nosec G101 -- these are human-readable error messages, not credentials.
 var builtinErrorMessages = map[BizCode]string{
 	CodeOK: "ok",
 
-	// 1xxxx 通用参数 / 上下文 / 安全防重放 / 认证授权
+	// 1xxxxxx 通用参数 / 安全防重放 / 认证授权
 	CodeInvalidParam:           "参数校验失败",
 	CodeMissingParam:           "缺少必要参数",
 	CodeInvalidFormat:          "参数格式不正确",
 	CodeRequestBodyTooLarge:    "请求内容超出允许大小",
 	CodeUnsupportedMediaType:   "不支持的媒体类型",
 	CodeValidationFailed:       "参数验证错误",
-	CodeNoContext:              "上下文为空",
 	CodeCanceled:               "操作已取消",
-	CodeDeadlineExceeded:       "操作处理超时",
 	CodeHostHeaderInvalid:      "Host头无效",
 	CodeNonceNotFound:          "请求头缺少随机数",
 	CodeReplayAttack:           "检测为重放攻击",
@@ -38,13 +34,14 @@ var builtinErrorMessages = map[BizCode]string{
 	CodeAccountLocked:          "账号已被锁定",
 	CodeTooManyRequests:        "请求过于频繁，请稍后重试",
 
-	// 2xxxx 系统内部错误 / 数据库系统底层异常
+	// 2xxxxxx 系统内部错误 / 数据库系统底层异常
 	CodeSystemError:                   "系统繁忙，请稍后重试",
 	CodeDBError:                       "数据服务异常",
 	CodeTimeout:                       "请求处理超时，请稍后重试",
 	CodePanic:                         "系统发生未处理异常",
 	CodeConfigError:                   "系统配置错误",
 	CodeUnknown:                       "未知错误",
+	CodeNoContext:                     "上下文为空",
 	CodeInvalidTransaction:            "事务处理错误",
 	CodeNotImplemented:                "功能未实现",
 	CodeUnsupportedRelation:           "关联关系不支持",
@@ -53,6 +50,7 @@ var builtinErrorMessages = map[BizCode]string{
 	CodeRegistered:                    "模型已注册",
 	CodeDryRunModeUnsupported:         "不支持干运行模式",
 	CodeInvalidDB:                     "无效的数据库连接",
+	CodeDeadlineExceeded:              "操作处理超时",
 
 	// 数据库/ORM 使用方式错误（服务端编程错误）
 	CodeMissingWhereClause:   "缺少where条件",
@@ -66,7 +64,7 @@ var builtinErrorMessages = map[BizCode]string{
 	CodeInvalidValueOfLength: "关联值无效, 长度不匹配",
 	CodePreloadNotAllowed:    "使用计数时不允许预加载",
 
-	// 3xxxx 外部依赖 / 下游基础设施 / 远程连接
+	// 3xxxxxx 外部依赖 / 下游基础设施 / 远程连接
 	CodeExternalError:         "依赖服务异常，请稍后重试",
 	CodeThirdPartyError:       "第三方服务调用失败",
 	CodeCacheError:            "缓存服务异常",
@@ -78,7 +76,7 @@ var builtinErrorMessages = map[BizCode]string{
 	CodeWinRMConnectionFailed: "WinRM连接失败",
 	CodeProtocolUnsupported:   "不支持的连接协议",
 
-	// 4xxxx 业务逻辑受阻 / 数据库业务约束 / 文件 / 脚本 / 任务
+	// 4xxxxxx 业务逻辑受阻 / 数据库业务约束 / 文件 / 脚本 / 任务
 	CodeBusinessError:           "业务处理失败",
 	CodePreconditionFailed:      "业务前置条件不满足",
 	CodeOperationNotAllowed:     "当前状态不允许该操作",

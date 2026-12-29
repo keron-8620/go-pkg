@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -82,10 +83,24 @@ func TestNormalizeSSHAddr(t *testing.T) {
 		{name: "empty", in: "  ", wantErr: errorx.CodeMissingParam},
 		{name: "invalid port", in: "host:abc", wantErr: errorx.CodeInvalidFormat},
 		{name: "zero port", in: "host:0", wantErr: errorx.CodeInvalidFormat},
+		{name: "port with plus sign", in: "host:+22", wantErr: errorx.CodeInvalidFormat},
+		{name: "port with leading zero", in: "host:022", wantErr: errorx.CodeInvalidFormat},
+		{name: "port out of range", in: "host:65536", wantErr: errorx.CodeInvalidFormat},
+		{name: "empty port", in: "host:", wantErr: errorx.CodeInvalidFormat},
 		{name: "scheme", in: "http://host", wantErr: errorx.CodeInvalidFormat},
 		{name: "space before port", in: "host :22", wantErr: errorx.CodeInvalidFormat},
 		{name: "tab before port", in: "host\t:22", wantErr: errorx.CodeInvalidFormat},
 		{name: "space in host", in: "ho st:22", wantErr: errorx.CodeInvalidFormat},
+		{name: "trailing dot", in: "example.com.", want: "example.com.:22"},
+		{name: "query character in host", in: "host?x", wantErr: errorx.CodeInvalidFormat},
+		{name: "fragment character in host", in: "host#x", wantErr: errorx.CodeInvalidFormat},
+		{name: "at sign in host", in: "user@host", wantErr: errorx.CodeInvalidFormat},
+		{name: "comma in host", in: "host,other", wantErr: errorx.CodeInvalidFormat},
+		{name: "underscore in host", in: "host_name", wantErr: errorx.CodeInvalidFormat},
+		{name: "ipv6 zone", in: "fe80::1%eth0", wantErr: errorx.CodeInvalidFormat},
+		{name: "bracketed ipv6 zone", in: "[fe80::1%eth0]:22", wantErr: errorx.CodeInvalidFormat},
+		{name: "bracketed ipv6 without port", in: "[::1]", wantErr: errorx.CodeInvalidFormat},
+		{name: "empty dns label", in: "example..com", wantErr: errorx.CodeInvalidFormat},
 	}
 
 	for _, tt := range tests {
@@ -100,6 +115,17 @@ func TestNormalizeSSHAddr(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestConnectionDeadline(t *testing.T) {
+	before := time.Now()
+	deadline := connectionDeadline(context.Background(), time.Second)
+	assert.WithinDuration(t, before.Add(time.Second), deadline, 100*time.Millisecond)
+
+	ctxDeadline := before.Add(200 * time.Millisecond)
+	ctx, cancel := context.WithDeadline(context.Background(), ctxDeadline)
+	defer cancel()
+	assert.Equal(t, ctxDeadline, connectionDeadline(ctx, time.Second))
 }
 
 func TestResolveSSHAuth_PrivateKey(t *testing.T) {
@@ -225,6 +251,21 @@ func TestResolveSSHAuth_Password(t *testing.T) {
 	cleanup()
 }
 
+func TestResolveSSHAuth_CanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	methods, cleanup, err := ResolveSSHAuth(ctx, SSHAuthConfig{
+		Password: "secret",
+	})
+	require.Error(t, err)
+	assert.Nil(t, methods)
+	require.NotNil(t, cleanup)
+	cleanup()
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, errorx.IsCode(err, errorx.CodeConfigError))
+}
+
 func TestResolveSSHAuth_NoCredentials(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "")
 
@@ -235,6 +276,23 @@ func TestResolveSSHAuth_NoCredentials(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, methods)
 	assert.True(t, errorx.IsCode(err, errorx.CodeConfigError))
+}
+
+func TestResolveSSHAuth_OnAgentErrorNotCalledWithoutSocket(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+
+	called := false
+	methods, cleanup, err := ResolveSSHAuth(context.Background(), SSHAuthConfig{
+		Password:    "secret",
+		EnableAgent: true,
+		OnAgentError: func(string, error) {
+			called = true
+		},
+	})
+	require.NoError(t, err)
+	assert.Len(t, methods, 2)
+	assert.False(t, called)
+	cleanup()
 }
 
 func TestResolveSSHAuth_MissingPrivateKey(t *testing.T) {

@@ -67,7 +67,7 @@ func TestFromDBError_RecordNotFound(t *testing.T) {
 	assert.NotNil(t, err1)
 	assert.Equal(t, errorx.CodeResourceNotFound, err1.Code())
 	assert.Equal(t, "请求的资源不存在", err1.Msg())
-	assert.Empty(t, err1.Stack(), "10404 属客户端错误，默认不记录堆栈")
+	assert.Empty(t, err1.Stack(), "1000041 属客户端错误，默认不记录堆栈")
 	assert.True(t, errors.Is(err1, errDBRecordNotFound))
 	assert.True(t, IsRecordNotFound(err1))
 

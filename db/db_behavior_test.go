@@ -142,7 +142,7 @@ func TestFromDBError_NoFalsePositives(t *testing.T) {
 func TestFromDBError_UnwrapsExactSentinel(t *testing.T) {
 	err := testRegistry.FromDBError(fmt.Errorf("repo: %w (retryable)", errors.New("WHERE conditions required")))
 	assert.Equal(t, errorx.CodeMissingWhereClause, err.Code())
-	assert.NotEmpty(t, err.Stack(), "2xxxx should capture stack")
+	assert.NotEmpty(t, err.Stack(), "2xxxxxx should capture stack")
 }
 
 // TestFromDBError_WrappedErrorKeepsInnerPointer 验证已有 *errorx.Error 时保留原实例。

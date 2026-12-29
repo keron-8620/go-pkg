@@ -24,7 +24,7 @@ func TestNewRegistry_OptionsAndIsolation(t *testing.T) {
 	})
 
 	assert.Same(t, logger, r.Logger())
-	assert.False(t, r.AutoLog())
+	assert.False(t, r.AutoLog(), "DisableAutoLog must disable automatic logging")
 	assert.Equal(t, 422, r.HTTPStatus(CodeInvalidParam))
 	assert.Equal(t, "参数不合法", r.Message(CodeInvalidParam))
 
@@ -71,9 +71,9 @@ func TestRegistry_DefaultMessageBranches(t *testing.T) {
 	// 内置文案。
 	assert.Equal(t, builtinMessage(CodeSystemError), r.New(CodeSystemError, "").Msg())
 	// 类别兜底。
-	assert.Equal(t, "操作失败", r.New(BizCode(49999), "").Msg())
-	assert.Equal(t, "依赖服务异常，请稍后重试", r.New(BizCode(39999), "").Msg())
-	assert.Equal(t, "内部服务错误", r.New(BizCode(59999), "").Msg())
+	assert.Equal(t, "操作失败", r.New(BizCode(4_999_999), "").Msg())
+	assert.Equal(t, "依赖服务异常，请稍后重试", r.New(BizCode(3_999_999), "").Msg())
+	assert.Equal(t, "内部服务错误", r.New(BizCode(5_999_999), "").Msg())
 }
 
 func TestRegistry_RegistrationLifecycle(t *testing.T) {
@@ -151,7 +151,7 @@ func TestRegistry_ConcurrentRegistration(t *testing.T) {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			code := BizCode(60000 + n)
+			code := BizCode(6_000_000 + n)
 			r.RegisterHTTPStatus(code, httpStatusBadRequest+n)
 			r.RegisterErrorMessage(code, "m")
 			_ = r.HTTPStatus(code)
@@ -186,7 +186,7 @@ func TestRegistry_ZeroValue(t *testing.T) {
 	r.RegisterErrorMessage(CodeInvalidParam, "零值注册")
 	assert.Equal(t, 418, r.HTTPStatus(CodeInvalidParam))
 	assert.Equal(t, "零值注册", r.Message(CodeInvalidParam))
-	assert.False(t, r.AutoLog())
+	assert.True(t, r.AutoLog(), "零值 Registry 的自动日志默认开启，与 NewRegistry(Options{}) 一致")
 	assert.NotNil(t, r.New(CodeInvalidParam, ""))
 
 	var r2 Registry

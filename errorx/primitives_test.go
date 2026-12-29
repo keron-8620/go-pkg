@@ -59,6 +59,40 @@ func TestRegistry_ReclassifyAtAddsStack(t *testing.T) {
 	assert.NotContains(t, direct.Stack(), "Registry).ReclassifyAt")
 }
 
+func TestRegistry_ReclassifyDetailsRedaction(t *testing.T) {
+	t.Run("sensitive to non-sensitive clears details", func(t *testing.T) {
+		inner := testRegistry.New(CodeSystemError, "secret internal").
+			WithPublicMessage("old public").
+			WithDetails("trace-1", map[string]any{"sql": "SELECT secret"}).
+			WithField("dsn", "postgres://user:pass@host/db")
+
+		got := testRegistry.Reclassify(inner, CodeInvalidParam)
+		require.NotNil(t, got)
+		assert.Empty(t, got.Details(), "sensitive details must not survive reclassification to a public error")
+		assert.Empty(t, got.PublicMsg())
+		assert.Equal(t, inner.Metadata(), got.Metadata(), "metadata is internal diagnostics and stays intact")
+		assert.NotEmpty(t, got.Stack(), "existing stack must be preserved")
+
+		// 原实例保持不变。
+		assert.Len(t, inner.Details(), 2)
+		assert.Equal(t, "old public", inner.PublicMsg())
+	})
+
+	t.Run("non-sensitive to non-sensitive keeps details", func(t *testing.T) {
+		inner := testRegistry.New(CodeInvalidParam, "bad input").WithDetails("field age")
+		got := testRegistry.Reclassify(inner, CodeBusinessError)
+		require.NotNil(t, got)
+		assert.Equal(t, []any{"field age"}, got.Details())
+	})
+
+	t.Run("sensitive to sensitive keeps details", func(t *testing.T) {
+		inner := testRegistry.New(CodeSystemError, "secret").WithDetails("trace-1")
+		got := testRegistry.Reclassify(inner, CodeExternalError)
+		require.NotNil(t, got)
+		assert.Equal(t, []any{"trace-1"}, got.Details())
+	})
+}
+
 func TestError_WithMessage(t *testing.T) {
 	inner := testRegistry.New(CodeInvalidParam, "old").WithPublicMessage("old public")
 	got := inner.WithMessage("new detail")

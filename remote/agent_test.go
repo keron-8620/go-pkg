@@ -62,3 +62,24 @@ func TestResolveSSHAuth_Agent(t *testing.T) {
 	require.NotNil(t, cleanup)
 	cleanup()
 }
+
+func TestResolveSSHAuth_OnAgentError(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "missing.sock")
+	t.Setenv("SSH_AUTH_SOCK", socketPath)
+
+	var failedPath string
+	var failedErr error
+	methods, cleanup, err := ResolveSSHAuth(context.Background(), SSHAuthConfig{
+		Password:    "secret",
+		EnableAgent: true,
+		OnAgentError: func(path string, err error) {
+			failedPath = path
+			failedErr = err
+		},
+	})
+	require.NoError(t, err)
+	assert.Len(t, methods, 2)
+	assert.Equal(t, socketPath, failedPath)
+	assert.Error(t, failedErr)
+	cleanup()
+}
